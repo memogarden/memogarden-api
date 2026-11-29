@@ -3,7 +3,9 @@ artifact flag mint.
 
 - GET  /api/v1/documents            — list (engine/derived_from/live filters)
 - GET  /api/v1/documents/<uuid>     — detail incl. chain + derived + requests
+                                       + source_file (the original Attachment)
 - GET  /api/v1/documents/<uuid>/payload — the engine payload's store bytes
+- GET  /api/v1/documents/<uuid>/file    — the original file's store bytes
 - GET  /api/v1/artifacts/<uuid>     — document block enriched + remediation
                                        causation chain read-back
 - POST /api/v1/artifacts/<uuid>/flag — mint the remediation-request Message
@@ -30,10 +32,11 @@ FIXTURE_PDF = b"%PDF-1.4 minimal fixture\n"
 DOC_PAYLOAD = {"schema_name": "DoclingDocument", "version": "2.153.0", "tables": []}
 
 
-def _make_attachment_fact(filename: str, content_path: str | None = None) -> str:
+def _make_attachment_fact(filename: str, content_path: str | None = None,
+                          mime_type: str = "application/pdf") -> str:
     data = {
         "filename": filename,
-        "mime_type": "application/pdf",
+        "mime_type": mime_type,
         "size": len(FIXTURE_PDF),
         "sha256": f"sha-{filename}",
     }
@@ -134,6 +137,7 @@ def test_document_endpoints_are_jwt_only(client, core, auth_headers_apikey):
         "/api/v1/documents",
         f"/api/v1/documents/{doc}",
         f"/api/v1/documents/{doc}/payload",
+        f"/api/v1/documents/{doc}/file",
     ):
         r = client.get(path, headers=auth_headers_apikey)
         assert r.status_code == 401, path
@@ -449,6 +453,87 @@ def test_payload_path_escape_is_denied(client, core, auth_headers, tmp_path,
     att = _make_attachment_fact("n.pdf")
     doc = _make_document_fact(att, content_path="../../etc/passwd")
     r = client.get(f"/api/v1/documents/{doc}/payload", headers=auth_headers)
+    assert r.status_code == 403
+
+
+# ============================================================================
+# GET /documents/<uuid>/file — the original file's bytes
+# (+ the detail response's source_file block)
+# ============================================================================
+
+def test_source_file_block_and_file_route_serve_original_bytes(
+        client, core, auth_headers, tmp_path, monkeypatch):
+    store = tmp_path / "attachments"
+    rel = "cc/dd/orig.pdf"
+    dest = store / rel
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(FIXTURE_PDF)
+    monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
+
+    att = _make_attachment_fact("orig.pdf", content_path=rel)
+    doc = _make_document_fact(att)
+
+    r = client.get(f"/api/v1/documents/{doc}", headers=auth_headers)
+    assert r.status_code == 200
+    sf = r.get_json()["source_file"]
+    assert sf["uuid"] == att  # prefixed as stored; add_soil_prefix idempotent
+    assert sf["filename"] == "orig.pdf"
+    assert sf["size"] == len(FIXTURE_PDF)
+    assert sf["mime_type"] == "application/pdf"
+
+    r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
+    assert r.status_code == 200
+    assert r.data == FIXTURE_PDF
+    assert r.content_type.startswith("application/pdf")  # allowlisted inline
+
+
+def test_file_route_non_pdf_serves_opaque(client, core, auth_headers,
+                                          tmp_path, monkeypatch):
+    store = tmp_path / "attachments"
+    rel = "ee/ff/scan.png"
+    (store / rel).parent.mkdir(parents=True)
+    (store / rel).write_bytes(b"\x89PNG-not-really")
+    monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
+
+    att = _make_attachment_fact("scan.png", content_path=rel,
+                                mime_type="image/png")
+    doc = _make_document_fact(att)
+    r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
+    assert r.status_code == 200
+    assert r.data == b"\x89PNG-not-really"
+    assert r.content_type.startswith("application/octet-stream")
+
+
+def test_file_route_dangling_attachment_404s(client, core, auth_headers):
+    doc = _make_document_fact("soil_00000000-0000-4000-8000-000000000000")
+    r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
+    assert r.status_code == 404
+    r = client.get(f"/api/v1/documents/{doc}", headers=auth_headers)
+    assert r.get_json()["source_file"] is None
+
+
+def test_file_route_without_content_path_404s(client, core, auth_headers):
+    att = _make_attachment_fact("q.pdf")  # no content_path
+    doc = _make_document_fact(att)
+    r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
+    assert r.status_code == 404
+
+
+def test_file_route_path_escape_is_denied(client, core, auth_headers,
+                                          tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(tmp_path))
+    att = _make_attachment_fact("r.pdf")
+    doc = _make_document_fact(att)
+    # The file route reads the ATTACHMENT's content_path — tamper that one.
+    with get_soil() as soil:
+        conn = soil._get_connection()
+        conn.execute(
+            "UPDATE item SET data = json_set(data, '$.content_path', "
+            "'../../etc/passwd') WHERE uuid = ?",
+            (att,),
+        )
+        conn.commit()
+    r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
     assert r.status_code == 403
 
 
