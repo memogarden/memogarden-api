@@ -98,10 +98,9 @@ def console_items():
 
 @console_bp.route("/console/documents", methods=["GET"])
 def console_documents():
-    """Ingested-document browse screen (statement-pipeline register v2 D9):
-    the Artifact entities the docling trial creates — listing, full-text
-    search, detail, and the source PDF. The trial's exit interface."""
-    return render_template("console_documents.html")
+    """Retired standalone page: the artifact-identification review moved
+    into the Triage tab (third tab, operator ruling 2026-11-30)."""
+    return redirect("/console/triage")
 
 
 @console_bp.route("/console/identity", methods=["GET"])
