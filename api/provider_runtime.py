@@ -37,6 +37,7 @@ from system.core import get_core
 from system.exceptions import LockConflictError, ValidationError
 from system.soil import Fact, generate_soil_uuid, get_soil
 from utils import isodatetime, uid
+from utils.scope import resolve_scope_ref
 
 from . import provider_registry
 from .middleware.scope_access import inherit_derived_scopes
@@ -763,38 +764,21 @@ def _retire_entity(
 def _make_scope_resolver():
     """Resolve a policy scope reference to a plain scope uuid, cached per run.
 
-    A reference is a core_-prefixed uuid, a bare uuid, a builtin alias
-    ("triage"/"personal" — mapped to the builtin labels), or a Scope label.
+    The ref grammar (prefixed/bare uuid → builtin alias → Scope label →
+    None) lives in utils.scope — ONE grammar for every lane (heal
+    2026-11-29: the sessions importer's verbatim mirror moved there too).
     Unknown references resolve to None — the item is left unscoped and the
     miss is logged (visible failure beats silent mislabeling).
     """
     cache: dict = {}
-    # Builtin aliases (§4.1): the runtime's policies address the builtin
-    # scopes by short name; ensure_builtin_scopes seeds them under labels.
-    # "Personal" (renamed from "Private", 2026-11-19) — clean break, no
-    # legacy alias: policies still naming "private" fail loudly at
-    # resolution instead of silently relabeling.
-    BUILTIN_ALIASES = {"triage": "Triage / Untrusted", "personal": "Personal"}
 
     def resolve(ref):
         if ref in cache:
             return cache[ref]
         from system.core import get_core
 
-        plain = uid.strip_prefix(ref)
-        label = BUILTIN_ALIASES.get(ref, ref)
         with get_core() as core:
-            row = core._conn.execute(
-                "SELECT uuid FROM entity WHERE uuid IN (?, ?) AND type = 'Scope'",
-                (plain, uid.add_core_prefix(plain)),
-            ).fetchone()
-            if row is None:
-                row = core._conn.execute(
-                    "SELECT uuid FROM entity WHERE type = 'Scope' "
-                    "AND json_extract(data, '$.label') = ?",
-                    (label,),
-                ).fetchone()
-        uuid_val = row["uuid"] if row else None
+            uuid_val = resolve_scope_ref(core._conn, ref)
         if uuid_val is None:
             logger.warning(
                 "scope policy references unknown scope %r — item left unscoped", ref
