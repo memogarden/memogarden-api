@@ -76,13 +76,28 @@ unset VIRTUAL_ENV
 # Use SCRIPT_DIR so this works inside and outside devcontainer
 export VIRTUAL_ENV="$SCRIPT_DIR/.venv"
 
-# Find MemoGarden root: go up two levels from subproject directory
-MG_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-# Validate we're in the right place (should end with "memogarden")
-if [[ ! "$MG_ROOT" =~ memogarden$ ]]; then
-    echo "ERROR: Unexpected project root: $MG_ROOT" >&2
-    echo "Path should end with 'memogarden'" >&2
+# Worktree-aware runner selection (heal 2026-11-30 — worktrees previously
+# could not run the standard runner at all, forcing ad-hoc pytest):
+#   - Main checkout (two-level workspace layout): local .venv + ../scripts
+#     entrypoint, exactly as before.
+#   - Worktree (.git is a file): no scripts/ and usually no .venv — use
+#     the PRIMARY checkout's Poetry venv + entrypoint, with THIS worktree
+#     first on PYTHONPATH so pytest runs worktree code (no poetry install
+#     per worktree; the all-editables venv supplies the dependencies).
+#     Note: for a worktree of a repo whose tests also import UNMODIFIED
+#     siblings, the venv's editables supply them from the primary
+#     checkouts; joint-modification runs still use explicit PYTHONPATH.
+if [ -f "$SCRIPT_DIR/.git" ]; then
+    PRIMARY="$(dirname "$(git -C "$SCRIPT_DIR" rev-parse --path-format=absolute --git-common-dir)")"
+    export VIRTUAL_ENV="$PRIMARY/.venv"
+    export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
+    ENTRYPOINT="$HOME/memogarden/scripts/test_entrypoint.sh"
+else
+    export VIRTUAL_ENV="$SCRIPT_DIR/.venv"
+    ENTRYPOINT="$SCRIPT_DIR/../scripts/test_entrypoint.sh"
+fi
+if [ ! -f "$ENTRYPOINT" ]; then
+    echo "ERROR: cannot locate scripts/test_entrypoint.sh at $ENTRYPOINT" >&2
     exit 1
 fi
 
@@ -91,4 +106,4 @@ fi
 cd "$SCRIPT_DIR"
 
 # Call the centralized test entrypoint with all arguments
-exec "$MG_ROOT/scripts/test_entrypoint.sh" "${PYTEST_ARGS[@]}"
+exec "$ENTRYPOINT" "${PYTEST_ARGS[@]}"
