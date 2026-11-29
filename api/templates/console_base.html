@@ -147,6 +147,20 @@
         if (response.status === 401 || response.status === 403) {
             const payload = await response.json().catch(function() { return null; });
             const message = payload && payload.error ? (payload.error.message || '') : '';
+            // A dead session (stale signature or expiry) is not a page
+            // error — the token is unusable, so drop it and bounce to the
+            // login page. 403 stays a visible error: that is permission,
+            // not session death. The promise never resolves so no page
+            // code runs against the dead session while navigating.
+            const code = payload && payload.error && payload.error.details
+                ? payload.error.details.code : '';
+            if (response.status === 401 &&
+                (code === 'invalid_token' || code === 'token_expired')) {
+                localStorage.removeItem('access_token');
+                localStorage.removeItem('user_info');
+                window.location.href = '/login';
+                return new Promise(function() {});
+            }
             throw new Error(message || ('HTTP ' + response.status + ' — this action is operator-gated'));
         }
         if (!response.ok) {
