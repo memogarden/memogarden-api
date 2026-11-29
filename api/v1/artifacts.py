@@ -31,14 +31,21 @@ from flask import Blueprint, jsonify, request, send_file
 from api.artifact_spans import content_version_of, spans_for, status_for
 from system.core import get_core
 from system.exceptions import PermissionDenied, ResourceNotFound, ValidationError
-from system.soil import get_soil
-from utils import uid
+from system.soil import (
+    Fact,
+    SystemRelation,
+    current_day,
+    generate_soil_uuid,
+    get_soil,
+)
+from utils import isodatetime, uid
 
 from ..middleware.decorators import _authenticate_jwt
 from ..middleware.scope_access import (
     active_scope_for,
     enforcement_enabled,
     filter_visible,
+    inherit_derived_scopes,
     item_visible,
     public_scope_uuids,
     requester_has_all_scopes,
@@ -54,6 +61,14 @@ _LIST_LIMIT_CAP = 500
 _SEARCH_LIMIT_CAP = 200
 
 _DEFAULT_STORE = "~/.local/share/memogarden/attachments"
+
+# The remediation-request convention (register 2026-11-29, operator
+# rulings): the request is a Message fact (its OWN type) carrying this
+# protocol + lane, related to its originator Artifact via `triggers` —
+# the kind's first user. The outcome Document answers with `result_of`.
+REMEDIATION_PROTOCOL = "remediation.request.v1"
+REMEDIATION_LANE = "triage"
+DEFAULT_REMEDIATION_ENGINE = "glm-ocr"
 
 
 def _store_root() -> Path:
@@ -488,21 +503,116 @@ def get_artifact(uuid: str):
         },
         "source_fact": source_fact,
         "document": _document_block(source.get("document_uuid")),
+        "remediation": _remediation_requests(entity["uuid"]),
     })
 
 
 def _document_block(doc_uuid: str | None) -> dict | None:
-    """The linked Document fact's liveness for the detail view — a
-    superseded Document means this artifact was derived from a stale
-    version (the UI surfaces it; remediation mints the successor)."""
+    """The linked Document fact for the detail view — liveness plus the
+    engine/format context the provenance strip renders. A superseded
+    Document means this artifact was derived from a stale version (the
+    UI surfaces it; remediation mints the successor). A missing row
+    (fixture artifacts, backfill race) reports live with no engine —
+    the strip renders "File → Artifact" for those."""
     if not doc_uuid:
         return None
-    sup = _document_states([doc_uuid]).get(uid.strip_prefix(doc_uuid))
+    plain = uid.strip_prefix(doc_uuid)
+    with get_soil() as soil:
+        row = soil._get_connection().execute(
+            "SELECT uuid, data, metadata, superseded_by FROM item "
+            "WHERE _type = 'Document' AND uuid IN (?, ?)",
+            (plain, uid.add_soil_prefix(plain)),
+        ).fetchone()
+    if row is None:
+        return {
+            "uuid": uid.add_soil_prefix(plain),
+            "live": True,
+            "superseded_by": None,
+            "engine": None,
+            "format": None,
+            "pages": None,
+        }
+    data = json.loads(row["data"]) if row["data"] else {}
+    metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+    sup = row["superseded_by"]
     return {
-        "uuid": uid.add_soil_prefix(doc_uuid),
+        "uuid": uid.add_soil_prefix(row["uuid"]),
         "live": sup is None,
         "superseded_by": uid.add_soil_prefix(sup) if sup else None,
+        "engine": metadata.get("engine"),
+        "format": data.get("format"),
+        "pages": data.get("pages"),
     }
+
+
+def _remediation_requests(artifact_uuid: str) -> list[dict]:
+    """The causation chain read-back for one artifact: each
+    `Artifact —triggers→ Message` remediation request with its outcome
+    Document(s) (`Document —result_of→ Message`). Completion state is
+    the relation graph — a request with no outcome is still pending."""
+    plain = uid.strip_prefix(artifact_uuid)
+    requests: list[dict] = []
+    with get_soil() as soil:
+        conn = soil._get_connection()
+        rels = conn.execute(
+            "SELECT target, created_at FROM system_relation "
+            "WHERE kind = 'triggers' AND source IN (?, ?) "
+            "AND target_type = 'item' ORDER BY created_at DESC, rowid DESC",
+            (plain, uid.add_core_prefix(plain)),
+        ).fetchall()
+        for rel in rels:
+            t_plain = uid.strip_prefix(rel["target"])
+            mrow = conn.execute(
+                "SELECT uuid, data, metadata, realized_at FROM item "
+                "WHERE _type = 'Message' AND uuid IN (?, ?)",
+                (t_plain, uid.add_soil_prefix(t_plain)),
+            ).fetchone()
+            if mrow is None:
+                continue
+            mdata = json.loads(mrow["data"]) if mrow["data"] else {}
+            mmeta = json.loads(mrow["metadata"]) if mrow["metadata"] else {}
+            if mmeta.get("protocol") != REMEDIATION_PROTOCOL:
+                continue
+            try:
+                body = json.loads(mdata.get("body")) if mdata.get("body") else {}
+            except (TypeError, json.JSONDecodeError):
+                body = {}
+            outcomes: list[dict] = []
+            out_rels = conn.execute(
+                "SELECT source FROM system_relation "
+                "WHERE kind = 'result_of' AND target IN (?, ?)",
+                (t_plain, uid.add_soil_prefix(t_plain)),
+            ).fetchall()
+            for o in out_rels:
+                o_plain = uid.strip_prefix(o["source"])
+                drow = conn.execute(
+                    "SELECT uuid, data, metadata, superseded_by FROM item "
+                    "WHERE _type = 'Document' AND uuid IN (?, ?)",
+                    (o_plain, uid.add_soil_prefix(o_plain)),
+                ).fetchone()
+                if drow is None:
+                    continue
+                ddata = json.loads(drow["data"]) if drow["data"] else {}
+                dmeta = json.loads(drow["metadata"]) if drow["metadata"] else {}
+                sup = drow["superseded_by"]
+                outcomes.append({
+                    "uuid": uid.add_soil_prefix(drow["uuid"]),
+                    "engine": dmeta.get("engine") or "",
+                    "format": ddata.get("format") or "",
+                    "live": sup is None,
+                    "superseded_by": uid.add_soil_prefix(sup) if sup else None,
+                })
+            requests.append({
+                "uuid": uid.add_soil_prefix(mrow["uuid"]),
+                "from": mmeta.get("from") or mdata.get("sender") or "",
+                "lane": mmeta.get("lane") or "",
+                "body": body,
+                "reason": body.get("reason") or "",
+                "engine": body.get("engine") or "",
+                "outcomes": outcomes,
+                "realized_at": mrow["realized_at"],
+            })
+    return requests
 
 
 @artifacts_bp.get("/<uuid>/file")
@@ -594,3 +704,119 @@ def artifact_spans(uuid):
         "status": status,
         "spans": spans,
     })
+
+
+@artifacts_bp.post("/<uuid>/flag")
+def flag_artifact(uuid: str):
+    """Flag this artifact's recognition as bad — mint the remediation
+    REQUEST (register 2026-11-29, operator rulings).
+
+    The request is a `Message` fact (its OWN type, not a Note extension):
+    data.body = JSON {action, artifact_uuid, document_uuid,
+    attachment_uuid, engine, reason}, metadata.protocol/lane/from mark
+    the convention + lane + requester, metadata.derived_from names the
+    source Attachment (SG-9 — the message inherits its scopes, falling
+    back to the artifact's own). The artifact row itself is untouched
+    (the request never rides artifact.data). The `triggers` relation is
+    the causation edge — remediation is the kind's first user.
+
+    The dispatcher (triage lane, timer tail over the change_log) routes
+    the minted message to the GLM-OCR handler; a superseding Document
+    answers with `result_of`. Re-flagging after an outcome mints a fresh
+    request — no mutable status field exists on facts.
+
+    Body: {reason: str required, engine: str optional (defaults to
+    glm-ocr — the D7 recovery path; docling's knob-exhausted scan-table
+    case)}. Returns 201 with the minted message + relation uuids.
+    """
+    _authenticate_jwt()
+    entity = _load_artifact(uuid)
+    if entity is None:
+        raise ResourceNotFound(
+            "Artifact not found",
+            {"uuid": uid.add_core_prefix(uid.strip_prefix(uuid))},
+        )
+    _gate(entity)
+
+    body_in = request.get_json(silent=True) or {}
+    reason = (body_in.get("reason") or "").strip()
+    if not reason:
+        raise ValidationError(
+            "reason is required — say what the extraction got wrong",
+            {"reason": reason},
+        )
+    engine = (body_in.get("engine") or DEFAULT_REMEDIATION_ENGINE).strip()
+
+    data = entity["data"]
+    source = data.get("source") or {}
+    attachment_uuid = source.get("attachment_uuid")
+    document_uuid = source.get("document_uuid")
+    if not attachment_uuid:
+        raise ValidationError(
+            "Artifact has no source attachment — nothing to re-extract "
+            "(captured notes are not flaggable)",
+            {"uuid": uid.add_core_prefix(entity["uuid"])},
+        )
+
+    actor = _jwt_actor()
+    payload_body = {
+        "action": "remediate",
+        "artifact_uuid": uid.add_core_prefix(entity["uuid"]),
+        "document_uuid": uid.add_soil_prefix(document_uuid) if document_uuid else None,
+        "attachment_uuid": uid.add_soil_prefix(attachment_uuid),
+        "engine": engine,
+        "reason": reason,
+    }
+    metadata = {
+        "protocol": REMEDIATION_PROTOCOL,
+        "lane": REMEDIATION_LANE,
+        "from": actor,
+        # SG-9 marker: the source Attachment's current labels are copied
+        # below; an unlabeled source falls back to the artifact's own.
+        "derived_from": attachment_uuid,
+    }
+
+    now = isodatetime.now()
+    with get_soil() as soil:
+        inherit_derived_scopes(metadata, soil)
+        if not metadata.get("scopes"):
+            artifact_scopes = [
+                uid.strip_prefix(s) for s in data.get("scopes") or []
+                if isinstance(s, str)
+            ]
+            if artifact_scopes:
+                metadata["scopes"] = artifact_scopes
+        msg_uuid = soil.create_fact(Fact(
+            uuid=generate_soil_uuid(),
+            _type="Message",
+            realized_at=now,
+            canonical_at=now,
+            data={
+                "label": f"Remediation request — {data.get('label') or 'artifact'}",
+                "content_type": "application/json",
+                "body": json.dumps(payload_body, ensure_ascii=False),
+                "sender": actor,
+            },
+            metadata=metadata,
+            integrity_hash=None,
+            fidelity="full",
+        ))
+        relation_uuid = soil.create_relation(SystemRelation(
+            uuid=generate_soil_uuid(),
+            kind="triggers",
+            source=entity["uuid"],  # entity uuid as stored
+            source_type="entity",
+            target=msg_uuid,
+            target_type="item",
+            created_at=current_day(),
+        ))
+
+    return jsonify({
+        "message": {
+            "uuid": uid.add_soil_prefix(msg_uuid),
+            "lane": REMEDIATION_LANE,
+            "protocol": REMEDIATION_PROTOCOL,
+            "body": payload_body,
+        },
+        "relation_uuid": relation_uuid,
+    }), 201

@@ -64,6 +64,11 @@ api_v1_bp.register_blueprint(operator_bp)
 from .artifacts import artifacts_bp  # noqa: E402 (blueprint wiring)
 api_v1_bp.register_blueprint(artifacts_bp)
 
+# Register document reads (the remediation loop's read half: the
+# engine-generated Document facts behind artifacts — list/detail/payload)
+from .documents import documents_bp  # noqa: E402 (blueprint wiring)
+api_v1_bp.register_blueprint(documents_bp)
+
 # Register calendar Event review actions (RFC-014 §6: mark-occurred)
 from .events import calendar_events_bp  # noqa: E402 (blueprint wiring)
 api_v1_bp.register_blueprint(calendar_events_bp)
