@@ -345,12 +345,60 @@ def get_document(uuid: str):
                 continue
             requests.append(_message_summary(mrow))
 
+        source_file = _source_file_block(
+            conn, json.loads(row["metadata"] or "{}").get("derived_from")
+        )
+
     return jsonify({
         "document": _document_row_payload(row),
         "chain": chain,
         "derived_artifacts": derived_rows,
         "requests": requests,
+        "source_file": source_file,
     })
+
+
+def _source_file_block(conn, fact_uuid: str | None) -> dict | None:
+    """The Attachment fact a Document was derived from — the original file
+    the engine read (the document view's 'original file' link). None when
+    the reference is unset or dangles (the UI falls back to the bare
+    derived_from uuid)."""
+    if not fact_uuid:
+        return None
+    plain = uid.strip_prefix(fact_uuid)
+    row = conn.execute(
+        "SELECT uuid, data, realized_at FROM item "
+        "WHERE _type = 'Attachment' AND uuid IN (?, ?)",
+        (plain, uid.add_soil_prefix(plain)),
+    ).fetchone()
+    if row is None:
+        return None
+    data = json.loads(row["data"]) if row["data"] else {}
+    return {
+        "uuid": uid.add_soil_prefix(row["uuid"]),
+        "filename": data.get("filename"),
+        "size": data.get("size"),
+        "mime_type": data.get("mime_type"),
+        "realized_at": row["realized_at"],
+    }
+
+
+def _serve_store_path(content_path: str, mimetype: str, ctx_uuid: str):
+    """Send one store-relative content_path — resolved under the store
+    root and never trusted verbatim (the containment guard the payload
+    and artifact /file routes apply)."""
+    root = _store_root().resolve()
+    candidate = (root / content_path).resolve()
+    if not candidate.is_relative_to(root):
+        raise PermissionDenied(
+            "content_path escapes the attachment store",
+            {"uuid": uid.add_soil_prefix(ctx_uuid)},
+        )
+    if not candidate.is_file():
+        raise ResourceNotFound(
+            "Stored content missing", {"content_path": str(content_path)}
+        )
+    return send_file(candidate, mimetype=mimetype, conditional=True)
 
 
 @documents_bp.get("/<uuid>/payload")
@@ -376,16 +424,46 @@ def get_document_payload(uuid: str):
             "Document carries no content_path",
             {"uuid": uid.add_soil_prefix(row["uuid"])},
         )
+    return _serve_store_path(content_path, "application/json", row["uuid"])
 
-    root = _store_root().resolve()
-    candidate = (root / content_path).resolve()
-    if not candidate.is_relative_to(root):
-        raise PermissionDenied(
-            "content_path escapes the attachment store",
+
+@documents_bp.get("/<uuid>/file")
+def get_document_file(uuid: str):
+    """The ORIGINAL file's bytes — the derived_from Attachment's store
+    content (the document view's 'Open original file' link). Inline only
+    for the PDF allowlist, anything else opaque (a tampered fact cannot
+    render inline on an api-origin response — the artifact /file rule)."""
+    _authenticate_jwt()
+    with get_soil() as soil:
+        conn = soil._get_connection()
+        row = _load_document_row(conn, uuid)
+        if row is None:
+            raise ResourceNotFound("Document not found", {"uuid": uid.add_soil_prefix(uuid)})
+        _gate(row)
+        metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+        plain = uid.strip_prefix(metadata.get("derived_from") or "")
+        fact_row = None
+        if plain:
+            fact_row = conn.execute(
+                "SELECT data FROM item WHERE _type = 'Attachment' AND uuid IN (?, ?)",
+                (plain, uid.add_soil_prefix(plain)),
+            ).fetchone()
+    if fact_row is None:
+        raise ResourceNotFound(
+            "Document has no source attachment",
             {"uuid": uid.add_soil_prefix(row["uuid"])},
         )
-    if not candidate.is_file():
+
+    fact_data = json.loads(fact_row["data"]) if fact_row["data"] else {}
+    content_path = fact_data.get("content_path")
+    if not content_path:
         raise ResourceNotFound(
-            "Stored content missing", {"content_path": str(content_path)}
+            "Source attachment carries no content_path",
+            {"uuid": uid.add_soil_prefix(row["uuid"])},
         )
-    return send_file(candidate, mimetype="application/json", conditional=True)
+    mime = fact_data.get("mime_type")
+    return _serve_store_path(
+        content_path,
+        mime if mime == "application/pdf" else "application/octet-stream",
+        row["uuid"],
+    )
