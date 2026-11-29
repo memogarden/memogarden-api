@@ -384,3 +384,92 @@ def test_json_is_json(client, auth_headers):
     r = client.get("/api/v1/artifacts", headers=auth_headers)
     assert r.is_json
     assert json.loads(r.get_data(as_text=True))["artifacts"] == []
+
+
+# ============================================================================
+# Document staleness — linked Document fact superseded → artifact stale
+# ============================================================================
+
+def _make_document_fact(attachment_uuid: str,
+                        superseded_by: str | None = None) -> str:
+    with get_soil() as soil:
+        uuid = soil.create_fact(Fact(
+            uuid=generate_soil_uuid(),
+            _type="Document",
+            realized_at=isodatetime.now(),
+            canonical_at=isodatetime.now(),
+            data={"content_type": "application/json",
+                  "format": "docling_document",
+                  "sha256": "d" * 64, "content_path": "aa/bb/doc.json",
+                  "size": 1234, "pages": 2},
+            metadata={"derived_from": attachment_uuid,
+                      "engine": "docling", "engine_version": "2.153.0",
+                      "scopes": []},
+            integrity_hash=None,
+            fidelity="full",
+        ))
+        if superseded_by:
+            soil._get_connection().execute(
+                "UPDATE item SET superseded_by = ? WHERE uuid = ?",
+                (superseded_by, uuid),
+            )
+            soil._get_connection().commit()
+    return uuid
+
+
+def _link_document(core, artifact_uuid: str, doc_uuid: str) -> None:
+    entity = core.entity.get_by_id(artifact_uuid)
+    data = entity["data"]
+    data.setdefault("source", {})["document_uuid"] = doc_uuid
+    core.entity.update_data(artifact_uuid, data)
+    core._conn.commit()
+
+
+def test_live_document_surfaced(client, core, auth_headers):
+    att = _make_attachment_fact("doc.pdf", "a" * 64, "aa/bb/doc.pdf")
+    art = _make_artifact(core, "Doc", "content", attachment_uuid=att)
+    doc = _make_document_fact(att)
+    _link_document(core, art, doc)
+
+    r = client.get("/api/v1/artifacts", headers=auth_headers).get_json()
+    row = next(a for a in r["artifacts"] if a["uuid"] == f"core_{art}")
+    assert row["document"]["uuid"].endswith(doc)
+    assert row["document"]["live"] is True
+    assert row["document_stale"] is False
+
+    d = client.get(f"/api/v1/artifacts/{art}", headers=auth_headers).get_json()
+    assert d["document"]["live"] is True
+
+
+def test_superseded_document_marks_artifact_stale(client, core, auth_headers):
+    att = _make_attachment_fact("doc2.pdf", "b" * 64, "aa/bb/doc2.pdf")
+    art = _make_artifact(core, "Doc2", "content", attachment_uuid=att)
+    doc = _make_document_fact(att, superseded_by="soil_successor-uuid")
+    _link_document(core, art, doc)
+
+    r = client.get("/api/v1/artifacts?document_stale=true",
+                   headers=auth_headers).get_json()
+    assert [a["uuid"] for a in r["artifacts"]] == [f"core_{art}"]
+
+    all_rows = client.get("/api/v1/artifacts?document_stale=false",
+                          headers=auth_headers).get_json()
+    assert all_rows["artifacts"] == []
+
+    d = client.get(f"/api/v1/artifacts/{art}", headers=auth_headers).get_json()
+    assert d["document"]["live"] is False
+    assert d["document"]["superseded_by"] == "soil_successor-uuid"
+
+
+def test_document_stale_bad_value_400(client, auth_headers):
+    r = client.get("/api/v1/artifacts/search?document_stale=maybe",
+                   headers=auth_headers)
+    assert r.status_code == 400
+
+
+def test_artifact_without_document_link_has_no_staleness(client, core,
+                                                         auth_headers):
+    _make_artifact(core, "Plain", "content")
+    r = client.get("/api/v1/artifacts", headers=auth_headers).get_json()
+    row = r["artifacts"][0]
+    assert row["document"] is None
+    assert row["document_stale"] is False

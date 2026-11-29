@@ -111,6 +111,7 @@ def _artifact_row(entity: dict) -> dict:
     data = entity.get("data") or {}
     extraction = data.get("extraction") or {}
     classification = data.get("classification") or {}
+    source = data.get("source") or {}
     return {
         "uuid": uid.add_core_prefix(entity["uuid"]),
         "label": data.get("label") or "",
@@ -125,7 +126,44 @@ def _artifact_row(entity: dict) -> dict:
         "content_type": data.get("content_type") or "",
         "created_at": entity.get("created_at"),
         "updated_at": entity.get("updated_at"),
+        "_document_uuid": source.get("document_uuid"),
     }
+
+
+def _document_states(doc_uuids: list[str]) -> dict[str, str | None]:
+    """Bulk liveness of the linked Document facts: plain uuid ->
+    superseded_by (None = live). One soil query per page. item.uuid
+    stores the prefixed form, so the query uses the references as given
+    and the result keys normalize to plain."""
+    given = sorted({u for u in doc_uuids if u})
+    if not given:
+        return {}
+    ph = ", ".join("?" for _ in given)
+    with get_soil() as soil:
+        rows = soil._get_connection().execute(
+            f"SELECT uuid, superseded_by FROM item WHERE uuid IN ({ph})",
+            given,
+        ).fetchall()
+    return {uid.strip_prefix(r["uuid"]): r["superseded_by"] for r in rows}
+
+
+def _annotate_documents(rows: list[dict]) -> None:
+    """Convert each row's private _document_uuid into the public
+    `document` block: {uuid, live, superseded_by}. A superseded Document
+    means the artifact was derived from a stale version — surfaced per
+    the operator's visibility ruling, reusing the fact's own
+    superseded_by column (no new ontology)."""
+    states = _document_states([r["_document_uuid"] for r in rows
+                               if r.get("_document_uuid")])
+    for r in rows:
+        du = r.pop("_document_uuid", None)
+        sup = states.get(uid.strip_prefix(du)) if du else None
+        r["document"] = ({
+            "uuid": uid.add_soil_prefix(du),
+            "live": sup is None,
+            "superseded_by": uid.add_soil_prefix(sup) if sup else None,
+        } if du else None)
+        r["document_stale"] = bool(du and sup is not None)
 
 
 def _load_artifact(uuid: str, core=None) -> dict | None:
@@ -201,8 +239,14 @@ def list_artifacts():
 
     entities, total = _list_entities(doc_class, scope_uuid, limit, offset)
     entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
+    rows = [_artifact_row(e) for e in entities]
+    _annotate_documents(rows)
+    stale_filter = (request.args.get("document_stale") or "").strip().lower()
+    if stale_filter in ("true", "false"):
+        wanted = stale_filter == "true"
+        rows = [r for r in rows if r["document_stale"] == wanted]
     return jsonify({
-        "artifacts": [_artifact_row(e) for e in entities],
+        "artifacts": rows,
         "total": total,
         "offset": offset,
         "limit": limit,
@@ -228,11 +272,21 @@ def search_artifacts():
     limit = _int_arg("limit", 50, _SEARCH_LIMIT_CAP)
     offset = _int_arg("offset", 0, _OFFSET_CAP)
     scope_uuid = _resolve_scope_ref(scope_ref) if scope_ref else None
+    stale_filter = (request.args.get("document_stale") or "").strip().lower()
+    if stale_filter not in ("", "true", "false"):
+        raise ValidationError(
+            "document_stale must be true or false",
+            {"document_stale": stale_filter},
+        )
 
     if not q:
         entities, total = _list_entities(doc_class, scope_uuid, limit, offset)
         entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
         rows = [_artifact_row(e) for e in entities]
+        _annotate_documents(rows)
+        if stale_filter in ("true", "false"):
+            wanted = stale_filter == "true"
+            rows = [r for r in rows if r["document_stale"] == wanted]
         return jsonify({
             "mode": "recent",
             "q": "",
@@ -278,7 +332,15 @@ def search_artifacts():
 
         if mode == "keyword_fallback":
             rows = _keyword_page(q, limit, offset, scope_uuid, doc_class)
-            next_offset = offset + limit if len(rows) == limit else None
+
+        _annotate_documents(rows)
+        if stale_filter in ("true", "false"):
+            wanted = stale_filter == "true"
+            rows = [r for r in rows if r["document_stale"] == wanted]
+        if mode != "lexical":
+            # the lexical walk's offsets are candidate-list positions —
+            # they survive as computed; only SQL-paged modes recompute
+            next_offset = offset + len(rows) if rows and len(rows) == limit else None
             has_more = len(rows) == limit
 
     return jsonify({
@@ -415,15 +477,32 @@ def get_artifact(uuid: str):
                 "canonical_at": fact_row["canonical_at"],
             }
 
+    row = _artifact_row(entity)
+    row.pop("_document_uuid", None)
     return jsonify({
         "artifact": {
-            **_artifact_row(entity),
+            **row,
             "content": data.get("content") or "",
             "source": source,
             "classification": data.get("classification") or {},
         },
         "source_fact": source_fact,
+        "document": _document_block(source.get("document_uuid")),
     })
+
+
+def _document_block(doc_uuid: str | None) -> dict | None:
+    """The linked Document fact's liveness for the detail view — a
+    superseded Document means this artifact was derived from a stale
+    version (the UI surfaces it; remediation mints the successor)."""
+    if not doc_uuid:
+        return None
+    sup = _document_states([doc_uuid]).get(uid.strip_prefix(doc_uuid))
+    return {
+        "uuid": uid.add_soil_prefix(doc_uuid),
+        "live": sup is None,
+        "superseded_by": uid.add_soil_prefix(sup) if sup else None,
+    }
 
 
 @artifacts_bp.get("/<uuid>/file")
