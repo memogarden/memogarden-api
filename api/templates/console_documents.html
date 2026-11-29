@@ -32,6 +32,11 @@
         <option value="mixed">mixed → triage</option>
         <option value="unknown">unknown</option>
     </select>
+    <select id="staleFilter" class="border border-gray-300 dark:border-gray-600 rounded-lg px-2 py-1.5 text-sm bg-transparent">
+        <option value="">any document state</option>
+        <option value="true">stale document (superseded)</option>
+        <option value="false">current document</option>
+    </select>
     <button id="searchBtn" class="px-4 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700">Search</button>
     <span id="modeInfo" class="text-xs text-gray-400 dark:text-gray-500"></span>
 </div>
@@ -89,7 +94,7 @@ function renderResults(items, append) {
                 ${typeof it.score === 'number' ? `<span class="text-xs text-indigo-500 flex-shrink-0" title="full-text rank">${Math.round(100 * it.score)}</span>` : ''}
             </div>
             <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                <span class="${it.doc_class === 'mixed' ? 'text-amber-600 dark:text-amber-400 font-medium' : ''}">${esc(it.doc_class)}</span> · ${it.pages ? esc(it.pages) + 'p · ' : ''}${fmtTime(it.updated_at)}
+                <span class="${it.doc_class === 'mixed' ? 'text-amber-600 dark:text-amber-400 font-medium' : ''}">${esc(it.doc_class)}</span>${it.document_stale ? ' <span class="text-rose-600 dark:text-rose-400 font-medium" title="the linked Document was superseded — this artifact may be stale">⧗ stale</span>' : ''} · ${it.pages ? esc(it.pages) + 'p · ' : ''}${fmtTime(it.updated_at)}
                 ${scopeChips(it.scopes) ? '· ' + scopeChips(it.scopes) : ''}
                 · <span class="underline decoration-dotted doc-file cursor-pointer" data-uuid="${esc(it.uuid)}">PDF</span>
                 · <span class="doc-open underline decoration-dotted">${esc(it.uuid.slice(0, 13))}…</span>
@@ -148,6 +153,10 @@ async function openDoc(uuid) {
         body.innerHTML = `
             <h3 class="text-base font-semibold text-gray-900 dark:text-gray-100 break-words">${esc(a.label || a.uuid)}</h3>
             <div class="text-xs text-gray-500 dark:text-gray-400">${meta} ${scopeChips(a.scopes) ? '· ' + scopeChips(a.scopes) : ''}</div>
+            ${a.document && !a.document.live ? `<div class="w-full text-xs bg-rose-50 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-lg px-3 py-2">
+                ⧗ This artifact was derived from a <b>superseded Document</b> — it may be stale.
+                Successor: <span class="font-mono">${esc(a.document.superseded_by || '')}</span>
+              </div>` : ''}
             <div class="flex flex-wrap gap-2 pt-1">
                 <button id="openPdfBtn" class="px-3 py-1.5 text-xs bg-blue-600 text-white rounded-lg hover:bg-blue-700">Open source PDF</button>
                 ${(cls.evidence || []).map(e => `<span class="text-xs text-gray-400 self-center" title="classification evidence">${esc(e)}</span>`).join('')}
@@ -192,6 +201,8 @@ async function runSearch(reset) {
     if (q) params.set('q', q);
     if (scope) params.set('scope', scope);
     if (docClass) params.set('doc_class', docClass);
+    const stale = document.getElementById('staleFilter').value;
+    if (stale) params.set('document_stale', stale);
     params.set('limit', '50');
     params.set('offset', String(offset));
     const el = document.getElementById('results');
@@ -215,6 +226,7 @@ document.getElementById('searchBtn').addEventListener('click', () => runSearch(t
 document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') runSearch(true); });
 document.getElementById('scopeFilter').addEventListener('change', () => runSearch(true));
 document.getElementById('docClassFilter').addEventListener('change', () => runSearch(true));
+document.getElementById('staleFilter').addEventListener('change', () => runSearch(true));
 document.getElementById('moreBtn').addEventListener('click', () => runSearch(false));
 (async function init() {
     await runSearch(true);
