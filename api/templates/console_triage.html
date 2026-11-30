@@ -577,15 +577,25 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
 });
 
-document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', function() {
-    activeTab = this.dataset.tab;
+function setTab(name) {
+    activeTab = name;
     document.querySelectorAll('.tab').forEach(b => b.className = 'tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400');
-    this.className = 'tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium';
-    document.getElementById('factsList').classList.toggle('hidden', activeTab !== 'facts');
-    document.getElementById('entitiesList').classList.toggle('hidden', activeTab !== 'entities');
-    document.getElementById('docsPanel').classList.toggle('hidden', activeTab !== 'documents');
-    if (activeTab === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
+    const btn = document.querySelector(`.tab[data-tab="${name}"]`);
+    if (btn) btn.className = 'tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium';
+    document.getElementById('factsList').classList.toggle('hidden', name !== 'facts');
+    document.getElementById('entitiesList').classList.toggle('hidden', name !== 'entities');
+    document.getElementById('docsPanel').classList.toggle('hidden', name !== 'documents');
+    if (name === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
+    // the tab survives force-refresh via ?tab= — a bare /console/triage
+    // always opens Facts (operator: no last-visited cookie semantics)
+    history.replaceState(null, '', name === 'facts' ? '/console/triage' : `/console/triage?tab=${name}`);
+}
+document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', function() {
+    setTab(this.dataset.tab);
 }));
+// deep-link: ?tab=documents (or entities) opens that tab directly
+const initialTab = new URLSearchParams(location.search).get('tab');
+if (['entities', 'documents'].includes(initialTab)) setTab(initialTab);
 
 // ---- Item detail modal ----
 // The triage endpoint already returns each item's full data + metadata, so
@@ -922,7 +932,7 @@ async function selectDoc(uuid, rowNode) {
                 <button id="docPdfBtn" class="px-3 py-1.5 text-xs bg-blue-600 text-white rounded-lg hover:bg-blue-700">Open source PDF</button>
                 <span class="text-xs text-gray-400 self-center">${esc(a.uuid)}</span>
             </div>
-            <pre class="text-xs leading-relaxed whitespace-pre-wrap bg-gray-50 dark:bg-gray-800 text-gray-800 dark:text-gray-200 rounded-lg p-3">${esc(a.content)}</pre>`;
+            <pre class="text-xs leading-relaxed whitespace-pre overflow-x-auto bg-gray-50 dark:bg-gray-800 text-gray-800 dark:text-gray-200 rounded-lg p-3">${esc(a.content)}</pre>`;
         pane.querySelector('#docPdfBtn').addEventListener('click', () => openPdf(uuid));
         const closeBtn = pane.querySelector('#docCloseBtn');
         if (closeBtn) closeBtn.addEventListener('click', () => {
