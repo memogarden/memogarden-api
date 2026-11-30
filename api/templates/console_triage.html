@@ -593,9 +593,11 @@ function setTab(name) {
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', function() {
     setTab(this.dataset.tab);
 }));
-// deep-link: ?tab=documents (or entities) opens that tab directly
+// deep-link: ?tab=documents (or entities) opens that tab directly — the
+// restore CALL runs at the end of the documents-review script block, because
+// setTab('documents') needs runDocSearch + docsLoaded which parse later
+// (calling it here threw and silently aborted the rest of this block)
 const initialTab = new URLSearchParams(location.search).get('tab');
-if (['entities', 'documents'].includes(initialTab)) setTab(initialTab);
 
 // ---- Item detail modal ----
 // The triage endpoint already returns each item's full data + metadata, so
@@ -1033,6 +1035,10 @@ document.getElementById('docClassFilter').addEventListener('change', () => runDo
 document.getElementById('docReviewFilter').addEventListener('change', () => runDocSearch(true));
 document.getElementById('staleFilter').addEventListener('change', () => runDocSearch(true));
 document.getElementById('docMoreBtn').addEventListener('click', () => runDocSearch(false));
+
+// deep-link restore (see the initialTab read in the first script block):
+// everything setTab('documents') touches is defined by here
+if (['entities', 'documents'].includes(initialTab)) setTab(initialTab);
 </script>
 
 {% endblock %}
