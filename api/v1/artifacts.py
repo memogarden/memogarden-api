@@ -181,8 +181,18 @@ def _annotate_documents(rows: list[dict]) -> None:
         r["document_stale"] = bool(du and sup is not None)
 
 
-def _load_artifact(uuid: str, core=None) -> dict | None:
-    """One live Artifact entity row (data JSON parsed), or None.
+def _load_artifact(uuid: str, core=None,
+                   allow_superseded: bool = False) -> dict | None:
+    """One Artifact entity row (data JSON parsed), or None.
+
+    Superseded rows are excluded by default — every list/search/queue
+    surface is live-only (the _list_entities WHERE clause, the FTS
+    live_only probe, the keyword fallback's superseded_by IS NULL inside
+    core.entity.search, and the lexical walk's re-check). The explicit-
+    UUID display routes (detail / file / spans) pass allow_superseded:
+    a superseded artifact stays viewable when asked for BY UUID, per
+    the operator visibility ruling (2026-11-30) — lists never surface
+    superseded rows, explicit display must.
 
     Pass `core` to reuse an open connection (the search walk re-loads up
     to `limit` hits — one connection, not one per hit).
@@ -190,13 +200,15 @@ def _load_artifact(uuid: str, core=None) -> dict | None:
     plain = uid.strip_prefix(uuid)
     if core is None:
         with get_core() as core:
-            return _load_artifact(uuid, core=core)
+            return _load_artifact(uuid, core=core,
+                                  allow_superseded=allow_superseded)
 
+    sql = ("SELECT uuid, type, data, created_at, updated_at, superseded_by "
+           "FROM entity WHERE uuid IN (?, ?) AND type = 'Artifact'")
+    if not allow_superseded:
+        sql += " AND superseded_by IS NULL"
     row = core._conn.execute(
-        "SELECT uuid, type, data, created_at, updated_at, superseded_by "
-        "FROM entity WHERE uuid IN (?, ?) AND type = 'Artifact' "
-        "AND superseded_by IS NULL",
-        (plain, uid.add_core_prefix(plain)),
+        sql, (plain, uid.add_core_prefix(plain)),
     ).fetchone()
     if row is None:
         return None
@@ -503,9 +515,14 @@ def _list_entities(doc_class: str, scope_uuid: str | None, limit: int,
 
 @artifacts_bp.get("/<uuid>")
 def get_artifact(uuid: str):
-    """One document: full content, provenance, and its source fact."""
+    """One document: full content, provenance, and its source fact.
+
+    Explicit-UUID display serves superseded artifacts too (operator
+    visibility ruling 2026-11-30): the row carries `superseded: true`
+    + `superseded_by` so the UI can mark it — lists never surface them,
+    only explicit UUID requests do."""
     _authenticate_jwt()
-    entity = _load_artifact(uuid)
+    entity = _load_artifact(uuid, allow_superseded=True)
     if entity is None:
         raise ResourceNotFound("Artifact not found", {"uuid": uuid})
     _gate(entity)
@@ -536,6 +553,9 @@ def get_artifact(uuid: str):
 
     row = _artifact_row(entity)
     row.pop("_document_uuid", None)
+    sup = entity.get("superseded_by")
+    row["superseded"] = sup is not None
+    row["superseded_by"] = uid.add_core_prefix(sup) if sup else None
     return jsonify({
         "artifact": {
             **row,
@@ -663,9 +683,10 @@ def get_artifact_file(uuid: str):
 
     Serves the PDF exactly as ingested (sha256-verified at ingest; the
     path is resolved under the store root and never trusted verbatim).
-    """
+    Explicit-UUID display: superseded artifacts are served too (the
+    detail view's PDF pane needs them)."""
     _authenticate_jwt()
-    entity = _load_artifact(uuid)
+    entity = _load_artifact(uuid, allow_superseded=True)
     if entity is None:
         raise ResourceNotFound("Artifact not found", {"uuid": uuid})
     _gate(entity)
@@ -724,10 +745,11 @@ def artifact_spans(uuid):
     Artifact Handler and persisted by the bridge. status: `ok` (spans
     follow, ordered by document position) · `pending` (§15.6 step 4 — the
     producer was down at commit; the sweep fills it) · `none` (never
-    chunked — pre-span artifact).
+    chunked — pre-span artifact). Explicit-UUID display serves superseded
+    artifacts (same ruling as the detail route).
     """
     _authenticate_jwt()
-    entity = _load_artifact(uuid)
+    entity = _load_artifact(uuid, allow_superseded=True)
     if entity is None:
         raise ResourceNotFound(
             "Artifact not found", {"uuid": uid.add_core_prefix(uid.strip_prefix(uuid))}

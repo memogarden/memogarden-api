@@ -167,7 +167,7 @@ def test_detail_includes_content_and_source_fact(client, core, auth_headers):
     assert body["source_fact"]["uuid"].startswith("soil_")
 
 
-def test_detail_404s_unknown_and_superseded(client, core, auth_headers):
+def test_detail_404s_unknown_uuid(client, core, auth_headers):
     _make_artifact(core, "x", "hello")
     r = client.get("/api/v1/artifacts/core_does-not-exist", headers=auth_headers)
     assert r.status_code == 404
@@ -544,3 +544,69 @@ def test_review_bad_verdict_400(client, auth_headers):
 def test_review_pending_param_validation(client, auth_headers):
     r = client.get("/api/v1/artifacts?review=soon", headers=auth_headers)
     assert r.status_code == 400
+
+
+# ============================================================================
+# Superseded-visibility ruling (operator, 2026-11-30): lists never surface
+# superseded artifacts; explicit-UUID display (detail / file / spans) does.
+# ============================================================================
+
+def _supersede(core, uuid: str, successor: str) -> None:
+    """Point one artifact row at its successor — the column sits outside
+    the content hash (the dispatch lane's supersede_old_document rule)."""
+    core._conn.execute(
+        "UPDATE entity SET superseded_by = ? WHERE uuid = ?",
+        (successor, uuid),
+    )
+    core._conn.commit()
+
+
+def test_lists_exclude_superseded_artifacts(client, core, auth_headers):
+    keep = _make_artifact(core, "Keep", "charges table one")
+    dup = _make_artifact(core, "Dup", "charges table one")
+    _supersede(core, dup, keep)
+
+    listed = client.get("/api/v1/artifacts", headers=auth_headers).get_json()
+    assert [a["uuid"] for a in listed["artifacts"]] == [f"core_{keep}"]
+
+    pending = client.get("/api/v1/artifacts?review=pending",
+                         headers=auth_headers).get_json()
+    assert [a["uuid"] for a in pending["artifacts"]] == [f"core_{keep}"]
+
+    kw = client.get("/api/v1/artifacts/search?q=charges",
+                    headers=auth_headers).get_json()
+    assert [a["uuid"] for a in kw["results"]] == [f"core_{keep}"]
+
+
+def test_detail_serves_superseded_with_marker(client, core, auth_headers):
+    keep = _make_artifact(core, "Keep", "one")
+    dup = _make_artifact(core, "Dup", "one")
+    _supersede(core, dup, keep)
+
+    r = client.get(f"/api/v1/artifacts/core_{dup}", headers=auth_headers)
+    assert r.status_code == 200
+    body = r.get_json()["artifact"]
+    assert body["superseded"] is True
+    assert body["superseded_by"] == f"core_{keep}"
+
+    live = client.get(f"/api/v1/artifacts/core_{keep}",
+                      headers=auth_headers).get_json()["artifact"]
+    assert live["superseded"] is False
+    assert live["superseded_by"] is None
+
+
+def test_file_serves_superseded_source(client, core, auth_headers, tmp_path,
+                                       monkeypatch):
+    store = tmp_path / "attachments"
+    rel = "ab/cd/dup.pdf"
+    (store / "ab" / "cd").mkdir(parents=True)
+    (store / rel).write_bytes(FIXTURE_PDF)
+    monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
+
+    keep, _ = _make_artifact_with_fact(core, "Keep", "one", content_path=rel)
+    dup, _ = _make_artifact_with_fact(core, "Dup", "one", content_path=rel)
+    _supersede(core, dup, keep)
+
+    r = client.get(f"/api/v1/artifacts/{dup}/file", headers=auth_headers)
+    assert r.status_code == 200
+    assert r.data == FIXTURE_PDF
