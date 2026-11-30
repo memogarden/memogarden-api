@@ -822,7 +822,7 @@ async function loadQueue() {
 // (GLM-OCR re-extraction, superseding Document, stale badge clears on
 // re-derive).
 let SCOPE_BY_UUID = {};
-let docOffset = 0, docsLoaded = false, docReachedEnd = false, currentDoc = null;
+let docsLoaded = false, docReachedEnd = false, currentDoc = null;
 
 document.addEventListener('console:overview', (evt) => {
     for (const s of (evt.detail.scopes || [])) {
@@ -894,7 +894,7 @@ async function openPdf(uuid) {
 let previewAbort = null;
 async function selectDoc(uuid, rowNode) {
     currentDoc = uuid;
-    document.querySelectorAll('#docListPane [data-uuid]').forEach(n => {
+    document.querySelectorAll('#docListPane div[data-uuid]').forEach(n => {
         if (n.getAttribute('data-uuid') === uuid) n.classList.add('ring-2', 'ring-blue-500');
         else n.classList.remove('ring-2', 'ring-blue-500');
     });
@@ -968,10 +968,17 @@ async function reviewDoc(uuid, verdict, btn) {
             const d = await r.json().catch(() => ({}));
             throw new Error(d.error ? (d.error.message || r.status) : r.status);
         }
-        const rowNode = btn.closest('[data-uuid]');
+        // closest() starts at the button itself and the buttons carry
+        // data-uuid — target the row div explicitly or only the button goes.
+        const rowNode = btn.closest('div[data-uuid]');
         if (rowNode) {
             const wasCurrent = currentDoc === uuid;
             rowNode.remove();
+            if (docReachedEnd && !document.querySelector('#docListPane div[data-uuid]')) {
+                document.getElementById('docListPane').innerHTML =
+                    '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-6 text-center text-gray-400 dark:text-gray-500 text-sm">Review queue empty — every document has a verdict.</div>';
+                document.getElementById('docMoreBtn').classList.add('hidden');
+            }
             if (wasCurrent) {
                 currentDoc = null;
                 const pane = document.getElementById('docPreviewPane');
@@ -992,15 +999,18 @@ async function runDocSearch(reset) {
     const docClass = document.getElementById('docClassFilter').value;
     const reviewF = document.getElementById('docReviewFilter').value;
     const stale = document.getElementById('staleFilter').value;
-    if (reset) { docOffset = 0; docReachedEnd = false; }
+    if (reset) { docReachedEnd = false; }
     const params = new URLSearchParams();
     if (q) params.set('q', q);
     if (docClass) params.set('doc_class', docClass);
     if (reviewF) params.set('review', reviewF);
     if (stale) params.set('document_stale', stale);
     params.set('limit', '50');
-    params.set('offset', String(docOffset));
     const el = document.getElementById('docListPane');
+    // Verdicts remove rows client-side and the server-side pending list
+    // shrinks with them — paging from a stored offset would skip one
+    // pending document per cleared row, so offset = rendered rows always.
+    params.set('offset', String(reset ? 0 : el.querySelectorAll('div[data-uuid]').length));
     try {
         const endpoint = q ? '/api/v1/artifacts/search' : '/api/v1/artifacts';
         const r = await api(endpoint + '?' + params.toString());
@@ -1011,7 +1021,6 @@ async function runDocSearch(reset) {
         renderDocList(results || [], !reset);
         docReachedEnd = typeof r.has_more === 'boolean' ? !r.has_more : ((results || []).length < 50);
         document.getElementById('docMoreBtn').classList.toggle('hidden', docReachedEnd);
-        docOffset = Number.isInteger(r.next_offset) ? r.next_offset : (docOffset + (results || []).length);
     } catch (err) {
         el.innerHTML = `<div class="text-red-600 dark:text-red-400 text-sm p-3">Search failed: ${esc(err.message)}</div>`;
         document.getElementById('docMoreBtn').classList.add('hidden');
