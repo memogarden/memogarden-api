@@ -25,7 +25,7 @@ from utils import uid
 
 from ..middleware.decorators import _authenticate_jwt
 from ..middleware.scope_access import enforcement_enabled
-from ..search_daemon import INDEXED_TYPES, index_lag, index_watermark
+from ..search_daemon import INDEXED_TYPES, TYPE_ALIASES, index_lag, index_watermark
 from ..search_daemon import rerank_scores as daemon_rerank
 from ..search_daemon import search as daemon_search
 from ..series import series_key, series_stats
@@ -896,7 +896,8 @@ def items_search():
 
     q = (request.args.get("q") or "").strip()
     scope_ref = (request.args.get("scope") or "").strip()
-    types = [t.strip() for t in (request.args.get("type") or "").split(",")
+    types = [TYPE_ALIASES.get(t.strip(), t.strip())
+             for t in (request.args.get("type") or "").split(",")
              if t.strip()]
     try:
         limit = max(1, min(int(request.args.get("limit", "50")), 200))

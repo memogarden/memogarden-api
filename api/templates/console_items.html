@@ -23,7 +23,7 @@
     </select>
     <select id="typeFilter" class="border border-gray-300 dark:border-gray-600 rounded-lg px-2 py-1.5 text-sm bg-transparent">
         <option value="">any type</option>
-        <option>Email</option><option>Attachment</option><option>Note</option>
+        <option>Email</option><option>File</option><option>Note</option>
         <option>Entry</option><option>Event</option>
     </select>
     <button id="searchBtn" class="px-4 py-1.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700">Search</button>
@@ -38,7 +38,7 @@
 
 {% block console_scripts %}
 <script>
-const TYPES = ['Email', 'Attachment', 'Note', 'Entry', 'Event'];
+const TYPES = ['Email', 'File', 'Note', 'Entry', 'Event'];
 let SCOPE_BY_UUID = {};
 let offset = 0, lastQuery = {q: '', scope: '', type: ''}, reachedEnd = false;
 

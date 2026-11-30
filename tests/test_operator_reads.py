@@ -221,12 +221,12 @@ def _soil_relation(child: str, parent: str) -> None:
 
 
 def test_triage_families_soil_contained_by(client, auth_headers, core):
-    """Attachment -> email families group via soil system_relation (the
+    """File -> email families group via soil system_relation (the
     console previously only read core user_relation, which has no rows, so
     gmail families never rendered)."""
     triage = _make_scope(core, "Triage / Untrusted")
     parent = _fact("Email", {"title": "thread parent"}, {"scopes": [triage], "account": "gmail"})
-    child = _fact("Attachment", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": parent})
+    child = _fact("File", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": parent})
     _soil_relation(child, parent)
 
     response = client.get("/api/v1/triage", headers=auth_headers)
@@ -241,7 +241,7 @@ def test_triage_families_follow_supersedes_multi_hop(client, auth_headers, core)
     supersedes chain (here two hops) to the LIVE parent version."""
     triage = _make_scope(core, "Triage / Untrusted")
     old_parent = _fact("Email", {"title": "v1"}, {"scopes": [triage], "account": "gmail"})
-    child = _fact("Attachment", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": old_parent})
+    child = _fact("File", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": old_parent})
     _soil_relation(child, old_parent)
     mid_parent = _fact("Email", {"title": "v2"}, {"scopes": [triage], "account": "gmail"})
     with get_soil() as soil:
@@ -257,12 +257,12 @@ def test_triage_families_follow_supersedes_multi_hop(client, auth_headers, core)
 
 
 def test_triage_orphan_stub_soil_relation(client, auth_headers, core):
-    """Attachment whose parent is not in the window (filed elsewhere /
+    """File whose parent is not in the window (filed elsewhere /
     unscoped) gets a stub resolved via the soil relation, so the console
     captions the orphan instead of showing a mystery row."""
     triage = _make_scope(core, "Triage / Untrusted")
     parent = _fact("Email", {"title": "filed elsewhere"}, {"scopes": []})
-    child = _fact("Attachment", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": parent})
+    child = _fact("File", {"filename": "invoice.pdf"}, {"scopes": [triage], "email_uuid": parent})
     _soil_relation(child, parent)
 
     response = client.get("/api/v1/triage", headers=auth_headers)
@@ -281,7 +281,7 @@ def test_triage_orphan_stub_follows_supersedes(client, auth_headers, core):
     prefixed item rows."""
     triage = _make_scope(core, "Triage / Untrusted")
     old_parent = _fact("Email", {"title": "v1"}, {"scopes": []})
-    child = _fact("Attachment", {"filename": "invoice.pdf"},
+    child = _fact("File", {"filename": "invoice.pdf"},
                   {"scopes": [triage], "email_uuid": old_parent})
     _soil_relation(child, old_parent)
     mid_parent = _fact("Email", {"title": "v2"}, {"scopes": []})
@@ -320,7 +320,7 @@ def test_triage_pulls_in_undecided_parent(client, auth_headers, core):
 
     parent = _dated_fact("Email", {"title": "older triage email"},
                          {"scopes": [triage], "account": "gmail"}, older)
-    child = _dated_fact("Attachment", {"filename": "invoice.pdf"},
+    child = _dated_fact("File", {"filename": "invoice.pdf"},
                         {"scopes": [triage], "email_uuid": parent}, now)
     _soil_relation(child, parent)
 
@@ -346,7 +346,7 @@ def test_triage_pulled_parent_groups_sibling_litter(client, auth_headers, core):
     def _dated_fact(filename, canonical_at):
         with get_soil() as soil:
             return soil.create_fact(Fact(
-                uuid=generate_soil_uuid(), _type="Attachment",
+                uuid=generate_soil_uuid(), _type="File",
                 realized_at=now, canonical_at=canonical_at,
                 data={"filename": filename},
                 metadata={"scopes": [triage]}, integrity_hash=None, fidelity="full",
@@ -391,7 +391,7 @@ def test_triage_pulls_in_undecided_entity_parent(client, auth_headers, core):
     core._conn.commit()
     parent_prefixed = "core_" + parent_uuid
 
-    child = _fact("Attachment", {"filename": "x.bin"}, {"scopes": [triage]})
+    child = _fact("File", {"filename": "x.bin"}, {"scopes": [triage]})
     core._conn.execute(
         "INSERT INTO user_relation (uuid, kind, source, source_type, target, "
         "target_type, time_horizon, last_access_at, created_at) "

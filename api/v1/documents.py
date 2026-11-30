@@ -214,7 +214,7 @@ def _message_summary(row) -> dict:
 def list_documents():
     """List Document facts, newest first.
 
-    ?engine= exact engine filter · ?derived_from= the source Attachment's
+    ?engine= exact engine filter · ?derived_from= the source File's
     uuid · ?live=true|false|all (default all) · ?limit/?offset page.
     Visibility runs the §4.5 predicate post-fetch (SG-10) — the total
     reflects the fetched window when filtering hides rows (the same
@@ -359,7 +359,7 @@ def get_document(uuid: str):
 
 
 def _source_file_block(conn, fact_uuid: str | None) -> dict | None:
-    """The Attachment fact a Document was derived from — the original file
+    """The File fact a Document was derived from — the original file
     the engine read (the document view's 'original file' link). None when
     the reference is unset or dangles (the UI falls back to the bare
     derived_from uuid)."""
@@ -368,7 +368,7 @@ def _source_file_block(conn, fact_uuid: str | None) -> dict | None:
     plain = uid.strip_prefix(fact_uuid)
     row = conn.execute(
         "SELECT uuid, data, realized_at FROM item "
-        "WHERE _type = 'Attachment' AND uuid IN (?, ?)",
+        "WHERE _type = 'File' AND uuid IN (?, ?)",
         (plain, uid.add_soil_prefix(plain)),
     ).fetchone()
     if row is None:
@@ -429,7 +429,7 @@ def get_document_payload(uuid: str):
 
 @documents_bp.get("/<uuid>/file")
 def get_document_file(uuid: str):
-    """The ORIGINAL file's bytes — the derived_from Attachment's store
+    """The ORIGINAL file's bytes — the derived_from File's store
     content (the document view's 'Open original file' link). Inline only
     for the PDF allowlist, anything else opaque (a tampered fact cannot
     render inline on an api-origin response — the artifact /file rule)."""
@@ -445,7 +445,7 @@ def get_document_file(uuid: str):
         fact_row = None
         if plain:
             fact_row = conn.execute(
-                "SELECT data FROM item WHERE _type = 'Attachment' AND uuid IN (?, ?)",
+                "SELECT data FROM item WHERE _type = 'File' AND uuid IN (?, ?)",
                 (plain, uid.add_soil_prefix(plain)),
             ).fetchone()
     if fact_row is None:

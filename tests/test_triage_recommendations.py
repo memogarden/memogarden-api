@@ -221,7 +221,7 @@ def test_items_search_recent_and_filters(client, auth_headers, core):
             canonical_at="2026-11-22T09:00:00+00:00",
             data={"title": "alpha email", "description": None, "summary": None},
             metadata={"scopes": [triage]}, integrity_hash=None, fidelity="full"))
-        soil.create_fact(Fact(uuid=generate_soil_uuid(), _type="Attachment",
+        soil.create_fact(Fact(uuid=generate_soil_uuid(), _type="File",
             realized_at="2026-11-22T08:00:00+00:00",
             canonical_at="2026-11-22T08:00:00+00:00",
             data={"filename": "beta file"}, metadata={"scopes": [hh]},
@@ -231,8 +231,8 @@ def test_items_search_recent_and_filters(client, auth_headers, core):
     body = resp.get_json()
     assert body["mode"] == "recent"
     assert [r["title"] for r in body["results"]][:2] == ["alpha email", "beta file"]
-    resp = client.get("/api/v1/items/search?type=Attachment", headers=auth_headers)
-    assert all(r["type"] == "Attachment" for r in resp.get_json()["results"])
+    resp = client.get("/api/v1/items/search?type=File", headers=auth_headers)
+    assert all(r["type"] == "File" for r in resp.get_json()["results"])
     resp = client.get(f"/api/v1/items/search?scope={hh}", headers=auth_headers)
     assert all("beta" in r["title"] for r in resp.get_json()["results"])
     resp = client.get("/api/v1/items/search?scope=Household", headers=auth_headers)

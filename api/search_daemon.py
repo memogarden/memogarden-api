@@ -54,8 +54,13 @@ def _cache_dir() -> Path:
 # Fact types the semantic index embeds — mirrors TYPES in
 # memogarden-search/build_search_index.py. Only changes to these are ever
 # reflected by the index's catch-up, so only they count toward its lag.
-INDEXED_TYPES = ("Email", "Attachment", "Note", "Entry", "Event")
+INDEXED_TYPES = ("Email", "File", "Note", "Entry", "Event")
 _LAG_CAP = 1000   # reported lag stops counting here ("1000+ behind")
+
+# Old name of the File fact type (renamed 2026-11-30) — accepted forever in
+# ?type= so existing links and scripts keep working (the ?type= gate
+# silently drops unknown values, which would otherwise degrade to "all").
+TYPE_ALIASES = {"Attachment": "File"}
 
 
 def index_watermark() -> int | None:

@@ -757,7 +757,7 @@ def flag_artifact(uuid: str):
     data.body = JSON {action, artifact_uuid, document_uuid,
     attachment_uuid, engine, reason}, metadata.protocol/lane/from mark
     the convention + lane + requester, metadata.derived_from names the
-    source Attachment (SG-9 — the message inherits its scopes, falling
+    source File (SG-9 — the message inherits its scopes, falling
     back to the artifact's own). The artifact row itself is untouched
     (the request never rides artifact.data). The `triggers` relation is
     the causation edge — remediation is the kind's first user.
@@ -837,7 +837,7 @@ def _mint_remediation_request(entity: dict, engine: str,
         "protocol": REMEDIATION_PROTOCOL,
         "lane": REMEDIATION_LANE,
         "from": actor,
-        # SG-9 marker: the source Attachment's current labels are copied
+        # SG-9 marker: the source File's current labels are copied
         # below; an unlabeled source falls back to the artifact's own.
         "derived_from": attachment_uuid,
     }

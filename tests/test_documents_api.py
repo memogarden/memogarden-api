@@ -3,7 +3,7 @@ artifact flag mint.
 
 - GET  /api/v1/documents            — list (engine/derived_from/live filters)
 - GET  /api/v1/documents/<uuid>     — detail incl. chain + derived + requests
-                                       + source_file (the original Attachment)
+                                       + source_file (the original File)
 - GET  /api/v1/documents/<uuid>/payload — the engine payload's store bytes
 - GET  /api/v1/documents/<uuid>/file    — the original file's store bytes
 - GET  /api/v1/artifacts/<uuid>     — document block enriched + remediation
@@ -45,7 +45,7 @@ def _make_attachment_fact(filename: str, content_path: str | None = None,
     with get_soil() as soil:
         return soil.create_fact(Fact(
             uuid=generate_soil_uuid(),
-            _type="Attachment",
+            _type="File",
             realized_at=isodatetime.now(),
             canonical_at=isodatetime.now(),
             data=data,
