@@ -30,6 +30,11 @@
     <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-2">Files <span class="text-xs text-gray-400 dark:text-gray-500">(contained family)</span></h3>
     <div id="attList" class="space-y-2"></div>
 </div>
+
+<div class="mt-4" id="chainSection">
+    <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100 mb-2">Derived chain <span class="text-xs text-gray-400 dark:text-gray-500">(File → Documents → Artifacts — a scope decision here offers to follow)</span></h3>
+    <div id="chainList" class="space-y-2"></div>
+</div>
 {% endblock %}
 
 {% block console_scripts %}
@@ -101,7 +106,11 @@ function attachBodyFrame(d) {
 // (cleared, or scoped elsewhere) and parents are never rewritten; the
 // status line reports what was skipped. Data passes through unchanged;
 // the live uuid moves forward and /item/<old-uuid> still resolves.
+// D8: the derived chain (File → Documents → Artifacts) follows the same
+// undecided-only policy, and artifacts whose Document was amended get
+// their source.document_uuid migrated (cascadeChainScopes, console_base).
 let FILES = [];
+let CHAIN = null;
 
 function memberState(m) {
     const sc = (m.metadata || {}).scopes;
@@ -114,7 +123,7 @@ function memberState(m) {
 }
 
 async function amendOne(uuid2, data, metadata, scopes) {
-    await mg({ op: 'amend', target: uuid2, data,
+    return await mg({ op: 'amend', target: uuid2, data,
                metadata: { ...metadata, scopes } });
 }
 
@@ -128,18 +137,53 @@ async function amendScopes(scopes) {
         if (st === 'triage' || st === 'never') members.push(a);
         else skipped.push(`${(a.data || {}).filename || a.uuid.slice(0, 13)} (${st})`);
     }
-    if (members.length > 1 &&
-        !confirm(`File ${members.length} items (item + undecided family members) to the selected scope?` +
+    // D8: undecided live chain members follow the same decision.
+    const chain = (ITEM.type === 'File' || ITEM.type === 'Document')
+        ? CHAIN : null;
+    const docUuidMap = {};
+    const chainBlocks = [];
+    if (chain) {
+        for (const b of [].concat(chain.file || [])
+                .concat(chain.documents || [])
+                .concat(chain.artifacts || [])) {
+            if (!b.live || b.uuid === ITEM.uuid) continue;
+            const sc = (b.scopes || []).map(s => String(s).replace(/^(soil_|core_)/, ''));
+            const undecided = sc.length === 0 ||
+                (TRIAGE_SCOPE && sc.length === 1 && sc[0] === TRIAGE_SCOPE);
+            if (undecided) chainBlocks.push(b);
+            else skipped.push(`${chainMemberLine(b)} (decided)`);
+        }
+    }
+    const total = members.length + chainBlocks.length;
+    if (total > 1 &&
+        !confirm(`File ${total} items to the selected scope?` +
+                 (chainBlocks.length ? `\nDerived chain follows: ${chainBlocks.map(chainMemberLine).join(', ')}` : '') +
                  (skipped.length ? `\nSkipped (already decided): ${skipped.join(', ')}` : ''))) {
         return;
     }
-    msg.textContent = `amending ${members.length} item(s)…`;
+    msg.textContent = `amending ${total} item(s)…`;
     try {
         for (const m of members) {
-            await amendOne(m.uuid, m.data, m.metadata, scopes);
+            const res = await amendOne(m.uuid, m.data, m.metadata, scopes);
+            // An amended Document moves uuid — seed the map so the
+            // cascade migrates every derived artifact's pointer to it.
+            if (m === ITEM && ITEM.type === 'Document' &&
+                res && res.result && res.result.uuid) {
+                docUuidMap[ITEM.uuid] = res.result.uuid;
+            }
         }
-        msg.textContent = 'done — reloading live version';
-        setTimeout(() => location.reload(), 600);
+        if (chain && chainBlocks.length) {
+            const casc = await cascadeChainScopes(chain, scopes, {
+                triageScopeUuid: TRIAGE_SCOPE,
+                excludeUuid: ITEM.uuid,
+                docUuidMap,
+            });
+            msg.textContent = `done — ${casc.applied.length} chain member(s) followed` +
+                (casc.skipped.length ? `, ${casc.skipped.length} skipped (decided)` : '');
+        } else {
+            msg.textContent = 'done — reloading live version';
+        }
+        setTimeout(() => location.reload(), 900);
     } catch (err) {
         msg.textContent = 'failed: ' + err.message;
     }
@@ -195,9 +239,37 @@ document.getElementById('makePublicBtn').addEventListener('click', () => {
                 </div>`;
             }).join('')
             : '<div class="text-xs text-gray-400 dark:text-gray-500">No files.</div>';
+
+        // D8: the derived chain behind this item (File/Document entries
+        // only — other types 404 → the section stays hidden). Artifact
+        // members render without a browse link (/item is facts-only).
+        CHAIN = await fetchChain(ITEM.uuid).catch(() => null);
+        renderChain();
     } catch (err) {
         body.innerHTML = `<div class="text-red-600 dark:text-red-400">Failed to load: ${esc(err.message)}</div>`;
     }
 })();
+
+function renderChain() {
+    const section = document.getElementById('chainSection');
+    const el = document.getElementById('chainList');
+    if (!section || !el) return;
+    const blocks = CHAIN
+        ? [].concat(CHAIN.file || []).concat(CHAIN.documents || []).concat(CHAIN.artifacts || [])
+        : [];
+    if (!blocks.length) {
+        section.classList.add('hidden');
+        return;
+    }
+    el.innerHTML = blocks.map(b => {
+        const inner = b.type === 'Artifact'
+            ? `<div class="font-medium">${esc(b.label || b.uuid)}</div>`
+            : `<div class="font-medium">${itemLink(b.uuid, b.label || b.uuid, '')}</div>`;
+        return `<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 text-sm">
+            ${inner}
+            <div class="text-xs text-gray-500 dark:text-gray-400">${esc(b.type)}${b.origin_path ? ' · ' + esc(b.origin_path) : ''} · ${b.live ? '' : '<span class="text-rose-600 dark:text-rose-400">(superseded)</span> '}${scopeChips(b.scopes)}</div>
+        </div>`;
+    }).join('');
+}
 </script>
 {% endblock %}

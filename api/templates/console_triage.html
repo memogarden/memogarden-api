@@ -491,6 +491,23 @@ async function applyPublicOne(uuid) {
     }
 }
 
+// D8: derived-chain members follow the decision — undecided live members
+// only (Triage-labeled or never-labeled); decided members come back as
+// `skipped` and are never rewritten. Non-chain items 404 → no-op.
+async function cascadeChainFor(targetUuid, scopeUuids) {
+    const chain = await fetchChain(targetUuid).catch(() => null);
+    if (!chain) return { applied: [], skipped: [] };
+    return await cascadeChainScopes(chain, scopeUuids, {
+        triageScopeUuid: TRIAGE_SCOPE,
+        excludeUuid: targetUuid,
+    });
+}
+
+function chainSkipNote(casc) {
+    if (!casc.skipped.length) return '';
+    return ` — chain: ${casc.applied.length} member(s) filed, ${casc.skipped.length} skipped (already decided): ${casc.skipped.map(chainMemberLine).join(', ')}`;
+}
+
 async function makePublic(targetUuid, kind) {
     clearError();
     const family = familyOf(targetUuid);
@@ -502,7 +519,10 @@ async function makePublic(targetUuid, kind) {
     const { targets, swept } = sweepTargets(targetUuid);
     try {
         for (const u of targets) await applyPublicOne(u);
+        const casc = await cascadeChainFor(targetUuid, []);
         removeFromQueue(swept[0]);
+        if (casc.skipped.length) showError('Made public' + chainSkipNote(casc));
+        else if (casc.applied.length) location.reload();
     } catch (error) {
         showError('Make public failed: ' + error.message);
     }
@@ -516,14 +536,21 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
     if (!confirm(`Make ${total} item(s) (${families.length} rows incl. members) public? They become visible to every principal (unscoped).`)) return;
     this.disabled = true;
     let failures = 0;
+    let cascaded = 0;
+    const skipNotes = [];
     for (const fam of families) {
         try {
             for (const u of fam) await applyPublicOne(u);
+            const casc = await cascadeChainFor(fam[0], []);
+            cascaded += casc.applied.length;
+            if (casc.skipped.length) skipNotes.push(chainSkipNote(casc));
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
     if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
+    else if (skipNotes.length) showError(skipNotes.join('; '));
+    else if (cascaded) location.reload();
 });
 
 // Amend overlays metadata wholesale — send the full desired scope list.
@@ -552,7 +579,10 @@ async function relabel(targetUuid, kind, scopeUuids) {
     const { targets, swept } = sweepTargets(targetUuid);
     try {
         for (const u of targets) await applyRelabelOne(u, scopeUuids);
+        const casc = await cascadeChainFor(targetUuid, scopeUuids);
         removeFromQueue(swept[0]);
+        if (casc.skipped.length) showError('Filed' + chainSkipNote(casc));
+        else if (casc.applied.length) location.reload();
     } catch (error) {
         showError('Relabel failed: ' + error.message);
     }
@@ -567,14 +597,21 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     const total = families.reduce((n, fam) => n + fam.length, 0);
     this.disabled = true;
     let failures = 0;
+    let cascaded = 0;
+    const skipNotes = [];
     for (const fam of families) {
         try {
             for (const u of fam) await applyRelabelOne(u, [dest]);
+            const casc = await cascadeChainFor(fam[0], [dest]);
+            cascaded += casc.applied.length;
+            if (casc.skipped.length) skipNotes.push(chainSkipNote(casc));
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
     if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
+    else if (skipNotes.length) showError(skipNotes.join('; '));
+    else if (cascaded) location.reload();
 });
 
 function setTab(name) {
@@ -824,11 +861,15 @@ async function loadQueue() {
 // (GLM-OCR re-extraction, superseding Document, stale badge clears on
 // re-derive).
 let SCOPE_BY_UUID = {};
+let TRIAGE_SCOPE = null; // D8 undecided-member test for the chain cascade
 let docsLoaded = false, docReachedEnd = false, currentDoc = null;
 
 document.addEventListener('console:overview', (evt) => {
     for (const s of (evt.detail.scopes || [])) {
         SCOPE_BY_UUID[s.uuid.replace(/^(soil_|core_)/, '')] = (s.data ? s.data.label : s.label) || s.uuid;
+        if ((s.data ? s.data.label : s.label) === 'Triage / Untrusted') {
+            TRIAGE_SCOPE = s.uuid.replace(/^(soil_|core_)/, '');
+        }
     }
 }, { once: true });
 

@@ -175,6 +175,78 @@
         return api('/mg', { method: 'POST', body: payload });
     }
 
+    // ---- D8 derived-chain helpers (statement register D8) ------------
+    // The File → Document(s) → Artifact(s) lineage behind one member
+    // uuid (GET /api/v1/chains/<uuid>, JWT-only) and the scope cascade
+    // across its undecided members. Writes stay on /mg: facts amend (the
+    // uuid moves forward — /item/<old> still resolves), artifacts edit
+    // in place, and every artifact whose Document was amended gets its
+    // source.document_uuid migrated (a bare amend would stale-ify the
+    // derived pointer — the D8-correct reference migration).
+
+    async function fetchChain(uuid) {
+        const r = await fetch('/api/v1/chains/' + encodeURIComponent(uuid), {
+            headers: { Authorization: 'Bearer ' + localStorage.access_token },
+        });
+        if (r.status === 404) return null; // not a chain member — caller no-ops
+        if (!r.ok) throw new Error('chain lookup failed: HTTP ' + r.status);
+        return r.json();
+    }
+
+    // Cascade destScopes across the chain's UNDECIDED live members (no
+    // scopes, or Triage-only): decided members are skipped and reported,
+    // never rewritten. excludeUuid is the entry the caller already
+    // applied; docUuidMap seeds old→amended Document uuids so artifact
+    // pointers follow. Returns {applied, skipped} chain blocks.
+    async function cascadeChainScopes(chain, destScopes, opts) {
+        opts = opts || {};
+        const triage = opts.triageScopeUuid || null;
+        const exclude = opts.excludeUuid || null;
+        const docUuidMap = opts.docUuidMap || {};
+        const applied = [];
+        const skipped = [];
+        const blocks = []
+            .concat(chain.file || [])
+            .concat(chain.documents || [])
+            .concat(chain.artifacts || []);
+        for (const b of blocks) {
+            if (!b.live) continue;
+            if (exclude && b.uuid === exclude) continue;
+            const sc = (b.scopes || []).map(s => String(s).replace(/^(soil_|core_)/, ''));
+            const undecided = sc.length === 0 ||
+                (triage && sc.length === 1 && sc[0] === triage);
+            if (!undecided) { skipped.push(b); continue; }
+            const env = await mg({ op: 'get', target: b.uuid });
+            const item = (env && env.result) || env;
+            if (b.type === 'Artifact') {
+                const set = Object.assign({}, item.data, { scopes: destScopes });
+                const src = item.data && item.data.source;
+                if (src && src.document_uuid && docUuidMap[src.document_uuid]) {
+                    set.source = Object.assign({}, src,
+                        { document_uuid: docUuidMap[src.document_uuid] });
+                }
+                await mg({ op: 'edit', target: item.uuid, set: set });
+            } else {
+                const env2 = await mg({
+                    op: 'amend', target: item.uuid, data: item.data,
+                    metadata: Object.assign({}, item.metadata, { scopes: destScopes }),
+                });
+                const amended = (env2 && env2.result) || env2;
+                if (b.type === 'Document' && amended && amended.uuid) {
+                    docUuidMap[item.uuid] = amended.uuid;
+                }
+            }
+            applied.push(b);
+        }
+        return { applied, skipped };
+    }
+
+    // One-line label for confirm/status text ("Document stmt.pdf").
+    function chainMemberLine(b) {
+        return b.type + ' ' + (b.label || String(b.uuid).slice(0, 13)) +
+            (b.live ? '' : ' (superseded)');
+    }
+
     function showError(message) {
         const box = document.getElementById('globalError');
         box.textContent = message;

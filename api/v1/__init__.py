@@ -69,6 +69,11 @@ api_v1_bp.register_blueprint(artifacts_bp)
 from .documents import documents_bp  # noqa: E402 (blueprint wiring)
 api_v1_bp.register_blueprint(documents_bp)
 
+# Register derived-chain reads (statement register D8: the File →
+# Document(s) → Artifact(s) lineage behind one member uuid)
+from .chains import chains_bp  # noqa: E402 (blueprint wiring)
+api_v1_bp.register_blueprint(chains_bp)
+
 # Register calendar Event review actions (RFC-014 §6: mark-occurred)
 from .events import calendar_events_bp  # noqa: E402 (blueprint wiring)
 api_v1_bp.register_blueprint(calendar_events_bp)
