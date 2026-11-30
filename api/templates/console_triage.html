@@ -975,6 +975,10 @@ async function reviewDoc(uuid, verdict, btn) {
         const rowNode = btn.closest('div[data-uuid]');
         if (rowNode) {
             const wasCurrent = currentDoc === uuid;
+            // auto-advance: the row taking the cleared row's place (fall back
+            // to the previous sibling at list tail — all remaining rows are
+            // un-verdicted, so either neighbour is a valid next review)
+            const nextRow = rowNode.nextElementSibling || rowNode.previousElementSibling;
             rowNode.remove();
             if (docReachedEnd && !document.querySelector('#docListPane div[data-uuid]')) {
                 document.getElementById('docListPane').innerHTML =
@@ -984,8 +988,13 @@ async function reviewDoc(uuid, verdict, btn) {
             if (wasCurrent) {
                 currentDoc = null;
                 const pane = document.getElementById('docPreviewPane');
-                pane.innerHTML = 'Verdict recorded. Select the next document to review.';
-                pane.classList.add('text-gray-400', 'dark:text-gray-500');
+                const nextUuid = nextRow instanceof Element ? nextRow.getAttribute('data-uuid') : null;
+                if (nextUuid) {
+                    selectDoc(nextUuid, nextRow);
+                } else {
+                    pane.innerHTML = 'Verdict recorded. Select the next document to review.';
+                    pane.classList.add('text-gray-400', 'dark:text-gray-500');
+                }
             }
         }
         const cnt = document.getElementById('cntDocs');
