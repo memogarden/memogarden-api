@@ -35,7 +35,7 @@
         </div>
     </header>
 
-    <div class="max-w-7xl mx-auto px-4 py-6 sm:px-6 lg:px-8 flex flex-col lg:flex-row gap-6">
+    <div class="{% block console_container %}max-w-7xl{% endblock %} mx-auto px-4 py-6 sm:px-6 lg:px-8 flex flex-col lg:flex-row gap-6">
         <!-- Sidebar -->
         <aside class="lg:w-56 flex-shrink-0">
             <nav id="consoleNav" data-page="{% block console_page %}{% endblock %}" class="flex gap-1 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
