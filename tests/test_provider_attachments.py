@@ -1,8 +1,8 @@
-"""Attachment facts through the provider runtime (RFC-012 §4.9).
+"""File facts through the provider runtime (RFC-012 §4.9).
 
 Since 2026-11-20 gmail's attachments flow through sync() as runtime dicts
 (the rss/sessions pattern), so they pass _to_fact → _apply_scope_policy →
-create_fact like every other fact — this pins that seam: an Attachment
+create_fact like every other fact — this pins that seam: a File
 yield is stored, scope-stamped per the effective (account-over-provider)
 policy, and linked contained_by via the provider's create_relations hook.
 """
@@ -21,7 +21,7 @@ from system.soil.fact import Fact, generate_soil_uuid
 
 
 class {class_name}:
-    """Yields an Attachment for a parent fact it creates in __init__ —
+    """Yields a File for a parent fact it creates in __init__ —
     mirroring gmail, whose extractor reads the already-stored parent email's
     uuid from Soil."""
 
@@ -45,7 +45,7 @@ class {class_name}:
     def sync(self, since=None):
         now = datetime.now(timezone.utc).isoformat()
         yield {{
-            "type": "Attachment",
+            "type": "File",
             "data": {{
                 "filename": "report.pdf", "mime_type": "application/pdf",
                 "size": 3, "sha256": "abc", "title": "report.pdf",
@@ -60,7 +60,7 @@ class {class_name}:
         }}
 
     def create_relations(self, fact):
-        if (getattr(fact, "_type", "") or "") != "Attachment":
+        if (getattr(fact, "_type", "") or "") != "File":
             return []
         parent = (fact.metadata or {{}}).get("email_uuid")
         if not parent:
@@ -128,7 +128,7 @@ def triage_scoped(client, auth_headers):
 def _attachments(client, auth_headers):
     query = client.post(
         "/mg",
-        json={"op": "query", "target_type": "fact", "type": "Attachment"},
+        json={"op": "query", "target_type": "fact", "type": "File"},
         headers=auth_headers,
     )
     assert query.status_code == 200, query.get_json()

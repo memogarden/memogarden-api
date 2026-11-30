@@ -37,7 +37,7 @@ def _make_attachment_fact(filename: str, sha256: str, content_path: str | None,
     with get_soil() as soil:
         uuid = soil.create_fact(Fact(
             uuid=generate_soil_uuid(),
-            _type="Attachment",
+            _type="File",
             realized_at=isodatetime.now(),
             canonical_at=isodatetime.now(),
             data=data,

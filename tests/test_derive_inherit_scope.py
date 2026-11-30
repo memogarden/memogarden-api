@@ -66,7 +66,7 @@ def _add(client, headers, data, metadata=None, _type="Note"):
 
 def _document(client, auth_headers, labels=()):
     """A source document carrying the given labels. (A baseline type: the
-    add verb does not take Attachment — providers create those.)"""
+    add verb does not take File (renamed from Attachment, 2026-11-30) — providers create those.)"""
     metadata = {"scopes": list(labels)} if labels else None
     return _add(
         client, auth_headers,
@@ -292,7 +292,7 @@ class {class_name}:
         self.parent_uuid = None
         with get_soil() as soil:
             fact = Fact(
-                uuid=generate_soil_uuid(), _type="Attachment",
+                uuid=generate_soil_uuid(), _type="File",
                 realized_at=now, canonical_at=now,
                 data={{"filename": "statement.pdf", "description": "page text"}},
                 metadata={{"scopes": labels}} if labels else None,

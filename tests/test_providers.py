@@ -631,7 +631,7 @@ class TestScopePolicy:
         from system.soil import Fact, generate_soil_uuid, get_soil
 
         def attachment(metadata):
-            return Fact(uuid="u", _type="Attachment", realized_at="t", canonical_at="t",
+            return Fact(uuid="u", _type="File", realized_at="t", canonical_at="t",
                         data={"filename": "x.pdf"}, metadata=dict(metadata), fidelity="full")
 
         with get_soil() as soil:
