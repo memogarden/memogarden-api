@@ -106,9 +106,10 @@ function attachBodyFrame(d) {
 // (cleared, or scoped elsewhere) and parents are never rewritten; the
 // status line reports what was skipped. Data passes through unchanged;
 // the live uuid moves forward and /item/<old-uuid> still resolves.
-// D8: the derived chain (File → Documents → Artifacts) follows the same
-// undecided-only policy, and artifacts whose Document was amended get
-// their source.document_uuid migrated (cascadeChainScopes, console_base).
+// D8: the derived chain (File → Documents → Artifacts) is CHAIN-GRANULAR
+// (operator confirmation 2026-11-30) — the whole live chain follows the
+// decision, and artifacts whose Document was amended get their
+// source.document_uuid migrated (cascadeChainScopes, console_base).
 let FILES = [];
 let CHAIN = null;
 
@@ -137,28 +138,31 @@ async function amendScopes(scopes) {
         if (st === 'triage' || st === 'never') members.push(a);
         else skipped.push(`${(a.data || {}).filename || a.uuid.slice(0, 13)} (${st})`);
     }
-    // D8: undecided live chain members follow the same decision.
+    // D8: the derived chain is one logical document — the decision is
+    // chain-granular (operator confirmation 2026-11-30): every live
+    // member whose scope differs follows; members already in the
+    // destination are no-ops. Per-item overrides happen out-of-band
+    // (/mg amend/edit on one uuid), never through triage.
     const chain = (ITEM.type === 'File' || ITEM.type === 'Document')
         ? CHAIN : null;
     const docUuidMap = {};
     const chainBlocks = [];
+    let chainAlready = 0;
     if (chain) {
         for (const b of [].concat(chain.file || [])
                 .concat(chain.documents || [])
                 .concat(chain.artifacts || [])) {
             if (!b.live || b.uuid === ITEM.uuid) continue;
-            const sc = (b.scopes || []).map(s => String(s).replace(/^(soil_|core_)/, ''));
-            const undecided = sc.length === 0 ||
-                (TRIAGE_SCOPE && sc.length === 1 && sc[0] === TRIAGE_SCOPE);
-            if (undecided) chainBlocks.push(b);
-            else skipped.push(`${chainMemberLine(b)} (decided)`);
+            if (sameScopeSet(b.scopes, scopes)) chainAlready++;
+            else chainBlocks.push(b);
         }
     }
     const total = members.length + chainBlocks.length;
     if (total > 1 &&
         !confirm(`File ${total} items to the selected scope?` +
-                 (chainBlocks.length ? `\nDerived chain follows: ${chainBlocks.map(chainMemberLine).join(', ')}` : '') +
-                 (skipped.length ? `\nSkipped (already decided): ${skipped.join(', ')}` : ''))) {
+                 (chainBlocks.length ? `\nEntire chain follows: ${chainBlocks.map(chainMemberLine).join(', ')}` +
+                    (chainAlready ? ` (${chainAlready} already in this scope)` : '') : '') +
+                 (skipped.length ? `\nSkipped (already-decided family members): ${skipped.join(', ')}` : ''))) {
         return;
     }
     msg.textContent = `amending ${total} item(s)…`;
@@ -174,12 +178,11 @@ async function amendScopes(scopes) {
         }
         if (chain && chainBlocks.length) {
             const casc = await cascadeChainScopes(chain, scopes, {
-                triageScopeUuid: TRIAGE_SCOPE,
                 excludeUuid: ITEM.uuid,
                 docUuidMap,
             });
-            msg.textContent = `done — ${casc.applied.length} chain member(s) followed` +
-                (casc.skipped.length ? `, ${casc.skipped.length} skipped (decided)` : '');
+            msg.textContent = `done — chain: ${casc.applied.length} rescoped` +
+                (chainAlready ? `, ${chainAlready} already in scope` : '');
         } else {
             msg.textContent = 'done — reloading live version';
         }

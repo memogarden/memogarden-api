@@ -178,11 +178,18 @@
     // ---- D8 derived-chain helpers (statement register D8) ------------
     // The File → Document(s) → Artifact(s) lineage behind one member
     // uuid (GET /api/v1/chains/<uuid>, JWT-only) and the scope cascade
-    // across its undecided members. Writes stay on /mg: facts amend (the
+    // across its live members. Writes stay on /mg: facts amend (the
     // uuid moves forward — /item/<old> still resolves), artifacts edit
     // in place, and every artifact whose Document was amended gets its
     // source.document_uuid migrated (a bare amend would stale-ify the
     // derived pointer — the D8-correct reference migration).
+    //
+    // Chain re-scoping is CHAIN-GRANULAR (operator confirmation
+    // 2026-11-30): a triage re-scope applies to the entire chain — the
+    // chain is one logical document. Per-item scope overrides happen
+    // out-of-band (/mg amend/edit on the single uuid), never through
+    // triage. Members already carrying exactly the destination scopes
+    // are left untouched (no-op — no version churn).
 
     async function fetchChain(uuid) {
         const r = await fetch('/api/v1/chains/' + encodeURIComponent(uuid), {
@@ -193,18 +200,43 @@
         return r.json();
     }
 
-    // Cascade destScopes across the chain's UNDECIDED live members (no
-    // scopes, or Triage-only): decided members are skipped and reported,
-    // never rewritten. excludeUuid is the entry the caller already
-    // applied; docUuidMap seeds old→amended Document uuids so artifact
-    // pointers follow. Returns {applied, skipped} chain blocks.
+    function normScopeSet(scopes) {
+        return Array.from(new Set((scopes || []).map(
+            s => String(s).replace(/^(soil_|core_)/, '')))).sort();
+    }
+
+    function sameScopeSet(a, b) {
+        const x = normScopeSet(a), y = normScopeSet(b);
+        return x.length === y.length && x.every((s, i) => s === y[i]);
+    }
+
+    // The live chain members (minus the entry) whose scopes differ from
+    // the destination — the blast radius a confirm dialog shows BEFORE
+    // any write, so the operator is not guessing blind.
+    function chainChangingMembers(chain, destScopes, excludeUuid) {
+        const out = [];
+        const blocks = []
+            .concat(chain.file || [])
+            .concat(chain.documents || [])
+            .concat(chain.artifacts || []);
+        for (const b of blocks) {
+            if (!b.live) continue;
+            if (excludeUuid && b.uuid === excludeUuid) continue;
+            if (!sameScopeSet(b.scopes, destScopes)) out.push(b);
+        }
+        return out;
+    }
+
+    // Cascade destScopes across all live members whose scopes differ.
+    // excludeUuid is the entry the caller already applied; docUuidMap
+    // seeds old→amended Document uuids so artifact pointers follow.
+    // Returns {applied, unchanged} chain blocks.
     async function cascadeChainScopes(chain, destScopes, opts) {
         opts = opts || {};
-        const triage = opts.triageScopeUuid || null;
         const exclude = opts.excludeUuid || null;
         const docUuidMap = opts.docUuidMap || {};
         const applied = [];
-        const skipped = [];
+        const unchanged = [];
         const blocks = []
             .concat(chain.file || [])
             .concat(chain.documents || [])
@@ -212,10 +244,10 @@
         for (const b of blocks) {
             if (!b.live) continue;
             if (exclude && b.uuid === exclude) continue;
-            const sc = (b.scopes || []).map(s => String(s).replace(/^(soil_|core_)/, ''));
-            const undecided = sc.length === 0 ||
-                (triage && sc.length === 1 && sc[0] === triage);
-            if (!undecided) { skipped.push(b); continue; }
+            if (sameScopeSet(b.scopes, destScopes)) {
+                unchanged.push(b);
+                continue;
+            }
             const env = await mg({ op: 'get', target: b.uuid });
             const item = (env && env.result) || env;
             if (b.type === 'Artifact') {
@@ -238,7 +270,7 @@
             }
             applied.push(b);
         }
-        return { applied, skipped };
+        return { applied, unchanged };
     }
 
     // One-line label for confirm/status text ("Document stmt.pdf").

@@ -478,34 +478,33 @@ function dismissRow(uuid) {
 // enforcement this requires a grant on triage (D2 symmetric removal gate);
 // the operator is sovereign. Family cascade: members are filed with the
 // parent (the Note filed apart from its Task would orphan in triage).
+// Returns the /mg result so callers can capture an amended fact's new
+// uuid (D8 pointer migration).
 async function applyPublicOne(uuid) {
     const kind = itemKind(uuid);
+    let result;
     if (kind === 'fact') {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
-        const result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
-        if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'amend failed');
+        result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
     } else {
         const item = TRIAGE.entities.find(e => e.uuid === uuid);
-        const result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) });
-        if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'edit failed');
+        result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) });
     }
+    if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
+    return result;
 }
 
-// D8: derived-chain members follow the decision — undecided live members
-// only (Triage-labeled or never-labeled); decided members come back as
-// `skipped` and are never rewritten. Non-chain items 404 → no-op.
-async function cascadeChainFor(targetUuid, scopeUuids) {
+// D8: triage re-scoping is CHAIN-GRANULAR (operator confirmation
+// 2026-11-30) — the derived chain follows the decision wholesale
+// (members already in the destination are no-ops). Per-item scope
+// overrides happen out-of-band (/mg), never through triage.
+async function cascadeChainFor(targetUuid, scopeUuids, docUuidMap) {
     const chain = await fetchChain(targetUuid).catch(() => null);
-    if (!chain) return { applied: [], skipped: [] };
+    if (!chain) return { applied: [], unchanged: [] };
     return await cascadeChainScopes(chain, scopeUuids, {
-        triageScopeUuid: TRIAGE_SCOPE,
         excludeUuid: targetUuid,
+        docUuidMap: docUuidMap || {},
     });
-}
-
-function chainSkipNote(casc) {
-    if (!casc.skipped.length) return '';
-    return ` — chain: ${casc.applied.length} member(s) filed, ${casc.skipped.length} skipped (already decided): ${casc.skipped.map(chainMemberLine).join(', ')}`;
 }
 
 async function makePublic(targetUuid, kind) {
@@ -515,14 +514,25 @@ async function makePublic(targetUuid, kind) {
     // side — surface the blast radius before committing.
     const sk = SERIES_KEY_BY_UUID[targetUuid];
     const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
-    if (total > 1 && !confirm(`Make public — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it. Continue?`)) return;
+    // D8: the derived chain follows — show it before any write.
+    const chain = await fetchChain(targetUuid).catch(() => null);
+    const chainMembers = chain ? chainChangingMembers(chain, [], targetUuid) : [];
+    if ((total > 1 || chainMembers.length) && !confirm(
+        `Make public${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
+        (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
+        `\nContinue?`)) return;
     const { targets, swept } = sweepTargets(targetUuid);
     try {
-        for (const u of targets) await applyPublicOne(u);
-        const casc = await cascadeChainFor(targetUuid, []);
+        const docUuidMap = {};
+        for (const u of targets) {
+            const res = await applyPublicOne(u);
+            if (res && res.result && res.result.uuid && res.result.uuid !== u) {
+                docUuidMap[u] = res.result.uuid; // amended fact moved uuid
+            }
+        }
+        await cascadeChainFor(targetUuid, [], docUuidMap);
         removeFromQueue(swept[0]);
-        if (casc.skipped.length) showError('Made public' + chainSkipNote(casc));
-        else if (casc.applied.length) location.reload();
+        location.reload();
     } catch (error) {
         showError('Make public failed: ' + error.message);
     }
@@ -533,39 +543,52 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
     if (!checked.length) { showError('Select at least one item'); return; }
     const families = checked.map(cb => familyOf(cb.dataset.uuid));
     const total = families.reduce((n, fam) => n + fam.length, 0);
-    if (!confirm(`Make ${total} item(s) (${families.length} rows incl. members) public? They become visible to every principal (unscoped).`)) return;
+    // D8: one aggregated chain preview across all checked families.
+    const chainPairs = [];
+    for (const fam of families) {
+        const c = await fetchChain(fam[0]).catch(() => null);
+        if (c) chainPairs.push([fam[0], c]);
+    }
+    const chainCount = chainPairs.reduce(
+        (n, [uuid, c]) => n + chainChangingMembers(c, [], uuid).length, 0);
+    if (!confirm(`Make ${total} item(s) (${families.length} rows incl. members) public? They become visible to every principal (unscoped).` +
+        (chainCount ? `\nDerived chains follow: ${chainCount} member(s) across ${chainPairs.length} chain(s).` : ''))) return;
     this.disabled = true;
     let failures = 0;
-    let cascaded = 0;
-    const skipNotes = [];
     for (const fam of families) {
         try {
-            for (const u of fam) await applyPublicOne(u);
-            const casc = await cascadeChainFor(fam[0], []);
-            cascaded += casc.applied.length;
-            if (casc.skipped.length) skipNotes.push(chainSkipNote(casc));
+            const docUuidMap = {};
+            for (const u of fam) {
+                const res = await applyPublicOne(u);
+                if (res && res.result && res.result.uuid && res.result.uuid !== u) {
+                    docUuidMap[u] = res.result.uuid;
+                }
+            }
+            await cascadeChainFor(fam[0], [], docUuidMap);
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
     if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
-    else if (skipNotes.length) showError(skipNotes.join('; '));
-    else if (cascaded) location.reload();
+    else if (chainCount) location.reload();
 });
 
 // Amend overlays metadata wholesale — send the full desired scope list.
 // SG-9: the amended fact carries exactly the destination labels.
+// Returns the /mg result so callers can capture an amended fact's new
+// uuid (D8 pointer migration).
 async function applyRelabelOne(uuid, scopeUuids) {
     const kind = itemKind(uuid);
+    let result;
     if (kind === 'fact') {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
-        const result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
-        if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'relabel failed');
+        result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
     } else {
         const item = TRIAGE.entities.find(e => e.uuid === uuid);
-        const result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) });
-        if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'edit failed');
+        result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) });
     }
+    if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
+    return result;
 }
 
 async function relabel(targetUuid, kind, scopeUuids) {
@@ -575,14 +598,25 @@ async function relabel(targetUuid, kind, scopeUuids) {
     // side — surface the blast radius before committing.
     const sk = SERIES_KEY_BY_UUID[targetUuid];
     const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
-    if (total > 1 && !confirm(`File to scope — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it. Continue?`)) return;
+    // D8: the derived chain follows — show it before any write.
+    const chain = await fetchChain(targetUuid).catch(() => null);
+    const chainMembers = chain ? chainChangingMembers(chain, scopeUuids, targetUuid) : [];
+    if ((total > 1 || chainMembers.length) && !confirm(
+        `File to scope${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
+        (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
+        `\nContinue?`)) return;
     const { targets, swept } = sweepTargets(targetUuid);
     try {
-        for (const u of targets) await applyRelabelOne(u, scopeUuids);
-        const casc = await cascadeChainFor(targetUuid, scopeUuids);
+        const docUuidMap = {};
+        for (const u of targets) {
+            const res = await applyRelabelOne(u, scopeUuids);
+            if (res && res.result && res.result.uuid && res.result.uuid !== u) {
+                docUuidMap[u] = res.result.uuid; // amended fact moved uuid
+            }
+        }
+        await cascadeChainFor(targetUuid, scopeUuids, docUuidMap);
         removeFromQueue(swept[0]);
-        if (casc.skipped.length) showError('Filed' + chainSkipNote(casc));
-        else if (casc.applied.length) location.reload();
+        location.reload();
     } catch (error) {
         showError('Relabel failed: ' + error.message);
     }
@@ -595,23 +629,36 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     if (!checked.length) { showError('Select at least one item'); return; }
     const families = checked.map(cb => familyOf(cb.dataset.uuid));
     const total = families.reduce((n, fam) => n + fam.length, 0);
+    const chainPairs = [];
+    for (const fam of families) {
+        const c = await fetchChain(fam[0]).catch(() => null);
+        if (c) chainPairs.push([fam[0], c]);
+    }
+    const chainCount = chainPairs.reduce(
+        (n, [uuid, c]) => n + chainChangingMembers(c, [dest], uuid).length, 0);
     this.disabled = true;
+    if ((total > 1 || chainCount) && !confirm(`File ${total} item(s) (${families.length} rows incl. members) to the selected scope?` +
+        (chainCount ? `\nDerived chains follow: ${chainCount} member(s) across ${chainPairs.length} chain(s).` : ''))) {
+        this.disabled = false;
+        return;
+    }
     let failures = 0;
-    let cascaded = 0;
-    const skipNotes = [];
     for (const fam of families) {
         try {
-            for (const u of fam) await applyRelabelOne(u, [dest]);
-            const casc = await cascadeChainFor(fam[0], [dest]);
-            cascaded += casc.applied.length;
-            if (casc.skipped.length) skipNotes.push(chainSkipNote(casc));
+            const docUuidMap = {};
+            for (const u of fam) {
+                const res = await applyRelabelOne(u, [dest]);
+                if (res && res.result && res.result.uuid && res.result.uuid !== u) {
+                    docUuidMap[u] = res.result.uuid;
+                }
+            }
+            await cascadeChainFor(fam[0], [dest], docUuidMap);
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
     if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
-    else if (skipNotes.length) showError(skipNotes.join('; '));
-    else if (cascaded) location.reload();
+    else if (chainCount) location.reload();
 });
 
 function setTab(name) {
@@ -861,15 +908,11 @@ async function loadQueue() {
 // (GLM-OCR re-extraction, superseding Document, stale badge clears on
 // re-derive).
 let SCOPE_BY_UUID = {};
-let TRIAGE_SCOPE = null; // D8 undecided-member test for the chain cascade
 let docsLoaded = false, docReachedEnd = false, currentDoc = null;
 
 document.addEventListener('console:overview', (evt) => {
     for (const s of (evt.detail.scopes || [])) {
         SCOPE_BY_UUID[s.uuid.replace(/^(soil_|core_)/, '')] = (s.data ? s.data.label : s.label) || s.uuid;
-        if ((s.data ? s.data.label : s.label) === 'Triage / Untrusted') {
-            TRIAGE_SCOPE = s.uuid.replace(/^(soil_|core_)/, '');
-        }
     }
 }, { once: true });
 
