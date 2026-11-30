@@ -473,3 +473,74 @@ def test_artifact_without_document_link_has_no_staleness(client, core,
     row = r["artifacts"][0]
     assert row["document"] is None
     assert row["document_stale"] is False
+
+
+# ============================================================================
+# Review verdicts — ok / remediate clear the pending queue + eval log
+# ============================================================================
+
+def test_review_ok_stamps_and_clears_pending(client, core, auth_headers):
+    att = _make_attachment_fact("ok.pdf", "c" * 64, "aa/bb/ok.pdf")
+    _make_artifact(core, "Keeper", "content", attachment_uuid=att)
+    art = _make_artifact(core, "Pending", "content", attachment_uuid=att)
+
+    pending = client.get("/api/v1/artifacts?review=pending",
+                         headers=auth_headers).get_json()
+    assert any(a["uuid"] == f"core_{art}" for a in pending["artifacts"])
+
+    r = client.post(f"/api/v1/artifacts/{art}/review",
+                    json={"verdict": "ok"}, headers=auth_headers)
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["review"]["verdict"] == "ok"
+    assert body["review"]["by"]
+
+    pending2 = client.get("/api/v1/artifacts?review=pending",
+                          headers=auth_headers).get_json()
+    assert not any(a["uuid"] == f"core_{art}" for a in pending2["artifacts"])
+
+    d = client.get(f"/api/v1/artifacts/{art}", headers=auth_headers).get_json()
+    assert d["artifact"]["classification"]["review"]["verdict"] == "ok"
+
+
+def test_review_remediate_stamps_and_mints_the_message(client, core,
+                                                       auth_headers):
+    att = _make_attachment_fact("bad.pdf", "e" * 64, "aa/bb/bad.pdf")
+    art = _make_artifact(core, "Bad", "content", attachment_uuid=att)
+
+    r = client.post(f"/api/v1/artifacts/{art}/review",
+                    json={"verdict": "remediate", "reason": "table flattened"},
+                    headers=auth_headers)
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["review"]["verdict"] == "remediate"
+    assert body["remediation"]["message_uuid"].startswith("soil_")
+
+    d = client.get(f"/api/v1/artifacts/{art}", headers=auth_headers).get_json()
+    reqs = d["remediation"]
+    assert len(reqs) == 1
+    assert reqs[0]["reason"] == "table flattened"
+    assert reqs[0]["outcomes"] == []          # nothing executed yet
+
+    pending = client.get("/api/v1/artifacts?review=pending",
+                         headers=auth_headers).get_json()
+    assert not any(a["uuid"] == f"core_{art}" for a in pending["artifacts"])
+
+
+def test_review_remediate_requires_reason(client, core, auth_headers):
+    att = _make_attachment_fact("x.pdf", "f" * 64, "aa/bb/x.pdf")
+    art = _make_artifact(core, "X", "content", attachment_uuid=att)
+    r = client.post(f"/api/v1/artifacts/{art}/review",
+                    json={"verdict": "remediate"}, headers=auth_headers)
+    assert r.status_code == 400
+
+
+def test_review_bad_verdict_400(client, auth_headers):
+    r = client.post("/api/v1/artifacts/abc/review",
+                    json={"verdict": "maybe"}, headers=auth_headers)
+    assert r.status_code == 400
+
+
+def test_review_pending_param_validation(client, auth_headers):
+    r = client.get("/api/v1/artifacts?review=soon", headers=auth_headers)
+    assert r.status_code == 400

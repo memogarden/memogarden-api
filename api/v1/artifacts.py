@@ -249,10 +249,17 @@ def list_artifacts():
     limit = _int_arg("limit", 50, _LIST_LIMIT_CAP)
     offset = _int_arg("offset", 0, _OFFSET_CAP)
     doc_class = (request.args.get("doc_class") or "").strip()
+    review = (request.args.get("review") or "").strip().lower()
+    if review not in ("", "pending"):
+        raise ValidationError(
+            "review must be 'pending'", {"review": review},
+        )
     scope_ref = (request.args.get("scope") or "").strip()
     scope_uuid = _resolve_scope_ref(scope_ref) if scope_ref else None
 
-    entities, total = _list_entities(doc_class, scope_uuid, limit, offset)
+    entities, total = _list_entities(
+        doc_class, scope_uuid, limit, offset, review_pending=(review == "pending")
+    )
     entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
     rows = [_artifact_row(e) for e in entities]
     _annotate_documents(rows)
@@ -283,6 +290,12 @@ def search_artifacts():
     _authenticate_jwt()
     q = (request.args.get("q") or "").strip()
     doc_class = (request.args.get("doc_class") or "").strip()
+    review = (request.args.get("review") or "").strip().lower()
+    if review not in ("", "pending"):
+        raise ValidationError(
+            "review must be 'pending'", {"review": review},
+        )
+    review_pending = review == "pending"
     scope_ref = (request.args.get("scope") or "").strip()
     limit = _int_arg("limit", 50, _SEARCH_LIMIT_CAP)
     offset = _int_arg("offset", 0, _OFFSET_CAP)
@@ -295,7 +308,9 @@ def search_artifacts():
         )
 
     if not q:
-        entities, total = _list_entities(doc_class, scope_uuid, limit, offset)
+        entities, total = _list_entities(
+            doc_class, scope_uuid, limit, offset, review_pending=review_pending
+        )
         entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
         rows = [_artifact_row(e) for e in entities]
         _annotate_documents(rows)
@@ -336,7 +351,7 @@ def search_artifacts():
                 mode = "keyword_fallback"
             else:
                 rows, next_offset, has_more = _lexical_page(
-                    q, limit, offset, scope_uuid, doc_class
+                    q, limit, offset, scope_uuid, doc_class, review_pending
                 )
         except (AttributeError, sqlite3.DatabaseError) as e:
             # DatabaseError covers OperationalError and FTS5 corruption
@@ -346,7 +361,8 @@ def search_artifacts():
             mode = "keyword_fallback"
 
         if mode == "keyword_fallback":
-            rows = _keyword_page(q, limit, offset, scope_uuid, doc_class)
+            rows = _keyword_page(q, limit, offset, scope_uuid, doc_class,
+                                 review_pending)
 
         _annotate_documents(rows)
         if stale_filter in ("true", "false"):
@@ -370,7 +386,7 @@ def search_artifacts():
 
 
 def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
-                  doc_class: str):
+                  doc_class: str, review_pending: bool = False):
     """One page of the ranked candidate list, starting at candidate
     position `offset`.
 
@@ -406,6 +422,8 @@ def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
                     continue
                 if doc_class and (entity["data"].get("doc_class") or "unknown") != doc_class:
                     continue
+                if review_pending and (entity["data"].get("classification") or {}).get("review"):
+                    continue
                 if not _visible(entity):
                     continue
                 row = _artifact_row(entity)
@@ -420,7 +438,7 @@ def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
 
 
 def _keyword_page(q: str, limit: int, offset: int, scope_uuid: str | None,
-                  doc_class: str) -> list:
+                  doc_class: str, review_pending: bool = False) -> list:
     """The LIKE recall tail (core.entity.search has no offset, so the
     window is fetched whole and sliced — pages stay duplicate-free)."""
     with get_core() as core:
@@ -435,27 +453,51 @@ def _keyword_page(q: str, limit: int, offset: int, scope_uuid: str | None,
         and (not scope_uuid or scope_uuid in [
             uid.strip_prefix(s) for s in (e.get("data") or {}).get("scopes") or []
         ])
+        and (not review_pending or not (e.get("data") or {}).get("classification", {}).get("review"))
         and _visible(e)
     ]
     return [_artifact_row(e) for e in entities[offset:offset + limit]]
 
 
 def _list_entities(doc_class: str, scope_uuid: str | None, limit: int,
-                   offset: int):
-    """The list query behind ?recent mode and GET /artifacts."""
-    data_filters = {"doc_class": doc_class} if doc_class else None
-    with get_core() as core:
-        entities, total = core.entity.query_with_filters(
-            entity_type="Artifact",
-            limit=limit,
-            offset=offset,
-            data_filters=data_filters,
+                   offset: int, review_pending: bool = False):
+    """The list query behind ?recent mode and GET /artifacts.
+
+    Self-contained raw query (query_with_filters cannot express the
+    review-pending IS NULL clause). review_pending drops artifacts that
+    already carry a classification.review verdict — the triage queue's
+    'still to look at' semantics."""
+    where = ["type = 'Artifact'", "superseded_by IS NULL"]
+    params: list = []
+    if doc_class:
+        where.append("json_extract(data, '$.doc_class') = ?")
+        params.append(doc_class)
+    if review_pending:
+        where.append(
+            "json_extract(data, '$.classification.review.verdict') IS NULL"
         )
     if scope_uuid:
+        where.append(
+            """EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je
+                        WHERE je.value IN (?, ?))"""
+        )
+        params.extend([scope_uuid, uid.add_core_prefix(scope_uuid)])
+    clause = " AND ".join(where)
+    with get_core() as core:
         entities = [
-            e for e in entities
-            if scope_uuid in [uid.strip_prefix(s) for s in (e.get("data") or {}).get("scopes") or []]
+            dict(r) for r in core._conn.execute(
+                f"""SELECT uuid, type, data, created_at, updated_at
+                    FROM entity WHERE {clause}
+                    ORDER BY created_at DESC LIMIT ? OFFSET ?""",
+                (*params, limit, offset),
+            ).fetchall()
         ]
+        total = core._conn.execute(
+            f"SELECT COUNT(*) FROM entity WHERE {clause}", params
+        ).fetchone()[0]
+    for e in entities:
+        if e.get("data"):
+            e["data"] = json.loads(e["data"])
     return entities, total
 
 
@@ -747,6 +789,30 @@ def flag_artifact(uuid: str):
         )
     engine = (body_in.get("engine") or DEFAULT_REMEDIATION_ENGINE).strip()
 
+    payload_body, msg_uuid, relation_uuid = _mint_remediation_request(
+        entity, engine, reason
+    )
+
+    return jsonify({
+        "message": {
+            "uuid": msg_uuid,
+            "lane": REMEDIATION_LANE,
+            "protocol": REMEDIATION_PROTOCOL,
+            "body": payload_body,
+        },
+        "relation_uuid": relation_uuid,
+    }), 201
+
+
+def _mint_remediation_request(entity: dict, engine: str,
+                              reason: str) -> tuple[dict, str, str]:
+    """Mint the remediation REQUEST for one artifact — the Message fact +
+    its `triggers` causation edge. Shared by the flag route and the
+    review endpoint (verdict=remediate).
+
+    Returns (payload_body, message uuid prefixed, relation uuid prefixed).
+    Raises ValidationError/ResourceNotFound for the degenerate shapes.
+    """
     data = entity["data"]
     source = data.get("source") or {}
     attachment_uuid = source.get("attachment_uuid")
@@ -811,12 +877,79 @@ def flag_artifact(uuid: str):
             created_at=current_day(),
         ))
 
+    return payload_body, uid.add_soil_prefix(msg_uuid), uid.add_soil_prefix(relation_uuid)
+
+
+@artifacts_bp.post("/<uuid>/review")
+def review_artifact(uuid: str):
+    """Record the identification verdict from triage review and clear the
+    document from the review queue.
+
+    verdict 'ok' — identification accepted; stamps
+    `data.classification.review` = {verdict, reason?, by, at}.
+    verdict 'remediate' — stamps the same and mints the remediation
+    request (the identical Message the flag route mints); the dispatch
+    lane executes D7 and the artifact re-derives from the superseding
+    Document. Both stamps are the eval log: doc_class x verdict x
+    remediation outcome feeds the autodetection rules.
+
+    Body: {verdict: 'ok'|'remediate', reason?: str (required for
+    remediate), engine?: str}. Returns the updated review block.
+    """
+    _authenticate_jwt()
+    body_in = request.get_json(silent=True) or {}
+    verdict = (body_in.get("verdict") or "").strip().lower()
+    if verdict not in ("ok", "remediate"):
+        raise ValidationError(
+            "verdict must be 'ok' or 'remediate'",
+            {"verdict": verdict},
+        )
+    reason = (body_in.get("reason") or "").strip()
+    if verdict == "remediate" and not reason:
+        raise ValidationError(
+            "reason is required when remediating — say what the "
+            "extraction got wrong",
+            {"reason": reason},
+        )
+    engine = (body_in.get("engine") or DEFAULT_REMEDIATION_ENGINE).strip()
+
+    entity = _load_artifact(uuid)
+    if entity is None:
+        raise ResourceNotFound(
+            "Artifact not found",
+            {"uuid": uid.add_core_prefix(uid.strip_prefix(uuid))},
+        )
+    _gate(entity)
+
+    minted = None
+    if verdict == "remediate":
+        _payload, msg_uuid, _rel = _mint_remediation_request(entity, engine, reason)
+        minted = {"message_uuid": msg_uuid}
+
+    plain = uid.strip_prefix(uuid)
+    with get_core() as core:
+        row = core._conn.execute(
+            "SELECT data FROM entity WHERE uuid IN (?, ?)",
+            (plain, uid.add_core_prefix(plain)),
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(
+                "Artifact not found", {"uuid": uid.add_core_prefix(plain)}
+            )
+        data = json.loads(row["data"]) if row["data"] else {}
+        classification = data.get("classification") or {}
+        classification["review"] = {
+            "verdict": verdict,
+            "reason": reason or None,
+            "by": _jwt_actor(),
+            "at": isodatetime.now(),
+        }
+        data["classification"] = classification
+        core.entity.update_data(entity["uuid"], data)
+
     return jsonify({
-        "message": {
-            "uuid": uid.add_soil_prefix(msg_uuid),
-            "lane": REMEDIATION_LANE,
-            "protocol": REMEDIATION_PROTOCOL,
-            "body": payload_body,
-        },
-        "relation_uuid": relation_uuid,
-    }), 201
+        "uuid": uid.add_core_prefix(entity["uuid"]),
+        "doc_class": data.get("doc_class") or "unknown",
+        "review": classification["review"],
+        "remediation": minted,
+    })
