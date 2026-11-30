@@ -101,7 +101,7 @@ function attachBodyFrame(d) {
 // (cleared, or scoped elsewhere) and parents are never rewritten; the
 // status line reports what was skipped. Data passes through unchanged;
 // the live uuid moves forward and /item/<old-uuid> still resolves.
-let ATTACHMENTS = [];
+let FILES = [];
 
 function memberState(m) {
     const sc = (m.metadata || {}).scopes;
@@ -123,7 +123,7 @@ async function amendScopes(scopes) {
     if (!ITEM) return;
     const members = [ITEM];
     const skipped = [];
-    for (const a of ATTACHMENTS) {
+    for (const a of FILES) {
         const st = memberState(a);
         if (st === 'triage' || st === 'never') members.push(a);
         else skipped.push(`${(a.data || {}).filename || a.uuid.slice(0, 13)} (${st})`);
@@ -184,8 +184,8 @@ document.getElementById('makePublicBtn').addEventListener('click', () => {
             </div>`).join('')
             : '<div class="text-xs text-gray-400 dark:text-gray-500">No parents or references.</div>';
 
-        ATTACHMENTS = r.attachments || [];
-        const atts = ATTACHMENTS;
+        FILES = r.files || [];
+        const atts = FILES;
         document.getElementById('attList').innerHTML = atts.length
             ? atts.map(a => {
                 const ad = a.data || {};
@@ -194,7 +194,7 @@ document.getElementById('makePublicBtn').addEventListener('click', () => {
                     <div class="text-xs text-gray-500 dark:text-gray-400">${esc(a.type)} · ${esc(ad.mime_type || '')} · ${fmtTime(a.canonical_at)} · ${scopeChips(a.metadata && a.metadata.scopes)}</div>
                 </div>`;
             }).join('')
-            : '<div class="text-xs text-gray-400 dark:text-gray-500">No attachments.</div>';
+            : '<div class="text-xs text-gray-400 dark:text-gray-500">No files.</div>';
     } catch (err) {
         body.innerHTML = `<div class="text-red-600 dark:text-red-400">Failed to load: ${esc(err.message)}</div>`;
     }

@@ -712,7 +712,7 @@ def item_inspector(uuid: str):
 
     /console/item?uuid=soil_… fetches this: the live fact (any historical
     uuid resolves forward through the supersedes chain), its scopes, and its
-    attachment family (contained_by children across the whole chain).
+    file family (contained_by children across the whole chain; renamed from 'attachment family' with the Attachment→File fact rename).
     Facts only for now — entity inspection is future work.
     """
     _authenticate_jwt()
@@ -744,7 +744,7 @@ def item_inspector(uuid: str):
         # Family = contained_by children of ANY chain version, collapsed to
         # their live versions (relations pin to capture-time versions —
         # system#11 — so filtering live-only children before collapsing
-        # drops every amended attachment; 2026-11-22 inspector bug).
+        # drops every amended File; 2026-11-22 inspector bug).
         child_rows = conn.execute(
             f"""SELECT DISTINCT rel.source FROM system_relation rel
                 WHERE rel.kind = 'contained_by'
@@ -819,7 +819,7 @@ def item_inspector(uuid: str):
         "data": _loads(row["data"]),
         "metadata": _loads(row["metadata"]) or {},
     }
-    attachments = [
+    files = [
         {
             "uuid": uid.add_soil_prefix(a["uuid"]),
             "type": a["_type"],
@@ -832,7 +832,7 @@ def item_inspector(uuid: str):
     return jsonify({
         "item": item,
         "chain": [uid.add_soil_prefix(c) for c in chain],
-        "attachments": attachments,
+        "files": files,
         "parents": parents,
     })
 

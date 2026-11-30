@@ -32,7 +32,7 @@ FIXTURE_PDF = b"%PDF-1.4 minimal fixture\n"
 DOC_PAYLOAD = {"schema_name": "DoclingDocument", "version": "2.153.0", "tables": []}
 
 
-def _make_attachment_fact(filename: str, content_path: str | None = None,
+def _make_file_fact(filename: str, content_path: str | None = None,
                           mime_type: str = "application/pdf") -> str:
     data = {
         "filename": filename,
@@ -56,7 +56,7 @@ def _make_attachment_fact(filename: str, content_path: str | None = None,
         ))
 
 
-def _make_document_fact(attachment_uuid: str, engine: str = "docling",
+def _make_document_fact(file_uuid: str, engine: str = "docling",
                         content_path: str | None = None,
                         superseded_by: str | None = None,
                         payload: dict | None = None,
@@ -83,7 +83,7 @@ def _make_document_fact(attachment_uuid: str, engine: str = "docling",
             realized_at=isodatetime.now(),
             canonical_at=isodatetime.now(),
             data=data,
-            metadata={"provider": "docling-extractor", "derived_from": attachment_uuid,
+            metadata={"provider": "docling-extractor", "derived_from": file_uuid,
                       "engine": engine, "engine_version": "1.0", "scopes": []},
             integrity_hash=None,
             fidelity="full",
@@ -91,7 +91,7 @@ def _make_document_fact(attachment_uuid: str, engine: str = "docling",
         ))
 
 
-def _make_artifact(core, label: str, attachment_uuid: str | None = None,
+def _make_artifact(core, label: str, file_uuid: str | None = None,
                    document_uuid: str | None = None,
                    scopes: list | None = None) -> str:
     data = {
@@ -103,8 +103,8 @@ def _make_artifact(core, label: str, attachment_uuid: str | None = None,
         "classification": {"method": "rules-v1", "confidence": "high",
                            "evidence": [], "mixed": False},
     }
-    if attachment_uuid:
-        data["source"] = {"attachment_uuid": attachment_uuid,
+    if file_uuid:
+        data["source"] = {"file_uuid": file_uuid,
                           "sha256": "deadbeef"}
         if document_uuid:
             data["source"]["document_uuid"] = document_uuid
@@ -131,7 +131,7 @@ def _link_result_of(message_uuid: str, document_uuid: str) -> str:
 # ============================================================================
 
 def test_document_endpoints_are_jwt_only(client, core, auth_headers_apikey):
-    att = _make_attachment_fact("x.pdf")
+    att = _make_file_fact("x.pdf")
     doc = _make_document_fact(att)
     for path in (
         "/api/v1/documents",
@@ -144,8 +144,8 @@ def test_document_endpoints_are_jwt_only(client, core, auth_headers_apikey):
 
 
 def test_flag_is_jwt_only(client, core, auth_headers_apikey):
-    att = _make_attachment_fact("x.pdf")
-    artifact = _make_artifact(core, "bill", attachment_uuid=att)
+    att = _make_file_fact("x.pdf")
+    artifact = _make_artifact(core, "bill", file_uuid=att)
     r = client.post(f"/api/v1/artifacts/{artifact}/flag",
                     json={"reason": "tables missing"},
                     headers=auth_headers_apikey)
@@ -157,7 +157,7 @@ def test_flag_is_jwt_only(client, core, auth_headers_apikey):
 # ============================================================================
 
 def test_list_documents_rows_and_filters(client, core, auth_headers):
-    att = _make_attachment_fact("a.pdf")
+    att = _make_file_fact("a.pdf")
     d1 = _make_document_fact(att, engine="docling")
     d2 = _make_document_fact(att, engine="glm-ocr")
 
@@ -181,7 +181,7 @@ def test_list_documents_rows_and_filters(client, core, auth_headers):
 
 
 def test_list_documents_live_filter(client, core, auth_headers):
-    att = _make_attachment_fact("b.pdf")
+    att = _make_file_fact("b.pdf")
     v2_uuid = generate_soil_uuid()  # the glm-ocr successor
     v1 = _make_document_fact(att, engine="docling", superseded_by=v2_uuid)
     v2 = _make_document_fact(att, engine="glm-ocr", uuid=v2_uuid)
@@ -203,11 +203,11 @@ def test_list_documents_live_filter(client, core, auth_headers):
 # ============================================================================
 
 def test_document_detail_chain_and_derived(client, core, auth_headers):
-    att = _make_attachment_fact("c.pdf")
+    att = _make_file_fact("c.pdf")
     v2_uuid = generate_soil_uuid()
     v1 = _make_document_fact(att, engine="docling", superseded_by=v2_uuid)
     v2 = _make_document_fact(att, engine="glm-ocr", uuid=v2_uuid)
-    artifact = _make_artifact(core, "stale bill", attachment_uuid=att,
+    artifact = _make_artifact(core, "stale bill", file_uuid=att,
                               document_uuid=v1)
 
     r = client.get(f"/api/v1/documents/{v2}", headers=auth_headers)
@@ -241,10 +241,10 @@ def test_document_detail_404(client, core, auth_headers):
 # ============================================================================
 
 def test_flag_mints_message_and_triggers_relation(client, core, auth_headers):
-    att = _make_attachment_fact("d.pdf")
+    att = _make_file_fact("d.pdf")
     doc = _make_document_fact(att)
     artifact = _make_artifact(core, "scan with lost table",
-                              attachment_uuid=att, document_uuid=doc,
+                              file_uuid=att, document_uuid=doc,
                               scopes=["scope-fin"])
 
     # Snapshot the artifact row: flagging must never touch it (the
@@ -279,7 +279,7 @@ def test_flag_mints_message_and_triggers_relation(client, core, auth_headers):
         assert payload["action"] == "remediate"
         assert payload["artifact_uuid"].endswith(artifact)
         assert payload["document_uuid"] == doc
-        assert payload["attachment_uuid"] == att
+        assert payload["file_uuid"] == att
         assert payload["engine"] == "glm-ocr"
         assert payload["reason"] == "the loan table is linearized"
         assert fact.data["content_type"] == "application/json"
@@ -293,22 +293,22 @@ def test_flag_mints_message_and_triggers_relation(client, core, auth_headers):
         assert body["relation_uuid"] == rels[0].uuid
 
 
-def test_flag_payload_attachment_uuid_matches_artifact_source(client, core, auth_headers):
-    att = _make_attachment_fact("e.pdf")
-    artifact = _make_artifact(core, "no doc yet", attachment_uuid=att)
+def test_flag_payload_file_uuid_matches_artifact_source(client, core, auth_headers):
+    att = _make_file_fact("e.pdf")
+    artifact = _make_artifact(core, "no doc yet", file_uuid=att)
     r = client.post(f"/api/v1/artifacts/{artifact}/flag",
                     json={"reason": "backfill never reached it"}, headers=auth_headers)
     assert r.status_code == 201
     with get_soil() as soil:
         fact = soil.get_fact(r.get_json()["message"]["uuid"])
         payload = json.loads(fact.data["body"])
-        assert payload["attachment_uuid"].endswith(att)
+        assert payload["file_uuid"].endswith(att)
         assert payload["document_uuid"] is None
 
 
 def test_flag_requires_reason(client, core, auth_headers):
-    att = _make_attachment_fact("f.pdf")
-    artifact = _make_artifact(core, "x", attachment_uuid=att)
+    att = _make_file_fact("f.pdf")
+    artifact = _make_artifact(core, "x", file_uuid=att)
     r = client.post(f"/api/v1/artifacts/{artifact}/flag", json={}, headers=auth_headers)
     assert r.status_code == 400
     r = client.post(f"/api/v1/artifacts/{artifact}/flag",
@@ -334,9 +334,9 @@ def test_flag_404_unknown_artifact(client, core, auth_headers):
 # ============================================================================
 
 def test_artifact_detail_document_block_and_pending_chain(client, core, auth_headers):
-    att = _make_attachment_fact("g.pdf")
+    att = _make_file_fact("g.pdf")
     doc = _make_document_fact(att)
-    artifact = _make_artifact(core, "h", attachment_uuid=att, document_uuid=doc)
+    artifact = _make_artifact(core, "h", file_uuid=att, document_uuid=doc)
 
     r = client.get(f"/api/v1/artifacts/{artifact}", headers=auth_headers)
     assert r.status_code == 200
@@ -349,11 +349,11 @@ def test_artifact_detail_document_block_and_pending_chain(client, core, auth_hea
 
 
 def test_artifact_detail_shows_request_then_outcome(client, core, auth_headers):
-    att = _make_attachment_fact("h.pdf")
+    att = _make_file_fact("h.pdf")
     v2_uuid = generate_soil_uuid()
     doc = _make_document_fact(att, superseded_by=v2_uuid)  # docling, stale once v2 exists
     v2 = _make_document_fact(att, engine="glm-ocr", uuid=v2_uuid)
-    artifact = _make_artifact(core, "i", attachment_uuid=att, document_uuid=doc)
+    artifact = _make_artifact(core, "i", file_uuid=att, document_uuid=doc)
 
     # Flag → detail shows the request as PENDING (no outcome Document).
     r = client.post(f"/api/v1/artifacts/{artifact}/flag",
@@ -389,9 +389,9 @@ def test_artifact_detail_shows_request_then_outcome(client, core, auth_headers):
 def test_document_detail_ignores_nonremediation_messages(client, core, auth_headers):
     """Only remediation.protocol Messages surface as requests — a plain
     conversation Message (legacy shape) never shows up."""
-    att = _make_attachment_fact("j.pdf")
+    att = _make_file_fact("j.pdf")
     doc = _make_document_fact(att)
-    artifact = _make_artifact(core, "k", attachment_uuid=att, document_uuid=doc)
+    artifact = _make_artifact(core, "k", file_uuid=att, document_uuid=doc)
 
     with get_soil() as soil:
         chat = soil.create_fact(Fact(
@@ -433,7 +433,7 @@ def test_payload_serves_store_bytes(client, core, auth_headers, tmp_path,
     dest.write_bytes(json.dumps(DOC_PAYLOAD).encode())
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
 
-    att = _make_attachment_fact("l.pdf")
+    att = _make_file_fact("l.pdf")
     doc = _make_document_fact(att, content_path=rel)
     r = client.get(f"/api/v1/documents/{doc}/payload", headers=auth_headers)
     assert r.status_code == 200
@@ -441,7 +441,7 @@ def test_payload_serves_store_bytes(client, core, auth_headers, tmp_path,
 
 
 def test_payload_missing_content_path_404s(client, core, auth_headers):
-    att = _make_attachment_fact("m.pdf")
+    att = _make_file_fact("m.pdf")
     doc = _make_document_fact(att)
     r = client.get(f"/api/v1/documents/{doc}/payload", headers=auth_headers)
     assert r.status_code == 404
@@ -450,7 +450,7 @@ def test_payload_missing_content_path_404s(client, core, auth_headers):
 def test_payload_path_escape_is_denied(client, core, auth_headers, tmp_path,
                                        monkeypatch):
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(tmp_path))
-    att = _make_attachment_fact("n.pdf")
+    att = _make_file_fact("n.pdf")
     doc = _make_document_fact(att, content_path="../../etc/passwd")
     r = client.get(f"/api/v1/documents/{doc}/payload", headers=auth_headers)
     assert r.status_code == 403
@@ -470,7 +470,7 @@ def test_source_file_block_and_file_route_serve_original_bytes(
     dest.write_bytes(FIXTURE_PDF)
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
 
-    att = _make_attachment_fact("orig.pdf", content_path=rel)
+    att = _make_file_fact("orig.pdf", content_path=rel)
     doc = _make_document_fact(att)
 
     r = client.get(f"/api/v1/documents/{doc}", headers=auth_headers)
@@ -495,7 +495,7 @@ def test_file_route_non_pdf_serves_opaque(client, core, auth_headers,
     (store / rel).write_bytes(b"\x89PNG-not-really")
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(store))
 
-    att = _make_attachment_fact("scan.png", content_path=rel,
+    att = _make_file_fact("scan.png", content_path=rel,
                                 mime_type="image/png")
     doc = _make_document_fact(att)
     r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
@@ -504,7 +504,7 @@ def test_file_route_non_pdf_serves_opaque(client, core, auth_headers,
     assert r.content_type.startswith("application/octet-stream")
 
 
-def test_file_route_dangling_attachment_404s(client, core, auth_headers):
+def test_file_route_dangling_source_404s(client, core, auth_headers):
     doc = _make_document_fact("soil_00000000-0000-4000-8000-000000000000")
     r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
     assert r.status_code == 404
@@ -513,7 +513,7 @@ def test_file_route_dangling_attachment_404s(client, core, auth_headers):
 
 
 def test_file_route_without_content_path_404s(client, core, auth_headers):
-    att = _make_attachment_fact("q.pdf")  # no content_path
+    att = _make_file_fact("q.pdf")  # no content_path
     doc = _make_document_fact(att)
     r = client.get(f"/api/v1/documents/{doc}/file", headers=auth_headers)
     assert r.status_code == 404
@@ -522,7 +522,7 @@ def test_file_route_without_content_path_404s(client, core, auth_headers):
 def test_file_route_path_escape_is_denied(client, core, auth_headers,
                                           tmp_path, monkeypatch):
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(tmp_path))
-    att = _make_attachment_fact("r.pdf")
+    att = _make_file_fact("r.pdf")
     doc = _make_document_fact(att)
     # The file route reads the ATTACHMENT's content_path — tamper that one.
     with get_soil() as soil:
@@ -547,7 +547,7 @@ def test_enforcement_on_keeps_the_operator_sovereign(
     documents from the sovereign operator, whatever the labels say. (A
     keyed principal would hit the same predicates through /mg.)"""
     monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
-    att = _make_attachment_fact("p.pdf")
+    att = _make_file_fact("p.pdf")
     doc = _make_document_fact(att)
     with get_soil() as soil:
         conn = soil._get_connection()

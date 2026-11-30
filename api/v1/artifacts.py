@@ -512,7 +512,7 @@ def get_artifact(uuid: str):
 
     data = entity["data"]
     source = data.get("source") or {}
-    fact_uuid = source.get("attachment_uuid")
+    fact_uuid = source.get("file_uuid")
     source_fact = None
     if fact_uuid:
         with get_soil() as soil:
@@ -670,7 +670,7 @@ def get_artifact_file(uuid: str):
         raise ResourceNotFound("Artifact not found", {"uuid": uuid})
     _gate(entity)
 
-    fact_uuid = (entity["data"].get("source") or {}).get("attachment_uuid")
+    fact_uuid = (entity["data"].get("source") or {}).get("file_uuid")
     if not fact_uuid:
         raise ResourceNotFound(
             "Artifact has no source fact", {"uuid": uid.add_core_prefix(entity["uuid"])}
@@ -681,14 +681,14 @@ def get_artifact_file(uuid: str):
             (uid.strip_prefix(fact_uuid), uid.add_soil_prefix(uid.strip_prefix(fact_uuid))),
         ).fetchone()
     if fact_row is None:
-        raise ResourceNotFound("Source fact not found", {"attachment_uuid": fact_uuid})
+        raise ResourceNotFound("Source fact not found", {"file_uuid": fact_uuid})
 
     fact_data = json.loads(fact_row["data"]) if fact_row["data"] else {}
     content_path = fact_data.get("content_path")
     if not content_path:
         raise ResourceNotFound(
             "Source fact carries no content_path",
-            {"attachment_uuid": uid.add_soil_prefix(fact_uuid)},
+            {"file_uuid": uid.add_soil_prefix(fact_uuid)},
         )
 
     root = _store_root().resolve()
@@ -698,7 +698,7 @@ def get_artifact_file(uuid: str):
 
         raise PermissionDenied(
             "content_path escapes the attachment store",
-            {"attachment_uuid": uid.add_soil_prefix(fact_uuid)},
+            {"file_uuid": uid.add_soil_prefix(fact_uuid)},
         )
     if not candidate.is_file():
         raise ResourceNotFound(
@@ -755,7 +755,7 @@ def flag_artifact(uuid: str):
 
     The request is a `Message` fact (its OWN type, not a Note extension):
     data.body = JSON {action, artifact_uuid, document_uuid,
-    attachment_uuid, engine, reason}, metadata.protocol/lane/from mark
+    file_uuid, engine, reason}, metadata.protocol/lane/from mark
     the convention + lane + requester, metadata.derived_from names the
     source File (SG-9 — the message inherits its scopes, falling
     back to the artifact's own). The artifact row itself is untouched
@@ -815,11 +815,11 @@ def _mint_remediation_request(entity: dict, engine: str,
     """
     data = entity["data"]
     source = data.get("source") or {}
-    attachment_uuid = source.get("attachment_uuid")
+    file_uuid = source.get("file_uuid")
     document_uuid = source.get("document_uuid")
-    if not attachment_uuid:
+    if not file_uuid:
         raise ValidationError(
-            "Artifact has no source attachment — nothing to re-extract "
+            "Artifact has no source file — nothing to re-extract "
             "(captured notes are not flaggable)",
             {"uuid": uid.add_core_prefix(entity["uuid"])},
         )
@@ -829,7 +829,7 @@ def _mint_remediation_request(entity: dict, engine: str,
         "action": "remediate",
         "artifact_uuid": uid.add_core_prefix(entity["uuid"]),
         "document_uuid": uid.add_soil_prefix(document_uuid) if document_uuid else None,
-        "attachment_uuid": uid.add_soil_prefix(attachment_uuid),
+        "file_uuid": uid.add_soil_prefix(file_uuid),
         "engine": engine,
         "reason": reason,
     }
@@ -839,7 +839,7 @@ def _mint_remediation_request(entity: dict, engine: str,
         "from": actor,
         # SG-9 marker: the source File's current labels are copied
         # below; an unlabeled source falls back to the artifact's own.
-        "derived_from": attachment_uuid,
+        "derived_from": file_uuid,
     }
 
     now = isodatetime.now()

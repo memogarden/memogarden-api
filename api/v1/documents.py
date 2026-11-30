@@ -450,7 +450,7 @@ def get_document_file(uuid: str):
             ).fetchone()
     if fact_row is None:
         raise ResourceNotFound(
-            "Document has no source attachment",
+            "Document has no source file",
             {"uuid": uid.add_soil_prefix(row["uuid"])},
         )
 
@@ -458,7 +458,7 @@ def get_document_file(uuid: str):
     content_path = fact_data.get("content_path")
     if not content_path:
         raise ResourceNotFound(
-            "Source attachment carries no content_path",
+            "Source file carries no content_path",
             {"uuid": uid.add_soil_prefix(row["uuid"])},
         )
     mime = fact_data.get("mime_type")

@@ -174,7 +174,7 @@ def test_triage_eval_requires_jwt(client, core, recs_env):
 
 
 def test_item_inspector(client, auth_headers, core):
-    """GET /api/v1/items/<uuid> — live fact + attachment family (facts only)."""
+    """GET /api/v1/items/<uuid> — live fact + file family (facts only)."""
     from system.soil.relation import SystemRelation
     parent = _prefixed(_labeled_fact("inspector parent", []))
     att = _prefixed(_labeled_fact("inspector att", []))
@@ -189,7 +189,7 @@ def test_item_inspector(client, auth_headers, core):
     assert resp.status_code == 200
     body = resp.get_json()
     assert body["item"]["uuid"] == parent
-    assert [a["uuid"] for a in body["attachments"]] == [att]
+    assert [a["uuid"] for a in body["files"]] == [att]
 
     resp = client.get("/api/v1/items/core_deadbeef-0000-0000-0000-000000000000",
                       headers=auth_headers)

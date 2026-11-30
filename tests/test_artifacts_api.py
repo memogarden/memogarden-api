@@ -23,7 +23,7 @@ from utils import isodatetime
 FIXTURE_PDF = b"%PDF-1.4 minimal fixture\n"
 
 
-def _make_attachment_fact(filename: str, sha256: str, content_path: str | None,
+def _make_file_fact(filename: str, sha256: str, content_path: str | None,
                           mime_type: str = "application/pdf",
                           size: int = len(FIXTURE_PDF)) -> str:
     data = {
@@ -50,7 +50,7 @@ def _make_attachment_fact(filename: str, sha256: str, content_path: str | None,
 
 
 def _make_artifact(core, label: str, content: str, scopes: list | None = None,
-                   doc_class: str = "unknown", attachment_uuid: str | None = None,
+                   doc_class: str = "unknown", file_uuid: str | None = None,
                    sha256: str | None = None) -> str:
     data = {
         "label": label,
@@ -63,8 +63,8 @@ def _make_artifact(core, label: str, content: str, scopes: list | None = None,
         "extraction": {"engine": "docling", "version": "2.153.0",
                        "pages": 2, "seconds": 40.0, "truncated": False},
     }
-    if attachment_uuid:
-        data["source"] = {"attachment_uuid": attachment_uuid,
+    if file_uuid:
+        data["source"] = {"file_uuid": file_uuid,
                           "sha256": sha256 or "deadbeef",
                           "origin_path": "~/Documents/x.pdf"}
     uuid = core.entity.create(entity_type="Artifact", data=data)
@@ -78,9 +78,9 @@ def _make_artifact_with_fact(core, label: str, content: str,
                              content_path: str | None = None,
                              mime_type: str = "application/pdf") -> tuple[str, str]:
     sha = f"sha-{label.replace(' ', '')}"
-    fact_uuid = _make_attachment_fact(filename, sha, content_path, mime_type)
+    fact_uuid = _make_file_fact(filename, sha, content_path, mime_type)
     artifact_uuid = _make_artifact(core, label, content, scopes=scopes,
-                                   attachment_uuid=fact_uuid, sha256=sha)
+                                   file_uuid=fact_uuid, sha256=sha)
     return artifact_uuid, fact_uuid
 
 
@@ -390,7 +390,7 @@ def test_json_is_json(client, auth_headers):
 # Document staleness — linked Document fact superseded → artifact stale
 # ============================================================================
 
-def _make_document_fact(attachment_uuid: str,
+def _make_document_fact(file_uuid: str,
                         superseded_by: str | None = None) -> str:
     with get_soil() as soil:
         uuid = soil.create_fact(Fact(
@@ -402,7 +402,7 @@ def _make_document_fact(attachment_uuid: str,
                   "format": "docling_document",
                   "sha256": "d" * 64, "content_path": "aa/bb/doc.json",
                   "size": 1234, "pages": 2},
-            metadata={"derived_from": attachment_uuid,
+            metadata={"derived_from": file_uuid,
                       "engine": "docling", "engine_version": "2.153.0",
                       "scopes": []},
             integrity_hash=None,
@@ -426,8 +426,8 @@ def _link_document(core, artifact_uuid: str, doc_uuid: str) -> None:
 
 
 def test_live_document_surfaced(client, core, auth_headers):
-    att = _make_attachment_fact("doc.pdf", "a" * 64, "aa/bb/doc.pdf")
-    art = _make_artifact(core, "Doc", "content", attachment_uuid=att)
+    att = _make_file_fact("doc.pdf", "a" * 64, "aa/bb/doc.pdf")
+    art = _make_artifact(core, "Doc", "content", file_uuid=att)
     doc = _make_document_fact(att)
     _link_document(core, art, doc)
 
@@ -442,8 +442,8 @@ def test_live_document_surfaced(client, core, auth_headers):
 
 
 def test_superseded_document_marks_artifact_stale(client, core, auth_headers):
-    att = _make_attachment_fact("doc2.pdf", "b" * 64, "aa/bb/doc2.pdf")
-    art = _make_artifact(core, "Doc2", "content", attachment_uuid=att)
+    att = _make_file_fact("doc2.pdf", "b" * 64, "aa/bb/doc2.pdf")
+    art = _make_artifact(core, "Doc2", "content", file_uuid=att)
     doc = _make_document_fact(att, superseded_by="soil_successor-uuid")
     _link_document(core, art, doc)
 
@@ -480,9 +480,9 @@ def test_artifact_without_document_link_has_no_staleness(client, core,
 # ============================================================================
 
 def test_review_ok_stamps_and_clears_pending(client, core, auth_headers):
-    att = _make_attachment_fact("ok.pdf", "c" * 64, "aa/bb/ok.pdf")
-    _make_artifact(core, "Keeper", "content", attachment_uuid=att)
-    art = _make_artifact(core, "Pending", "content", attachment_uuid=att)
+    att = _make_file_fact("ok.pdf", "c" * 64, "aa/bb/ok.pdf")
+    _make_artifact(core, "Keeper", "content", file_uuid=att)
+    art = _make_artifact(core, "Pending", "content", file_uuid=att)
 
     pending = client.get("/api/v1/artifacts?review=pending",
                          headers=auth_headers).get_json()
@@ -505,8 +505,8 @@ def test_review_ok_stamps_and_clears_pending(client, core, auth_headers):
 
 def test_review_remediate_stamps_and_mints_the_message(client, core,
                                                        auth_headers):
-    att = _make_attachment_fact("bad.pdf", "e" * 64, "aa/bb/bad.pdf")
-    art = _make_artifact(core, "Bad", "content", attachment_uuid=att)
+    att = _make_file_fact("bad.pdf", "e" * 64, "aa/bb/bad.pdf")
+    art = _make_artifact(core, "Bad", "content", file_uuid=att)
 
     r = client.post(f"/api/v1/artifacts/{art}/review",
                     json={"verdict": "remediate", "reason": "table flattened"},
@@ -528,8 +528,8 @@ def test_review_remediate_stamps_and_mints_the_message(client, core,
 
 
 def test_review_remediate_requires_reason(client, core, auth_headers):
-    att = _make_attachment_fact("x.pdf", "f" * 64, "aa/bb/x.pdf")
-    art = _make_artifact(core, "X", "content", attachment_uuid=att)
+    att = _make_file_fact("x.pdf", "f" * 64, "aa/bb/x.pdf")
+    art = _make_artifact(core, "X", "content", file_uuid=att)
     r = client.post(f"/api/v1/artifacts/{art}/review",
                     json={"verdict": "remediate"}, headers=auth_headers)
     assert r.status_code == 400
