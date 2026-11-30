@@ -524,7 +524,7 @@ def test_file_route_path_escape_is_denied(client, core, auth_headers,
     monkeypatch.setenv("MEMOGARDEN_ATTACHMENT_STORE", str(tmp_path))
     att = _make_file_fact("r.pdf")
     doc = _make_document_fact(att)
-    # The file route reads the ATTACHMENT's content_path — tamper that one.
+    # The file route reads the source FILE's content_path — tamper that one.
     with get_soil() as soil:
         conn = soil._get_connection()
         conn.execute(
