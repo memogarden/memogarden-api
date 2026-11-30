@@ -82,11 +82,10 @@
         <button id="docMoreBtn" class="hidden px-3 py-1.5 text-xs border border-gray-300 dark:border-gray-600 rounded-lg text-gray-600 dark:text-gray-400">Load more</button>
     </div>
 
-    <div id="docModal" class="hidden fixed inset-0 z-50 overflow-y-auto" role="dialog" aria-modal="true">
-        <div class="fixed inset-0 bg-black/50" data-close-doc-modal></div>
-        <div class="relative mx-auto my-8 max-w-3xl bg-white dark:bg-gray-900 shadow-xl rounded-lg p-5">
-            <button class="absolute top-3 right-3 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 text-xl leading-none" data-close-doc-modal aria-label="Close">&times;</button>
-            <div id="docModalBody" class="space-y-3"><div class="text-sm text-gray-400">Loading…</div></div>
+    <div id="docModal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-start sm:items-center justify-center px-4 overflow-hidden" role="dialog" aria-modal="true">
+        <div class="relative bg-white dark:bg-gray-900 rounded-lg shadow-xl w-full max-w-3xl max-h-[92vh] mt-8 mb-8 flex flex-col" data-doc-panel>
+            <button class="absolute top-3 right-3 z-10 text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 text-xl leading-none" data-close-doc-modal aria-label="Close">&times;</button>
+            <div id="docModalBody" class="space-y-3 overflow-y-auto overscroll-contain p-5 pt-10 flex-1 min-h-0"><div class="text-sm text-gray-400">Loading…</div></div>
         </div>
     </div>
 </div>
@@ -961,6 +960,9 @@ document.getElementById('staleFilter').addEventListener('change', () => runDocSe
 document.getElementById('docMoreBtn').addEventListener('click', () => runDocSearch(false));
 document.querySelectorAll('#docModal [data-close-doc-modal]').forEach(node =>
     node.addEventListener('click', () => document.getElementById('docModal').classList.add('hidden')));
+document.getElementById('docModal').addEventListener('click', (e) => {
+    if (!e.target.closest('[data-doc-panel]')) document.getElementById('docModal').classList.add('hidden');
+});
 </script>
 
 {% endblock %}
