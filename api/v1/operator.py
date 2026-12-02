@@ -207,6 +207,7 @@ def triage_queue():
     scope_uuid = scope["uuid"]
 
     account = request.args.get("account")
+    entity_type = request.args.get("entity_type")
     raw_limit = request.args.get("limit", "200")
     raw_offset = request.args.get("offset", "0")
     sort_mode = request.args.get("sort", "recent")
@@ -285,6 +286,9 @@ def triage_queue():
     if account:
         entity_where += " AND json_extract(data, '$.account') = ?"
         entity_params.append(account)
+    if entity_type:
+        entity_where += " AND type = ?"
+        entity_params.append(entity_type)
 
     # Entity canonical time lives in type-specific data fields (gcal Events:
     # starts_at; tada Tasks/Recurrences: start_at) — COALESCE down to
