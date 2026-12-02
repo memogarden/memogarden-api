@@ -38,7 +38,7 @@
     <div class="{% block console_container %}max-w-7xl{% endblock %} mx-auto px-4 py-6 sm:px-6 lg:px-8 flex flex-col lg:flex-row gap-6">
         <!-- Sidebar -->
         <aside class="lg:w-56 flex-shrink-0">
-            <nav id="consoleNav" data-page="{% block console_page %}{% endblock %}" class="flex gap-1 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
+            <nav id="consoleNav" data-page="{% block console_page %}{% endblock %}" class="tabs-scroll flex gap-1 overflow-x-auto lg:block lg:space-y-1 lg:overflow-visible">
                 <a href="/console/triage" data-nav="triage" class="console-nav block px-3 py-2 rounded-lg text-sm text-gray-600 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700 whitespace-nowrap lg:whitespace-normal">
                     Triage review <span id="badgeTriage" class="hidden float-none ml-1 lg:float-right lg:ml-0 text-xs bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-300 rounded-full px-2"></span>
                 </a>
@@ -128,6 +128,32 @@
             if (link.dataset.nav === navPage) {
                 link.classList.add('bg-gray-200', 'dark:bg-gray-700', 'font-medium', 'text-gray-900', 'dark:text-gray-100');
             }
+        });
+
+        setupScrollFades();
+    }
+
+    function setupScrollFades() {
+        document.querySelectorAll('.tabs-scroll').forEach(function(el) {
+            function sync() {
+                const max = el.scrollWidth - el.clientWidth;
+                el.classList.toggle('fade-left', max > 1 && el.scrollLeft > 2);
+                el.classList.toggle('fade-right', max > 1 && el.scrollLeft < max - 2);
+            }
+            el.addEventListener('scroll', sync, { passive: true });
+            el.addEventListener('wheel', function(evt) {
+                if (el.scrollWidth <= el.clientWidth + 1) return;
+                if (Math.abs(evt.deltaY) > Math.abs(evt.deltaX)) {
+                    el.scrollLeft += evt.deltaY;
+                    evt.preventDefault();
+                }
+            }, { passive: false });
+            window.addEventListener('resize', sync);
+            if (typeof ResizeObserver !== 'undefined') new ResizeObserver(sync).observe(el);
+            if (typeof MutationObserver !== 'undefined') {
+                new MutationObserver(sync).observe(el, { subtree: true, childList: true, characterData: true, attributes: true });
+            }
+            sync();
         });
     }
 

@@ -27,6 +27,28 @@
          initial commit (borderless inputs, text-only buttons, chrome-less
          cards). Rebuild: see api/static/console.input.css. -->
     <link rel="stylesheet" href="{{ url_for('static', filename='console.css') }}">
+    <style>
+        .tabs-scroll {
+            max-width: 100%;
+            scrollbar-width: none;
+            -ms-overflow-style: none;
+        }
+        .tabs-scroll::-webkit-scrollbar {
+            display: none;
+        }
+        .tabs-scroll.fade-left {
+            -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+            mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+        }
+        .tabs-scroll.fade-right {
+            -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+            mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+        }
+        .tabs-scroll.fade-left.fade-right {
+            -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+            mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
+        }
+    </style>
 </head>
 <body class="bg-gray-50 dark:bg-gray-950 min-h-screen">
     {% block body %}
