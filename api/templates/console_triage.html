@@ -36,6 +36,7 @@
 <ul id="tabs" class="flex gap-2 text-sm">
     <li><button data-tab="facts" class="tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium">Facts (<span id="cntFacts">…</span>)</button></li>
     <li><button data-tab="entities" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Entities (<span id="cntEntities">…</span>)</button></li>
+    <li><button data-tab="chats" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Chats (<span id="cntChats">…</span>)</button></li>
     <li><button data-tab="documents" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Documents <span id="cntDocs" class="text-xs text-gray-400"></span></button></li>
 </ul>
 <div class="flex gap-1 text-xs" role="group" aria-label="queue sort">
@@ -49,6 +50,7 @@
 <div id="evalStrip" class="hidden mb-3 px-3 py-2 bg-white dark:bg-gray-900 shadow rounded-lg text-xs text-gray-600 dark:text-gray-400"></div>
 <div id="factsList" class="space-y-2"></div>
 <div id="entitiesList" class="space-y-2 hidden"></div>
+<div id="chatsList" class="space-y-2 hidden"></div>
 
 <div id="docsPanel" class="hidden">
     <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
@@ -125,6 +127,8 @@
 {% block console_scripts %}
 <script>
 let TRIAGE = null;
+let CHATS = [];
+let TOTAL_CHATS = 0;
 let OVERVIEW = null;
 let dismissed = new Set();
 let activeTab = 'facts';
@@ -143,15 +147,19 @@ let SIBLING_GROUP_OF = {};
 let SERIES = {};
 let SERIES_KEY_BY_UUID = {};
 
+function activeCheckboxListSelector() {
+    return activeTab === 'chats' ? '#chatsList' : '#factsList';
+}
+
 document.getElementById('selAll').addEventListener('change', function() {
-    document.querySelectorAll('#factsList input[type="checkbox"]').forEach(cb => {
+    document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]`).forEach(cb => {
         cb.checked = this.checked; cb.disabled = this.checked ? cb.disabled : cb.disabled;
     });
     updateCount();
 });
 
 function updateCount() {
-    const n = document.querySelectorAll('#factsList input[type="checkbox"]:checked').length;
+    const n = document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`).length;
     document.getElementById('selCount').textContent = String(n);
     return n;
 }
@@ -283,11 +291,44 @@ function renderTriage() {
             </div>`;
         }).join('');
     }
+    renderChats();
     updateSelectAll();
 }
 
+function renderChats() {
+    document.getElementById('cntChats').textContent = String(TOTAL_CHATS);
+    const el = document.getElementById('chatsList');
+    if (!CHATS.length) {
+        el.innerHTML = '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-8 text-center text-gray-400 dark:text-gray-500">No chats in triage.</div>';
+        return;
+    }
+    const scopeBtns = OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted');
+    el.innerHTML = CHATS.map(c => {
+        const d = c.data || {};
+        const title = d.title || d.chat || c.uuid;
+        const src = d.source || 'chat';
+        const ctype = d.chat_type || '';
+        return `
+        <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
+            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
+            <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(c.uuid)}')" title="Tap to view chat details">
+                <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
+                <div class="text-xs text-gray-500 dark:text-gray-400">ConversationLog · ${esc(src)}${ctype ? ' · ' + esc(ctype) : ''} · ${fmtTime(c.updated_at || c.created_at)} · ${shortUuid(c.uuid)}</div>
+            </div>
+            <div class="flex gap-1 flex-wrap w-full sm:w-auto">
+                ${scopeBtns.map(s =>
+                    `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(c.uuid)}','entity',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`
+                ).join('')}
+                <button class="px-2 py-1 text-xs border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40" title="remove all scopes from this chat — it becomes unscoped (globally visible)" onclick="makePublic('${esc(c.uuid)}','entity')">→ Public</button>
+            </div>
+        </div>`;
+    }).join('');
+}
+
 function findItem(uuid) {
-    return TRIAGE.facts.find(x => x.uuid === uuid) || TRIAGE.entities.find(x => x.uuid === uuid);
+    return TRIAGE.facts.find(x => x.uuid === uuid)
+        || TRIAGE.entities.find(x => x.uuid === uuid)
+        || CHATS.find(x => x.uuid === uuid);
 }
 
 // Map a recommendation pred to a scope button target: scope label -> uuid;
@@ -449,6 +490,12 @@ function removeFromQueue(targetUuid) {
             if (kind === 'fact') TRIAGE.total_facts = Math.max(0, TRIAGE.total_facts - 1);
             else TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
         }
+        const cidx = CHATS.findIndex(x => x.uuid === u);
+        if (cidx >= 0) {
+            CHATS.splice(cidx, 1);
+            TOTAL_CHATS = Math.max(0, TOTAL_CHATS - 1);
+            if (idx < 0) TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
+        }
     }
     renderTriage();
     updateBadge();
@@ -467,10 +514,11 @@ function updateBadge() {
 }
 
 function updateSelectAll() {
-    const boxes = document.querySelectorAll('#factsList input[type="checkbox"]');
-    const checked = document.querySelectorAll('#factsList input[type="checkbox"]:checked');
+    const sel = activeCheckboxListSelector();
+    const boxes = document.querySelectorAll(`${sel} input[type="checkbox"]`);
+    const checked = document.querySelectorAll(`${sel} input[type="checkbox"]:checked`);
     const all = document.getElementById('selAll');
-    if (all && boxes.length) all.checked = checked.length === boxes.length;
+    if (all) all.checked = boxes.length > 0 && checked.length === boxes.length;
     document.getElementById('selCount').textContent = String(checked.length);
 }
 
@@ -497,7 +545,7 @@ async function applyPublicOne(uuid) {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
     } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid);
+        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
         result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) });
     }
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
@@ -549,7 +597,7 @@ async function makePublic(targetUuid, kind) {
 }
 
 document.getElementById('makePublicBulk').addEventListener('click', async function() {
-    const checked = Array.from(document.querySelectorAll('#factsList input[type="checkbox"]:checked'));
+    const checked = Array.from(document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`));
     if (!checked.length) { showError('Select at least one item'); return; }
     const families = checked.map(cb => familyOf(cb.dataset.uuid));
     const total = families.reduce((n, fam) => n + fam.length, 0);
@@ -594,7 +642,7 @@ async function applyRelabelOne(uuid, scopeUuids) {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
     } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid);
+        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
         result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) });
     }
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
@@ -635,7 +683,7 @@ async function relabel(targetUuid, kind, scopeUuids) {
 document.getElementById('applyRelabel').addEventListener('click', async function() {
     const dest = destScopeUuid();
     if (!dest) { showError('Pick a destination scope'); return; }
-    const checked = Array.from(document.querySelectorAll('#factsList input[type="checkbox"]:checked'));
+    const checked = Array.from(document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`));
     if (!checked.length) { showError('Select at least one item'); return; }
     const families = checked.map(cb => familyOf(cb.dataset.uuid));
     const total = families.reduce((n, fam) => n + fam.length, 0);
@@ -678,8 +726,10 @@ function setTab(name) {
     if (btn) btn.className = 'tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium';
     document.getElementById('factsList').classList.toggle('hidden', name !== 'facts');
     document.getElementById('entitiesList').classList.toggle('hidden', name !== 'entities');
+    document.getElementById('chatsList').classList.toggle('hidden', name !== 'chats');
     document.getElementById('docsPanel').classList.toggle('hidden', name !== 'documents');
     if (name === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
+    updateSelectAll();
     // the tab survives force-refresh via ?tab= — a bare /console/triage
     // always opens Facts (operator: no last-visited cookie semantics)
     history.replaceState(null, '', name === 'facts' ? '/console/triage' : `/console/triage?tab=${name}`);
@@ -888,7 +938,13 @@ function renderSortToggle(applied) {
 
 async function loadQueue() {
     try {
-        TRIAGE = await api(`/api/v1/triage?limit=200&sort=${SORT}`);
+        const [triageRes, chatsRes] = await Promise.all([
+            api(`/api/v1/triage?limit=200&sort=${SORT}`),
+            api(`/api/v1/triage?entity_type=ConversationLog&limit=500`),
+        ]);
+        TRIAGE = triageRes;
+        CHATS = (chatsRes && chatsRes.entities) || [];
+        TOTAL_CHATS = (chatsRes && typeof chatsRes.total_entities === 'number') ? chatsRes.total_entities : CHATS.length;
         renderTriage();
         renderSortToggle(TRIAGE.sort || 'recent');
     } catch (error) {
@@ -1141,7 +1197,7 @@ document.getElementById('docMoreBtn').addEventListener('click', () => runDocSear
 
 // deep-link restore (see the initialTab read in the first script block):
 // everything setTab('documents') touches is defined by here
-if (['entities', 'documents'].includes(initialTab)) setTab(initialTab);
+if (['entities', 'chats', 'documents'].includes(initialTab)) setTab(initialTab);
 </script>
 
 {% endblock %}
