@@ -599,6 +599,12 @@ class TestScopePolicy:
         _apply_scope_policy(f, {"default": "triage"}, lambda ref: "resolved")
         assert f.metadata["scopes"] == ["preset"]
 
+        # Provider-set explicit empty list (e.g. inherited from a cleared/noise
+        # ConversationLog) also wins over the policy — must not bounce to triage
+        f = fact(metadata={"scopes": []})
+        _apply_scope_policy(f, {"default": "triage"}, lambda ref: "triage-uuid")
+        assert f.metadata["scopes"] == []
+
         # Null default = unscoped (metadata untouched)
         f = fact()
         _apply_scope_policy(f, {"default": None}, lambda ref: "resolved")

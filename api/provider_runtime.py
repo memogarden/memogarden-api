@@ -917,8 +917,8 @@ def _apply_scope_policy(fact: Fact, policy: dict | None, resolve_scope) -> None:
     the policy.
     """
     metadata = dict(fact.metadata or {})
-    if metadata.get("scopes"):
-        return  # provider labeled it — provider wins
+    if isinstance(metadata.get("scopes"), list):
+        return  # provider labeled it (incl. explicit [] = cleared/unclassified) — provider wins
 
     merged = {**(fact.data or {}), **metadata}
     scope_ref = _match_policy_scope(merged, policy)
