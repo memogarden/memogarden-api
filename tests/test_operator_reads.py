@@ -641,8 +641,10 @@ def test_sup_map_cache_ttls_and_rekeys(monkeypatch):
 
 def test_triage_entity_type_filter(client, auth_headers, core):
     """?entity_type=ConversationLog surfaces chat entities directly instead of
-    burying them behind thousands of Events in the default 200-row window."""
+    burying them behind thousands of Events in the default 200-row window, and
+    skips the Soil facts scan so the Chats tab stays lightweight."""
     triage = _make_scope(core, "Triage / Untrusted")
+    _fact("Email", {"subject": "Bank notice"}, {"scopes": [triage]})
     event_uuid = core.entity.create(
         entity_type="Event",
         data={
@@ -667,21 +669,24 @@ def test_triage_entity_type_filter(client, auth_headers, core):
     )
     core._conn.commit()
 
-    # Unfiltered returns both entities
+    # Unfiltered returns both entities and the Soil fact
     all_resp = client.get("/api/v1/triage", headers=auth_headers)
     assert all_resp.status_code == 200
     all_data = all_resp.get_json()
+    assert all_data["total_facts"] == 1
     assert all_data["total_entities"] == 2
     assert {e["uuid"] for e in all_data["entities"]} == {
         f"core_{event_uuid}", f"core_{chat_uuid}"
     }
 
-    # Filtered returns only ConversationLog
+    # Filtered returns only ConversationLog and skips Soil facts
     chats_resp = client.get(
         "/api/v1/triage?entity_type=ConversationLog", headers=auth_headers
     )
     assert chats_resp.status_code == 200
     chats_data = chats_resp.get_json()
+    assert chats_data["total_facts"] == 0
+    assert chats_data["facts"] == []
     assert chats_data["total_entities"] == 1
     assert [e["uuid"] for e in chats_data["entities"]] == [f"core_{chat_uuid}"]
     assert chats_data["entities"][0]["data"]["title"] == "1069_Voyage"
