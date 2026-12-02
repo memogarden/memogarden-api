@@ -242,42 +242,53 @@ def triage_queue():
     # Python farthest-first, then slice the window. SQL keeps canonical DESC
     # so equal-distance items retain recency order (stable sort); rows with
     # no sidecar entry (new mail, pulled parents) sort last.
-    recs_doc = _load_recs()
-    recs_by_uuid = recs_doc.get("recs", {})
-    applied_sort = sort_mode
-    if sort_mode == "explore" and not any(
-        "nn_dist" in v for v in list(recs_by_uuid.values())[:200]
-    ):
-        applied_sort = "recent"  # sidecar predates the exploration signal
+    # When ?entity_type= is specified (e.g. Chats tab requesting only
+    # ConversationLog entities), skip the Soil facts scan, recs sidecar, and
+    # Soil system_relation walk — callers discard facts completely and scanning
+    # 500 full Soil facts added ~2.3s + ~3.9MB to every Chats load.
+    if entity_type:
+        recs_doc = {}
+        recs_by_uuid = {}
+        applied_sort = "recent"
+        facts = []
+        total_facts = 0
+    else:
+        recs_doc = _load_recs()
+        recs_by_uuid = recs_doc.get("recs", {})
+        applied_sort = sort_mode
+        if sort_mode == "explore" and not any(
+            "nn_dist" in v for v in list(recs_by_uuid.values())[:200]
+        ):
+            applied_sort = "recent"  # sidecar predates the exploration signal
 
-    with get_soil() as soil:
-        conn = soil._get_connection()
-        if applied_sort == "explore":
-            rows = conn.execute(
-                f"""SELECT uuid, _type, realized_at, canonical_at, data, metadata
-                    FROM item WHERE {fact_where}
-                    ORDER BY COALESCE(canonical_at, realized_at) DESC""",
-                fact_params,
-            ).fetchall()
+        with get_soil() as soil:
+            conn = soil._get_connection()
+            if applied_sort == "explore":
+                rows = conn.execute(
+                    f"""SELECT uuid, _type, realized_at, canonical_at, data, metadata
+                        FROM item WHERE {fact_where}
+                        ORDER BY COALESCE(canonical_at, realized_at) DESC""",
+                    fact_params,
+                ).fetchall()
 
-            def _nn_key(row):
-                rec = recs_by_uuid.get(uid.add_soil_prefix(row["uuid"])) or {}
-                nd = rec.get("nn_dist")
-                return (nd is None,
-                        -(nd if isinstance(nd, (int, float)) else 0.0))
+                def _nn_key(row):
+                    rec = recs_by_uuid.get(uid.add_soil_prefix(row["uuid"])) or {}
+                    nd = rec.get("nn_dist")
+                    return (nd is None,
+                            -(nd if isinstance(nd, (int, float)) else 0.0))
 
-            rows.sort(key=_nn_key)  # stable: ties keep canonical-DESC order
-            facts = rows[offset:offset + limit]
-        else:
-            facts = conn.execute(
-                f"""SELECT uuid, _type, realized_at, canonical_at, data, metadata
-                    FROM item WHERE {fact_where}
-                    ORDER BY COALESCE(canonical_at, realized_at) DESC LIMIT ? OFFSET ?""",
-                (*fact_params, limit, offset),
-            ).fetchall()
-        total_facts = conn.execute(
-            f"SELECT COUNT(*) AS n FROM item WHERE {fact_where}", fact_params
-        ).fetchone()["n"]
+                rows.sort(key=_nn_key)  # stable: ties keep canonical-DESC order
+                facts = rows[offset:offset + limit]
+            else:
+                facts = conn.execute(
+                    f"""SELECT uuid, _type, realized_at, canonical_at, data, metadata
+                        FROM item WHERE {fact_where}
+                        ORDER BY COALESCE(canonical_at, realized_at) DESC LIMIT ? OFFSET ?""",
+                    (*fact_params, limit, offset),
+                ).fetchall()
+            total_facts = conn.execute(
+                f"SELECT COUNT(*) AS n FROM item WHERE {fact_where}", fact_params
+            ).fetchone()["n"]
 
     entity_where = """superseded_by IS NULL AND type != 'Scope'
         AND EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je
@@ -345,12 +356,16 @@ def triage_queue():
     # attachments keep parented to the version they were captured for — so
     # collapse supersedes chains to the live parent before matching the
     # window.
-    with get_soil() as soil2:
-        rconn = soil2._get_connection()
-        rel_rows = rconn.execute(
-            "SELECT source, target FROM system_relation WHERE kind = 'contained_by'"
-        ).fetchall()
-    sup_map = _load_sup_map()
+    if entity_type:
+        rel_rows = []
+        sup_map = {}
+    else:
+        with get_soil() as soil2:
+            rconn = soil2._get_connection()
+            rel_rows = rconn.execute(
+                "SELECT source, target FROM system_relation WHERE kind = 'contained_by'"
+            ).fetchall()
+        sup_map = _load_sup_map()
 
     def _live_target(prefixed: str) -> str:
         # system#14: the walk itself lives in system.soil.coherence; this

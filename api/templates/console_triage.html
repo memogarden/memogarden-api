@@ -126,7 +126,7 @@
 
 {% block console_scripts %}
 <script>
-let TRIAGE = null;
+let TRIAGE = { scope: null, facts: [], entities: [], total_facts: 0, total_entities: 0, containment: {}, series: {} };
 let CHATS = [];
 let TOTAL_CHATS = 0;
 let OVERVIEW = null;
@@ -178,6 +178,11 @@ function renderScopeOptions() {
 }
 
 function renderTriage() {
+    if (!TRIAGE || !TRIAGE.scope) {
+        renderChats();
+        updateSelectAll();
+        return;
+    }
     const scopeLabel = TRIAGE.scope && TRIAGE.scope.data ? TRIAGE.scope.data.label : 'triage';
     document.getElementById('scopeContext').textContent =
         `scope: ${scopeLabel} · ${TRIAGE.total_facts} facts · ${TRIAGE.total_entities} entities in queue`;
@@ -565,6 +570,11 @@ async function cascadeChainFor(targetUuid, scopeUuids, docUuidMap) {
     });
 }
 
+function isChatEntity(uuid) {
+    const item = findItem(uuid);
+    return !!(item && item.type === 'ConversationLog');
+}
+
 async function makePublic(targetUuid, kind) {
     clearError();
     const family = familyOf(targetUuid);
@@ -573,7 +583,8 @@ async function makePublic(targetUuid, kind) {
     const sk = SERIES_KEY_BY_UUID[targetUuid];
     const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
     // D8: the derived chain follows — show it before any write.
-    const chain = await fetchChain(targetUuid).catch(() => null);
+    // ConversationLog entities never carry derived Docling/Artifact chains.
+    const chain = isChatEntity(targetUuid) ? null : await fetchChain(targetUuid).catch(() => null);
     const chainMembers = chain ? chainChangingMembers(chain, [], targetUuid) : [];
     if ((total > 1 || chainMembers.length) && !confirm(
         `Make public${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
@@ -588,9 +599,11 @@ async function makePublic(targetUuid, kind) {
                 docUuidMap[u] = res.result.uuid; // amended fact moved uuid
             }
         }
-        await cascadeChainFor(targetUuid, [], docUuidMap);
+        if (chain && chainMembers.length) {
+            await cascadeChainFor(targetUuid, [], docUuidMap);
+        }
         removeFromQueue(swept[0]);
-        location.reload();
+        if (chainMembers.length) location.reload();
     } catch (error) {
         showError('Make public failed: ' + error.message);
     }
@@ -604,6 +617,7 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
     // D8: one aggregated chain preview across all checked families.
     const chainPairs = [];
     for (const fam of families) {
+        if (isChatEntity(fam[0])) continue;
         const c = await fetchChain(fam[0]).catch(() => null);
         if (c) chainPairs.push([fam[0], c]);
     }
@@ -622,7 +636,9 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
                     docUuidMap[u] = res.result.uuid;
                 }
             }
-            await cascadeChainFor(fam[0], [], docUuidMap);
+            if (!isChatEntity(fam[0]) && chainCount) {
+                await cascadeChainFor(fam[0], [], docUuidMap);
+            }
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
@@ -657,7 +673,7 @@ async function relabel(targetUuid, kind, scopeUuids) {
     const sk = SERIES_KEY_BY_UUID[targetUuid];
     const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
     // D8: the derived chain follows — show it before any write.
-    const chain = await fetchChain(targetUuid).catch(() => null);
+    const chain = isChatEntity(targetUuid) ? null : await fetchChain(targetUuid).catch(() => null);
     const chainMembers = chain ? chainChangingMembers(chain, scopeUuids, targetUuid) : [];
     if ((total > 1 || chainMembers.length) && !confirm(
         `File to scope${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
@@ -672,9 +688,11 @@ async function relabel(targetUuid, kind, scopeUuids) {
                 docUuidMap[u] = res.result.uuid; // amended fact moved uuid
             }
         }
-        await cascadeChainFor(targetUuid, scopeUuids, docUuidMap);
+        if (chain && chainMembers.length) {
+            await cascadeChainFor(targetUuid, scopeUuids, docUuidMap);
+        }
         removeFromQueue(swept[0]);
-        location.reload();
+        if (chainMembers.length) location.reload();
     } catch (error) {
         showError('Relabel failed: ' + error.message);
     }
@@ -689,6 +707,7 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     const total = families.reduce((n, fam) => n + fam.length, 0);
     const chainPairs = [];
     for (const fam of families) {
+        if (isChatEntity(fam[0])) continue;
         const c = await fetchChain(fam[0]).catch(() => null);
         if (c) chainPairs.push([fam[0], c]);
     }
@@ -710,7 +729,9 @@ document.getElementById('applyRelabel').addEventListener('click', async function
                     docUuidMap[u] = res.result.uuid;
                 }
             }
-            await cascadeChainFor(fam[0], [dest], docUuidMap);
+            if (!isChatEntity(fam[0]) && chainCount) {
+                await cascadeChainFor(fam[0], [dest], docUuidMap);
+            }
             removeFromQueue(fam[0]);
         } catch (error) { failures += 1; }
     }
@@ -938,13 +959,21 @@ function renderSortToggle(applied) {
 
 async function loadQueue() {
     try {
-        const [triageRes, chatsRes] = await Promise.all([
-            api(`/api/v1/triage?limit=200&sort=${SORT}`),
-            api(`/api/v1/triage?entity_type=ConversationLog&limit=500`),
-        ]);
+        // Prioritize the lightweight ConversationLog query when the user is on
+        // ?tab=chats so chats paint immediately (~20ms) instead of queueing behind
+        // the ~2s sort=explore Soil scan on the single gunicorn worker.
+        const loadChats = api(`/api/v1/triage?entity_type=ConversationLog&limit=500`).then(chatsRes => {
+            CHATS = (chatsRes && chatsRes.entities) || [];
+            TOTAL_CHATS = (chatsRes && typeof chatsRes.total_entities === 'number') ? chatsRes.total_entities : CHATS.length;
+            renderChats();
+            updateSelectAll();
+        });
+        if (activeTab === 'chats') {
+            await loadChats;
+        }
+        const triageRes = await api(`/api/v1/triage?limit=200&sort=${SORT}`);
+        await loadChats;
         TRIAGE = triageRes;
-        CHATS = (chatsRes && chatsRes.entities) || [];
-        TOTAL_CHATS = (chatsRes && typeof chatsRes.total_entities === 'number') ? chatsRes.total_entities : CHATS.length;
         renderTriage();
         renderSortToggle(TRIAGE.sort || 'recent');
     } catch (error) {
