@@ -322,6 +322,7 @@ def _execute_run(
             provider = cls(config=config)
 
         facts_inserted = 0
+        facts_deduped = 0
         entities_created = 0
         entities_updated = 0
         entities_noop = 0
@@ -426,12 +427,25 @@ def _execute_run(
                 # operator's policy — the framework applies it, providers
                 # cannot forget (SG-7: providers are never scope-gated).
                 _apply_scope_policy(fact, scope_policy, resolve_scope)
-                # Bounded retry on SQLITE_BUSY: under concurrent-writer
-                # bursts the single WAL write lock can stay contested past
-                # busy_timeout (system#15) — a lost fact would corrupt the
-                # run's counts, so retry (rollback + redo) instead.
+                # memogarden#23: within-scope / Triage File sha256 dedupe
+                # across providers. Cross-scope copies remain separate files;
+                # within the same scope set, reuse the existing live File
+                # fact UUID so create_relations still attaches provenance.
+                # Run check + insert under BEGIN IMMEDIATE inside the bounded
+                # SQLITE_BUSY retry loop to close the cross-provider TOCTOU
+                # race when multiple providers run concurrently.
+                deduped = False
                 for _attempt in range(3):
                     try:
+                        conn = soil._get_connection()
+                        if not conn.in_transaction:
+                            conn.execute("BEGIN IMMEDIATE")
+                        dup_uuid = _find_duplicate_file_fact(soil, fact)
+                        if dup_uuid is not None:
+                            conn.rollback()
+                            fact.uuid = dup_uuid
+                            deduped = True
+                            break
                         fact_uuid = soil.create_fact(fact)
                         soil.commit()
                         break
@@ -440,13 +454,16 @@ def _execute_run(
                             raise
                         soil._get_connection().rollback()
                         time.sleep(0.4 * (_attempt + 1))
-                # Commit before create_relations: providers hold their own
-                # Soil instance (get_soil() is not cached), and a separate
-                # connection cannot see this transaction's uncommitted rows —
-                # same-run relation targets (a note's task, a reply's parent)
-                # would resolve to nothing.
-                soil.commit()
-                facts_inserted += 1
+                if deduped:
+                    facts_deduped += 1
+                else:
+                    # Commit before create_relations: providers hold their own
+                    # Soil instance (get_soil() is not cached), and a separate
+                    # connection cannot see this transaction's uncommitted rows —
+                    # same-run relation targets (a note's task, a reply's parent)
+                    # would resolve to nothing.
+                    soil.commit()
+                    facts_inserted += 1
                 if callable(getattr(provider, "create_relations", None)):
                     for relation in (provider.create_relations(fact) or []):
                         soil.create_relation(relation)
@@ -454,6 +471,7 @@ def _execute_run(
 
         detail = {
             "facts_inserted": facts_inserted,
+            "facts_deduped": facts_deduped,
             "entities_created": entities_created,
             "entities_updated": entities_updated,
             "entities_noop": entities_noop,
@@ -928,3 +946,36 @@ def _apply_scope_policy(fact: Fact, policy: dict | None, resolve_scope) -> None:
     if scope_uuid:
         metadata["scopes"] = [scope_uuid]
         fact.metadata = metadata
+
+
+def _find_duplicate_file_fact(soil, fact: Fact) -> str | None:
+    """Return the UUID of an existing live File fact with the same sha256 in
+    the exact same scope set, or None if no within-scope duplicate exists.
+
+    Cross-scope copies are intentionally NOT deduplicated (operator ruling
+    2026-12-02 / memogarden#23): identical bytes in different scopes remain
+    distinct File facts. Intentionally checks live facts only (superseded
+    facts are history and do not block a fresh provider yield; CSS20 folder
+    reappearance gating lives in docling-extractor).
+    """
+    if fact._type != "File":
+        return None
+    sha = (fact.data or {}).get("sha256")
+    if not isinstance(sha, str) or not sha.strip():
+        return None
+    from utils.scope import normalized_scope_set
+
+    target_scopes = normalized_scope_set((fact.metadata or {}).get("scopes"))
+    rows = soil._get_connection().execute(
+        """SELECT uuid, json_extract(metadata, '$.scopes') AS scopes
+           FROM item
+           WHERE _type = 'File'
+             AND superseded_by IS NULL
+             AND json_extract(data, '$.sha256') = ?
+           ORDER BY realized_at DESC""",
+        (sha,),
+    ).fetchall()
+    for row in rows:
+        if normalized_scope_set(row["scopes"]) == target_scopes:
+            return row["uuid"]
+    return None

@@ -228,3 +228,130 @@ class TestAttachmentsThroughRuntime:
 
         attachment = _attachments(client, auth_headers)
         assert attachment["metadata"]["scopes"] == [scope.split("core_", 1)[-1]]
+
+
+def _run_and_wait_id(client, auth_headers, name: str) -> dict:
+    """Trigger a manual run and wait for THAT specific run_id to finish."""
+    r = client.post(f"/api/v1/providers/{name}/run", headers=auth_headers)
+    assert r.status_code == 202
+    run_id = r.get_json()["run_id"]
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        runs = client.get(
+            f"/api/v1/providers/{name}/runs", headers=auth_headers
+        ).get_json()["runs"]
+        for run in runs:
+            if run["id"] == run_id and run["status"] in ("success", "failed"):
+                assert run["status"] == "success", run.get("detail")
+                return run
+        time.sleep(0.05)
+    raise AssertionError(f"run {run_id} did not finish")
+
+
+class TestFileSha256Deduplication:
+    """memogarden#23: within-scope / Triage File sha256 dedupe in provider_runtime."""
+
+    def test_same_sha_same_scope_reuses_file_and_attaches_relations(
+        self, client, auth_headers, attachy_module, triage_scoped
+    ):
+        assert _register(
+            client, auth_headers, _payload(attachy_module)
+        ).status_code == 201
+        assert client.put(
+            "/api/v1/providers/testprov/scope-policy",
+            json={"rules": [], "default": "triage"},
+            headers=auth_headers,
+        ).status_code == 200
+
+        # Run twice: each run yields a File with the same sha256 + a contained_by relation.
+        r1 = _run_and_wait_id(client, auth_headers, "testprov")
+        r2 = _run_and_wait_id(client, auth_headers, "testprov")
+
+        assert r1["detail"]["facts_inserted"] == 1
+        assert r1["detail"]["facts_deduped"] == 0
+        assert r2["detail"]["facts_inserted"] == 0
+        assert r2["detail"]["facts_deduped"] == 1
+
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            file_rows = soil._get_connection().execute(
+                "SELECT uuid FROM item WHERE _type = 'File' AND superseded_by IS NULL"
+            ).fetchall()
+            rels = soil._get_connection().execute(
+                "SELECT source, target FROM system_relation WHERE kind = 'contained_by'"
+            ).fetchall()
+
+        assert len(file_rows) == 1
+        file_uuid = file_rows[0]["uuid"]
+        assert len(rels) == 2
+        assert all(r["source"] == file_uuid for r in rels)
+        assert len({r["target"] for r in rels}) == 2
+
+    def test_same_sha_different_scopes_keeps_separate_files(
+        self, client, auth_headers, attachy_module, triage_scoped
+    ):
+        assert _register(
+            client, auth_headers, _payload(attachy_module)
+        ).status_code == 201
+        assert client.put(
+            "/api/v1/providers/testprov/scope-policy",
+            json={"rules": [], "default": "triage"},
+            headers=auth_headers,
+        ).status_code == 200
+        _run_and_wait_id(client, auth_headers, "testprov")
+
+        # Second run targets a different scope: must create a separate File fact.
+        scope = client.post(
+            "/mg",
+            json={"op": "create", "type": "Scope", "data": {"label": "NYJC"}},
+            headers=auth_headers,
+        ).get_json()["result"]["uuid"]
+        assert client.put(
+            "/api/v1/providers/testprov/scope-policy",
+            json={"rules": [], "default": scope},
+            headers=auth_headers,
+        ).status_code == 200
+        r2 = _run_and_wait_id(client, auth_headers, "testprov")
+        assert r2["detail"]["facts_inserted"] == 1
+        assert r2["detail"]["facts_deduped"] == 0
+
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            file_rows = soil._get_connection().execute(
+                "SELECT uuid FROM item WHERE _type = 'File' AND superseded_by IS NULL"
+            ).fetchall()
+        assert len(file_rows) == 2
+
+    def test_superseded_file_does_not_block_new_live_file(
+        self, client, auth_headers, attachy_module, triage_scoped
+    ):
+        assert _register(
+            client, auth_headers, _payload(attachy_module)
+        ).status_code == 201
+        assert client.put(
+            "/api/v1/providers/testprov/scope-policy",
+            json={"rules": [], "default": "triage"},
+            headers=auth_headers,
+        ).status_code == 200
+        _run_and_wait_id(client, auth_headers, "testprov")
+
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            soil._get_connection().execute(
+                "UPDATE item SET superseded_by = 'soil_deadbeef' WHERE _type = 'File'"
+            )
+            soil.commit()
+
+        r2 = _run_and_wait_id(client, auth_headers, "testprov")
+        assert r2["detail"]["facts_inserted"] == 1
+        assert r2["detail"]["facts_deduped"] == 0
+
+        with get_soil() as soil:
+            live_rows = soil._get_connection().execute(
+                "SELECT uuid FROM item WHERE _type = 'File' AND superseded_by IS NULL"
+            ).fetchall()
+        assert len(live_rows) == 1
+
