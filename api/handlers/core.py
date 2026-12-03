@@ -220,17 +220,18 @@ def handle_create(request: CreateRequest, actor: str) -> dict:
             {"type": "Scope", "code": "scope_mint_denied"},
         )
 
-    # Use transaction for entity creation and fetch
+    # Use BEGIN IMMEDIATE transaction for entity creation and fetch
     with get_core() as core:
-        entity_uuid = core.entity.create(
-            entity_type=request.type,
-            data=request.data if request.data else {},
-        )
+        with core.write_txn():
+            entity_uuid = core.entity.create(
+                entity_type=request.type,
+                data=request.data if request.data else {},
+            )
 
-        # Fetch created entity (now returns dict with parsed JSON)
-        entity = core.entity.get_by_id(entity_uuid)
+            # Fetch created entity (now returns dict with parsed JSON)
+            entity = core.entity.get_by_id(entity_uuid)
 
-        # Session 20B: Publish SSE event for Scope creation
+        # Session 20B: Publish SSE event for Scope creation (post-commit)
         if request.type == "Scope":
             publish_event(
                 "scope_created",
@@ -303,122 +304,120 @@ def handle_edit(request: EditRequest, actor: str) -> dict:
     entity_id = uid.strip_prefix(request.target)
 
     with get_core() as core:
-        # RFC-010 INV-1: identity guard BEFORE lookup — Agent uuids are
-        # stored core_-prefixed, so the stripped lookup below would 404
-        # on them and the guard would never run
-        canonical = uid.add_core_prefix(request.target)
-        identity_row = core._conn.execute(
-            "SELECT type FROM entity WHERE uuid = ?", (canonical,)
-        ).fetchone()
-        if identity_row and identity_row["type"] in IDENTITY_ENTITY_TYPES:
-            raise PermissionDenied(
-                f"Entity type '{identity_row['type']}' cannot be edited via the "
-                f"Semantic API (RFC-010 identity protection)"
-            )
-
-        # RFC-011 D1 extended (RFC-015 review finding): a Scope's label IS
-        # the boundary vocabulary — editing it is shape-governing, the same
-        # authority minting requires. Unconditional, like the minting gate.
-        # RFC-011 D1 extended (RFC-015 review finding): a Scope's label IS
-        # the boundary vocabulary — editing it is shape-governing, the same
-        # authority minting requires. Unconditional, like the minting gate.
-        # Lookup BOTH stored forms: management-endpoint rows (agents/keys)
-        # carry prefixed uuids, core.entity.create rows (scopes) are plain.
-        identity_row = core._conn.execute(
-            "SELECT type FROM entity WHERE uuid IN (?, ?)",
-            (canonical, entity_id),
-        ).fetchone()
-        if identity_row and identity_row["type"] == "Scope" and not requester_has_all_scopes():
-            raise PermissionDenied(
-                "Scope entities are operator-governed — mint, edit, and forget "
-                "all require an operator session (RFC-011 D1)",
-                {"scope": canonical, "code": "scope_governance_denied"},
-            )
-
-        # Get current entity state (Core API returns dict with parsed JSON data)
-        current = core.entity.get_by_id(entity_id)
-
-        # Data is already a dict (parsed by Core API)
-        current_data = current.get("data") or {}
-
-        # RFC-011 §4.9(2): entity WRITES enforce like fact writes (the
-        # amend precedent) — strict frame gate, no public-visibility
-        # short-circuit: visibility relaxes reads only.
-        old_labels = set(current_data.get("scopes") or [])
-        if enforcement_enabled() and not requester_has_all_scopes():
-            if not item_visible(sorted(old_labels), active_scope_for(actor)):
+        with core.write_txn():
+            # RFC-010 INV-1: identity guard BEFORE lookup — Agent uuids are
+            # stored core_-prefixed, so the stripped lookup below would 404
+            # on them and the guard would never run
+            canonical = uid.add_core_prefix(request.target)
+            identity_row = core._conn.execute(
+                "SELECT type FROM entity WHERE uuid = ?", (canonical,)
+            ).fetchone()
+            if identity_row and identity_row["type"] in IDENTITY_ENTITY_TYPES:
                 raise PermissionDenied(
-                    "Entity is in a scope you are not inside",
-                    {"target": request.target, "item_scopes": sorted(old_labels),
-                     "code": "scope_write_denied"},
+                    f"Entity type '{identity_row['type']}' cannot be edited via the "
+                    f"Semantic API (RFC-010 identity protection)"
                 )
 
-        # Apply set operations
-        if request.set:
-            # RFC-011: entity scope labels live in data.scopes as plain
-            # uuids (DB convention) — normalize at the boundary exactly
-            # like handle_amend does for metadata.scopes, so prefixed
-            # labels from callers never wedge the scope predicates
-            # (a prefixed label silently matches nothing).
-            if "scopes" in request.set:
-                request.set["scopes"] = normalize_scopes(request.set["scopes"] or [])
-            current_data.update(request.set)
+            # RFC-011 D1 extended (RFC-015 review finding): a Scope's label IS
+            # the boundary vocabulary — editing it is shape-governing, the same
+            # authority minting requires. Unconditional, like the minting gate.
+            # Lookup BOTH stored forms: management-endpoint rows (agents/keys)
+            # carry prefixed uuids, core.entity.create rows (scopes) are plain.
+            identity_row = core._conn.execute(
+                "SELECT type FROM entity WHERE uuid IN (?, ?)",
+                (canonical, entity_id),
+            ).fetchone()
+            if identity_row and identity_row["type"] == "Scope" and not requester_has_all_scopes():
+                raise PermissionDenied(
+                    "Scope entities are operator-governed — mint, edit, and forget "
+                    "all require an operator session (RFC-011 D1)",
+                    {"scope": canonical, "code": "scope_governance_denied"},
+                )
 
-        # RFC-011 v1.2 (D2) for entities: symmetric label grants on the
-        # edit's relabel channel — a label added OR removed requires the
-        # grant on that scope, removal being the exposure-widening
-        # direction. Ungated previously (the decorated-not-protected gap).
-        if enforcement_enabled() and not requester_has_all_scopes():
-            if request.unset and "scopes" in request.unset:
-                new_labels: set = set()
-            else:
-                new_labels = set(current_data.get("scopes") or [])
-            for changed in old_labels.symmetric_difference(new_labels):
-                require_scope_grant(changed)
+            # Get current entity state (Core API returns dict with parsed JSON data)
+            current = core.entity.get_by_id(entity_id)
 
-        # Apply unset operations
-        if request.unset:
-            for field in request.unset:
-                current_data.pop(field, None)
+            # Data is already a dict (parsed by Core API)
+            current_data = current.get("data") or {}
 
-        # Update entity data and hash via Core API
-        core.entity.update_data(entity_id, current_data)
+            # RFC-011 §4.9(2): entity WRITES enforce like fact writes (the
+            # amend precedent) — strict frame gate, no public-visibility
+            # short-circuit: visibility relaxes reads only.
+            old_labels = set(current_data.get("scopes") or [])
+            if enforcement_enabled() and not requester_has_all_scopes():
+                if not item_visible(sorted(old_labels), active_scope_for(actor)):
+                    raise PermissionDenied(
+                        "Entity is in a scope you are not inside",
+                        {"target": request.target, "item_scopes": sorted(old_labels),
+                         "code": "scope_write_denied"},
+                    )
 
-        # Fetch updated entity
-        row = core.entity.get_by_id(entity_id)
+            # Apply set operations
+            if request.set:
+                # RFC-011: entity scope labels live in data.scopes as plain
+                # uuids (DB convention) — normalize at the boundary exactly
+                # like handle_amend does for metadata.scopes, so prefixed
+                # labels from callers never wedge the scope predicates
+                # (a prefixed label silently matches nothing).
+                if "scopes" in request.set:
+                    request.set["scopes"] = normalize_scopes(request.set["scopes"] or [])
+                current_data.update(request.set)
 
-        # api#94: recurring-series scope cascade — a scope decision on one
-        # instance of a series is a decision about the series (contact
-        # birthdays ingest as 70–90 identical occurrences; per-instance
-        # triage is untenable). Applies when the edit touched scopes and the
-        # target carries a series key (recurring_event_id / ical_uid);
-        # cascade_series: false opts out for an instance-only override.
-        # Same transaction as the primary edit — get_core rolls back on
-        # exception, so a mid-sweep failure leaves nothing changed.
-        scopes_touched = (
-            (request.set is not None and "scopes" in request.set)
-            or (request.unset is not None and "scopes" in request.unset)
-        )
-        if request.cascade_series and scopes_touched:
-            key = series_key(row.get("data") or {})
-            if key is not None:
-                new_scopes = list((row.get("data") or {}).get("scopes") or [])
-                for sibling in series_members(core, row["type"], key,
-                                              exclude_uuid=row["uuid"]):
-                    s_data = sibling["data"]
-                    if isinstance(s_data, str):
-                        s_data = json.loads(s_data)
-                    old_labels = set(s_data.get("scopes") or [])
-                    if enforcement_enabled() and not requester_has_all_scopes():
-                        # Same symmetric label gate as the primary edit
-                        # (RFC-011 D2): the sweep relabels instances too, so
-                        # each changed label needs the caller's grant.
-                        for changed in old_labels.symmetric_difference(set(new_scopes)):
-                            require_scope_grant(changed)
-                    s_data["scopes"] = new_scopes
-                    core.entity.update_data(sibling["uuid"], s_data)
+            # RFC-011 v1.2 (D2) for entities: symmetric label grants on the
+            # edit's relabel channel — a label added OR removed requires the
+            # grant on that scope, removal being the exposure-widening
+            # direction. Ungated previously (the decorated-not-protected gap).
+            if enforcement_enabled() and not requester_has_all_scopes():
+                if request.unset and "scopes" in request.unset:
+                    new_labels: set = set()
+                else:
+                    new_labels = set(current_data.get("scopes") or [])
+                for changed in old_labels.symmetric_difference(new_labels):
+                    require_scope_grant(changed)
 
-        # Session 20B: Publish SSE event for Scope modification
+            # Apply unset operations
+            if request.unset:
+                for field in request.unset:
+                    current_data.pop(field, None)
+
+            # Update entity data and hash via Core API
+            core.entity.update_data(entity_id, current_data)
+
+            # Fetch updated entity
+            row = core.entity.get_by_id(entity_id)
+
+            # api#94: recurring-series scope cascade — a scope decision on one
+            # instance of a series is a decision about the series (contact
+            # birthdays ingest as 70–90 identical occurrences; per-instance
+            # triage is untenable). Applies when the edit touched scopes and the
+            # target carries a series key (recurring_event_id / ical_uid);
+            # cascade_series: false opts out for an instance-only override.
+            # Same transaction as the primary edit — write_txn rolls back on
+            # exception, so a mid-sweep failure leaves nothing changed.
+            scopes_touched = (
+                (request.set is not None and "scopes" in request.set)
+                or (request.unset is not None and "scopes" in request.unset)
+            )
+            if request.cascade_series and scopes_touched:
+                key = series_key(row.get("data") or {})
+                if key is not None:
+                    new_scopes = list((row.get("data") or {}).get("scopes") or [])
+                    for sibling in series_members(core, row["type"], key,
+                                                  exclude_uuid=row["uuid"]):
+                        s_data = sibling["data"]
+                        if isinstance(s_data, str):
+                            s_data = json.loads(s_data)
+                        old_labels = set(s_data.get("scopes") or [])
+                        if enforcement_enabled() and not requester_has_all_scopes():
+                            # Same symmetric label gate as the primary edit
+                            # (RFC-011 D2): the sweep relabels instances too, so
+                            # each changed label needs the caller's grant.
+                            for changed in old_labels.symmetric_difference(set(new_scopes)):
+                                require_scope_grant(changed)
+                        s_data["scopes"] = new_scopes
+                        core.entity.update_data(sibling["uuid"], s_data)
+
+        # Session 20B: Publish SSE event for Scope modification (post-commit)
         if row.get("type") == "Scope":
             publish_event(
                 "scope_modified",
@@ -449,7 +448,7 @@ def handle_forget(request: ForgetRequest, actor: str) -> dict:
     """
     entity_id = uid.strip_prefix(request.target)
 
-    with get_core() as core:
+    with get_core() as core, core.write_txn():
         # RFC-010: identity guard before lookup (see handle_edit) — Agent
         # entities are stored core_-prefixed and are never deleted (§4.3;
         # retirement is key revocation today, supersession via management later)
@@ -592,22 +591,23 @@ def handle_link(request: LinkRequest, actor: str) -> dict:
         ValueError: If relation kind is invalid
     """
     with get_core() as core:
-        # Create the user relation
-        relation_uuid = core.relation.create(
-            kind=request.kind,
-            source=request.source,
-            source_type=request.source_type,
-            target=request.target,
-            target_type=request.target_type,
-            initial_horizon_days=request.initial_horizon_days,
-            evidence=request.evidence,
-            metadata=request.metadata,
-        )
+        with core.write_txn():
+            # Create the user relation
+            relation_uuid = core.relation.create(
+                kind=request.kind,
+                source=request.source,
+                source_type=request.source_type,
+                target=request.target,
+                target_type=request.target_type,
+                initial_horizon_days=request.initial_horizon_days,
+                evidence=request.evidence,
+                metadata=request.metadata,
+            )
 
-        # Get the created relation
-        row = core.relation.get_by_id(relation_uuid)
+            # Get the created relation
+            row = core.relation.get_by_id(relation_uuid)
 
-        # Session 20B: Publish SSE event for relation creation
+        # Session 20B: Publish SSE event for relation creation (post-commit)
         publish_event(
             "relation_created",
             {
@@ -668,17 +668,17 @@ def handle_unlink(request: UnlinkRequest, actor: str) -> dict:
         # TODO: Add authorization check
         # Verify that actor created this relation before allowing deletion
         # This requires adding created_by field to user_relation table
+        with core.write_txn():
+            # RFC-011 §4.9(5): the event is judged by the relation's endpoints,
+            # which are gone once the row is deleted — read them first (a
+            # missing relation raises the same 404 the delete itself would).
+            existing = core.relation.get_by_id(request.target)
+            endpoints = live_labels([existing["source"], existing["target"]])
 
-        # RFC-011 §4.9(5): the event is judged by the relation's endpoints,
-        # which are gone once the row is deleted — read them first (a
-        # missing relation raises the same 404 the delete itself would).
-        existing = core.relation.get_by_id(request.target)
-        endpoints = live_labels([existing["source"], existing["target"]])
+            # Delete the relation
+            core.relation.delete(request.target)
 
-        # Delete the relation
-        core.relation.delete(request.target)
-
-        # Session 20B: Publish SSE event for relation deletion
+        # Session 20B: Publish SSE event for relation deletion (post-commit)
         publish_event(
             "relation_modified",
             {
@@ -716,39 +716,40 @@ def handle_edit_relation(request: EditRequest, actor: str) -> dict:
         ResourceNotFound: If relation doesn't exist
     """
     with get_core() as core:
-        # RFC-011 §4.5 write semantics (api#100): the endpoints are what a
-        # relation write touches — both must be writable by the requester
-        # (active-frame membership, strict; visibility never relaxes a
-        # write, so no public-visibility short-circuit here even though
-        # the read paths relax on it). Flag-off and sovereign callers
-        # skip the gate (§8 / §4.10).
-        if enforcement_enabled() and not requester_has_all_scopes():
-            current = core.relation.get_by_id(request.target)
-            endpoint_labels = live_labels([current["source"], current["target"]])
-            for side in ("source", "target"):
-                if not item_visible(
-                    endpoint_labels.get(current[side]) or [],
-                    active_scope_for(actor),
-                ):
-                    raise PermissionDenied(
-                        "Relation endpoint is in a scope you are not inside",
-                        {"target": request.target, "endpoint": side,
-                         "endpoint_uuid": current[side],
-                         "code": "scope_write_denied"},
-                    )
+        with core.write_txn():
+            # RFC-011 §4.5 write semantics (api#100): the endpoints are what a
+            # relation write touches — both must be writable by the requester
+            # (active-frame membership, strict; visibility never relaxes a
+            # write, so no public-visibility short-circuit here even though
+            # the read paths relax on it). Flag-off and sovereign callers
+            # skip the gate (§8 / §4.10).
+            if enforcement_enabled() and not requester_has_all_scopes():
+                current = core.relation.get_by_id(request.target)
+                endpoint_labels = live_labels([current["source"], current["target"]])
+                for side in ("source", "target"):
+                    if not item_visible(
+                        endpoint_labels.get(current[side]) or [],
+                        active_scope_for(actor),
+                    ):
+                        raise PermissionDenied(
+                            "Relation endpoint is in a scope you are not inside",
+                            {"target": request.target, "endpoint": side,
+                             "endpoint_uuid": current[side],
+                             "code": "scope_write_denied"},
+                        )
 
-        # Edit the relation
-        core.relation.edit(
-            relation_id=request.target,
-            time_horizon=request.set.get("time_horizon") if request.set else None,
-            metadata=request.set.get("metadata") if request.set else None,
-            evidence=request.set.get("evidence") if request.set else None,
-        )
+            # Edit the relation
+            core.relation.edit(
+                relation_id=request.target,
+                time_horizon=request.set.get("time_horizon") if request.set else None,
+                metadata=request.set.get("metadata") if request.set else None,
+                evidence=request.set.get("evidence") if request.set else None,
+            )
 
-        # Get the updated relation
-        row = core.relation.get_by_id(request.target)
+            # Get the updated relation
+            row = core.relation.get_by_id(request.target)
 
-        # Session 20B: Publish SSE event for relation edit
+        # Session 20B: Publish SSE event for relation edit (post-commit)
         publish_event(
             "relation_modified",
             {
@@ -1283,7 +1284,7 @@ def handle_enter(request: EnterRequest, actor: str) -> dict:
     Raises:
         PermissionDenied: Key holds no grant on the scope (RFC-011 SG-4)
     """
-    with get_core() as core:
+    with get_core() as core, core.write_txn():
         # Get user's ContextFrame
         context_frame = core.context.get_context_frame(
             owner=actor,
@@ -1350,7 +1351,7 @@ def handle_leave(request: LeaveRequest, actor: str) -> dict:
     Raises:
         ValueError: If no ContextFrame exists or the scope is not active
     """
-    with get_core() as core:
+    with get_core() as core, core.write_txn():
         try:
             # Get user's ContextFrame (don't create if missing)
             context_frame = core.context.get_context_frame(

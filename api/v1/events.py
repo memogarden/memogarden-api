@@ -256,12 +256,12 @@ def _mark_locked(plain: str, occurred_at: str, now: str):
             occurred_at = entity_data["occurred_at"]
 
         if not repaired:
-            core.entity.update_data(
-                plain, {**entity_data, "occurred_at": occurred_at}
-            )
-        # Core-first (RFC-014 §3.2): the entity update commits before the
-        # facts do.
-        core._conn.commit()
+            # Core-first (RFC-014 §3.2): the entity update commits inside
+            # BEGIN IMMEDIATE before the facts do.
+            with core.write_txn():
+                core.entity.update_data(
+                    plain, {**entity_data, "occurred_at": occurred_at}
+                )
 
         occurrence_uuid = generate_soil_uuid()
         action_uuid = generate_soil_uuid()
@@ -468,14 +468,15 @@ def _dismiss_locked(plain: str, dismissed_at: str, reason: str | None,
             }), 200
 
         # Core-first (the mark path's ordering): entity stamp commits
-        # before the facts — a crash here loses nothing that matters (a
-        # re-dismiss converges idempotently; there is no repair variant
-        # because the stamp carries the full verdict inputs).
-        core.entity.update_data(
-            plain,
-            {**entity_data, "did_not_occur": True, "dismissed_at": dismissed_at},
-        )
-        core._conn.commit()
+        # inside BEGIN IMMEDIATE before the facts — a crash here loses
+        # nothing that matters (a re-dismiss converges idempotently; there
+        # is no repair variant because the stamp carries the full verdict
+        # inputs).
+        with core.write_txn():
+            core.entity.update_data(
+                plain,
+                {**entity_data, "did_not_occur": True, "dismissed_at": dismissed_at},
+            )
 
         verdict_uuid = generate_soil_uuid()
         action_uuid = generate_soil_uuid()
@@ -624,7 +625,6 @@ def pending_review():
     )
     now = isodatetime.now()
 
-    core = get_core()
     where = """superseded_by IS NULL AND type = 'Event'
         AND json_extract(data, '$.occurred_at') IS NULL
         AND COALESCE(json_extract(data, '$.ends_at'),
@@ -633,17 +633,18 @@ def pending_review():
                      json_extract(data, '$.starts_at')) >= ?"""
     params: list = [now, cutoff]
 
-    total_unmarked = core._conn.execute(
-        f"SELECT COUNT(*) AS n FROM entity WHERE {where}", params
-    ).fetchone()["n"]
-    rows = core._conn.execute(
-        f"""SELECT uuid, data, updated_at FROM entity
-            WHERE {where}
-            ORDER BY COALESCE(json_extract(data, '$.ends_at'),
-                              json_extract(data, '$.starts_at')) DESC
-            LIMIT ?""",
-        [*params, limit],
-    ).fetchall()
+    with get_core() as core:
+        total_unmarked = core._conn.execute(
+            f"SELECT COUNT(*) AS n FROM entity WHERE {where}", params
+        ).fetchone()["n"]
+        rows = core._conn.execute(
+            f"""SELECT uuid, data, updated_at FROM entity
+                WHERE {where}
+                ORDER BY COALESCE(json_extract(data, '$.ends_at'),
+                                  json_extract(data, '$.starts_at')) DESC
+                LIMIT ?""",
+            [*params, limit],
+        ).fetchall()
 
     # Exclude events that already have an Event fact (the idempotency
     # probe pattern from mark_occurred — the fact's data carries the

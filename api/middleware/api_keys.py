@@ -11,6 +11,7 @@ Confines bcrypt dependency for API key hashing to this module only.
 
 import json
 import sqlite3
+import time
 from datetime import UTC, datetime
 
 from system.exceptions import (
@@ -369,7 +370,9 @@ def update_last_seen(conn: sqlite3.Connection, api_key_id: str) -> None:
 # ============================================================================
 
 
-def verify_api_key_and_get_user(conn: sqlite3.Connection, plain_key: str) -> tuple[str, str, str | None] | None:
+def verify_api_key_and_get_user(
+    conn: sqlite3.Connection, plain_key: str, *, core=None
+) -> tuple[str, str, str | None, list[str], list[str]] | None:
     """
     Verify an API key and return the user ID, API key ID, and agent binding.
 
@@ -414,8 +417,23 @@ def verify_api_key_and_get_user(conn: sqlite3.Connection, plain_key: str) -> tup
             # key list flags it expired).
             if row["expires_at"] and isodatetime.to_datetime(row["expires_at"]) <= now:
                 continue
-            # Update last_seen timestamp
-            update_last_seen(conn, row["id"])
+            # Update last_seen timestamp inside a short BEGIN IMMEDIATE write
+            # transaction when Core is provided so the write lock is committed
+            # and released immediately instead of leaking past auth. Bounded
+            # retry on SQLITE_BUSY handles burst contention under gthread.
+            if core is not None:
+                for attempt in range(1, 4):
+                    try:
+                        with core.write_txn():
+                            update_last_seen(core._get_conn(), row["id"])
+                        break
+                    except sqlite3.OperationalError as e:
+                        msg = str(e).lower()
+                        if ("locked" not in msg and "busy" not in msg) or attempt == 3:
+                            raise
+                        time.sleep(0.05 * attempt)
+            else:
+                update_last_seen(conn, row["id"])
             grants = json.loads(row["grants"]) if row["grants"] else []
             capabilities = json.loads(row["capabilities"]) if row["capabilities"] else []
             return (row["user_id"], row["id"], row["agent_entity_id"], grants, capabilities)

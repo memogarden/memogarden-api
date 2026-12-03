@@ -690,3 +690,141 @@ def test_triage_entity_type_filter(client, auth_headers, core):
     assert chats_data["total_entities"] == 1
     assert [e["uuid"] for e in chats_data["entities"]] == [f"core_{chat_uuid}"]
     assert chats_data["entities"][0]["data"]["title"] == "1069_Voyage"
+
+
+def test_sup_map_cache_concurrent_threads_coalesce_and_no_torn_reads(monkeypatch):
+    """Concurrent _load_sup_map() calls on a cold cache coalesce into a single
+    Soil scan and never observe torn key/at/map state under gthread."""
+    import threading
+    import time
+
+    import api.v1.operator as operator_mod
+
+    loads = {"n": 0}
+    state = {"db": "/tmp/soil-concurrent.db"}
+
+    class _FakeSoil:
+        db_path = property(lambda self: state["db"])
+
+        def _get_connection(self):
+            class _Conn:
+                def execute(self, _sql):
+                    class _Cur:
+                        def fetchall(self):
+                            # Hold briefly to widen any race window if unlocked
+                            time.sleep(0.02)
+                            loads["n"] += 1
+                            n = loads["n"]
+                            return [{"uuid": f"u{n}", "superseded_by": f"s{n}"}]
+
+                    return _Cur()
+
+            return _Conn()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(operator_mod, "get_soil", lambda *a, **kw: _FakeSoil())
+    monkeypatch.setattr(
+        operator_mod, "_sup_map_cache",
+        {"key": None, "at": -operator_mod._SUP_MAP_TTL, "map": {}},
+    )
+
+    n_threads = 12
+    barrier = threading.Barrier(n_threads)
+    results: list[dict] = []
+    errors: list[str] = []
+    res_lock = threading.Lock()
+
+    def worker():
+        try:
+            barrier.wait()
+            m = operator_mod._load_sup_map()
+            with res_lock:
+                results.append(m)
+        except Exception as exc:  # noqa: BLE001
+            with res_lock:
+                errors.append(repr(exc))
+
+    threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert loads["n"] == 1
+    assert len(results) == n_threads
+    assert all(r == {"u1": "s1"} for r in results)
+
+
+def test_recs_cache_concurrent_threads_no_torn_reads(tmp_path, monkeypatch):
+    """Concurrent _load_recs() reads across sidecar refreshes never raise or
+    observe torn mtime/doc pairs under gthread."""
+    import os
+    import threading
+
+    import api.v1.operator as operator_mod
+
+    recs_file = tmp_path / "recommendations.json"
+
+    def _write_version(v: int) -> None:
+        tmp = tmp_path / f"recommendations.{v}.tmp"
+        payload = {"model": f"m{v}", "version": v, "recs": {f"item-{v}": {"pred": "Personal"}}}
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        # Guarantee distinct nanosecond mtime across fast writes
+        ns = (1_700_000_000 + v) * 1_000_000_000
+        os.utime(tmp, ns=(ns, ns))
+        os.replace(tmp, recs_file)
+
+    _write_version(1)
+    monkeypatch.setenv("MEMOGARDEN_TRIAGE_RECS", str(recs_file))
+    monkeypatch.setattr(
+        operator_mod, "_RECS_CACHE",
+        {"path": None, "mtime": None, "doc": {}},
+    )
+
+    n_readers = 10
+    barrier = threading.Barrier(n_readers + 1)
+    errors: list[str] = []
+    seen_versions: set[int] = set()
+    lock = threading.Lock()
+
+    def reader():
+        try:
+            barrier.wait()
+            for _ in range(40):
+                doc = operator_mod._load_recs()
+                assert isinstance(doc, dict) and "version" in doc and "recs" in doc
+                v = doc["version"]
+                assert doc["model"] == f"m{v}"
+                assert f"item-{v}" in doc["recs"]
+                with lock:
+                    seen_versions.add(v)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(repr(exc))
+
+    def writer():
+        try:
+            barrier.wait()
+            for v in range(2, 12):
+                _write_version(v)
+        except Exception as exc:  # noqa: BLE001
+            with lock:
+                errors.append(repr(exc))
+
+    threads = [threading.Thread(target=reader) for _ in range(n_readers)]
+    threads.append(threading.Thread(target=writer))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert seen_versions.issubset(set(range(1, 12)))
+    assert operator_mod._load_recs()["version"] == 11
+

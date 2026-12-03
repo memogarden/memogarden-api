@@ -118,11 +118,11 @@ def admin_register(data: UserCreate):
     }
     ```
     """
-    core = get_core()
     try:
-        # Create admin user (authorization handled by decorators)
-        user = service.create_user(core._conn, data, is_admin=True)
-        core._conn.commit()
+        with get_core() as core:
+            with core.write_txn():
+                # Create admin user (authorization handled by decorators)
+                user = service.create_user(core._conn, data, is_admin=True)
 
         logger.info(f"Admin account created: {user.username}")
 
@@ -139,7 +139,6 @@ def admin_register(data: UserCreate):
             "Username already exists",
             {"username": data.username}
         )
-    # Connection closes automatically via __del__
 
 
 # ============================================================================
@@ -191,9 +190,9 @@ def login(data: UserLogin):
     }
     ```
     """
-    core = get_core()
-    # Verify credentials
-    user = service.verify_credentials(core._conn, data.username, data.password)
+    with get_core() as core:
+        # Verify credentials
+        user = service.verify_credentials(core._conn, data.username, data.password)
     if user is None:
         logger.warning(f"Failed login attempt for username: {data.username}")
         raise AuthenticationError(
@@ -213,7 +212,6 @@ def login(data: UserLogin):
             user=user
         ).model_dump()
     ), 200
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/auth/logout", methods=["POST"])
@@ -268,36 +266,40 @@ def change_password(data: ChangePasswordRequest):
     """
     payload = _authenticate_jwt()
 
-    core = get_core()
-    row = core._conn.execute(
-        "SELECT id, username, password_hash FROM users WHERE id = ?",
-        (payload.sub,),
-    ).fetchone()
-    if row is None:
-        raise AuthenticationError(
-            "Unknown user for this session",
-            {"username": getattr(payload, "username", None)},
-        )
+    with get_core() as core:
+        row = core._conn.execute(
+            "SELECT id, username, password_hash FROM users WHERE id = ?",
+            (payload.sub,),
+        ).fetchone()
+        if row is None:
+            raise AuthenticationError(
+                "Unknown user for this session",
+                {"username": getattr(payload, "username", None)},
+            )
+        user_id = row["id"]
+        username = row["username"]
+        password_hash = row["password_hash"]
 
-    if not service.verify_password(data.current_password, row["password_hash"]):
-        logger.warning(f"Failed password change (wrong current password): {row['username']}")
+    if not service.verify_password(data.current_password, password_hash):
+        logger.warning(f"Failed password change (wrong current password): {username}")
         raise AuthenticationError(
             "Current password is incorrect",
             {"field": "current_password"},
         )
 
-    core._conn.execute(
-        "UPDATE users SET password_hash = ? WHERE id = ?",
-        (service.hash_password(data.new_password), row["id"]),
-    )
-    core._conn.commit()
+    new_hash = service.hash_password(data.new_password)
+    with get_core() as core:
+        with core.write_txn():
+            core._conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (new_hash, user_id),
+            )
 
     _record_identity_action(
-        "change_password", {"username": row["username"]}
+        "change_password", {"username": username}
     )
-    logger.info(f"Password changed for {row['username']}")
+    logger.info(f"Password changed for {username}")
     return jsonify({"message": "Password updated"}), 200
-    # Connection closes automatically via __del__
 
 
 # ============================================================================
@@ -349,29 +351,30 @@ def get_current_user():
     # (JWT) and agents (API key) — an agent discovers its canonical
     # identity here. Management endpoints below stay JWT-only.
     _authenticate_request()
-    core = get_core()
 
     if g.auth_method == "api_key":
-        key = api_keys.get_api_key_by_id(core._conn, g.api_key_id)
-        result = {
-            "actor_type": g.actor_type,
-            "actor": g.actor,
-            "key_prefix": key.prefix if key else None,
-            "username": g.username,
-            "is_admin": g.is_admin,
-            # RFC-011 §6: the presenting key's scope grants ([] =
-            # unscoped-only; the principal discovers its access here)
-            "grants": g.grants or [],
-        }
-        if g.actor_type == "agent" and key is not None and key.agent_id:
-            agent = api_keys.get_agent(core._conn, key.agent_id, g.user_id)
-            result["label"] = agent.label
+        with get_core() as core:
+            key = api_keys.get_api_key_by_id(core._conn, g.api_key_id)
+            result = {
+                "actor_type": g.actor_type,
+                "actor": g.actor,
+                "key_prefix": key.prefix if key else None,
+                "username": g.username,
+                "is_admin": g.is_admin,
+                # RFC-011 §6: the presenting key's scope grants ([] =
+                # unscoped-only; the principal discovers its access here)
+                "grants": g.grants or [],
+            }
+            if g.actor_type == "agent" and key is not None and key.agent_id:
+                agent = api_keys.get_agent(core._conn, key.agent_id, g.user_id)
+                result["label"] = agent.label
         # RFC-011 §4.5: the principal's active scope (access state)
         result["active_scope"] = _prefixed_or_none(scope_access.active_scope_for(g.actor))
         return jsonify(result), 200
 
     # JWT path: user record as before, plus RFC-010 attribution fields
-    user = service.get_user_by_id(core._conn, g.user_id)
+    with get_core() as core:
+        user = service.get_user_by_id(core._conn, g.user_id)
     if user is None:
         raise AuthenticationError(
             "User not found",
@@ -385,7 +388,6 @@ def get_current_user():
     result["grants"] = None
     result["active_scope"] = _prefixed_or_none(scope_access.active_scope_for(g.actor))
     return jsonify(result), 200
-    # Connection closes automatically via __del__
 
 
 def _prefixed_or_none(scope_uuid: str | None) -> str | None:
@@ -427,34 +429,32 @@ def create_grant(data: GrantCreate):
 
     scope_uuid = uid.strip_prefix(data.scope_uuid)
 
-    core = get_core()
+    with get_core() as core:
+        with core.write_txn():
+            # The scope must exist as a Scope entity
+            scope_row = core._conn.execute(
+                "SELECT uuid FROM entity WHERE uuid = ? AND type = 'Scope'",
+                (scope_uuid,)
+            ).fetchone()
+            if scope_row is None:
+                raise ResourceNotFound("Scope not found", {"scope_uuid": data.scope_uuid})
 
-    # The scope must exist as a Scope entity
-    scope_row = core._conn.execute(
-        "SELECT uuid FROM entity WHERE uuid = ? AND type = 'Scope'",
-        (scope_uuid,)
-    ).fetchone()
-    if scope_row is None:
-        raise ResourceNotFound("Scope not found", {"scope_uuid": data.scope_uuid})
+            if data.key_id:
+                key_id = uid.strip_prefix(data.key_id)
+                grant = api_keys.grant_scope_to_key(
+                    core._conn, payload.sub, key_id, scope_uuid, data.expires_at
+                )
+                # key_id in the response carries the caller's prefixing
+                grant = {**grant, "key_id": data.key_id}
+                created = [grant]
+            else:
+                # agent_id passes through raw — grant_scope_to_agent canonicalizes
+                created = api_keys.grant_scope_to_agent(
+                    core._conn, payload.sub, data.agent_id, scope_uuid, data.expires_at
+                )
+                created = [{**g, "agent_id": data.agent_id} for g in created]
 
-    if data.key_id:
-        key_id = uid.strip_prefix(data.key_id)
-        grant = api_keys.grant_scope_to_key(
-            core._conn, payload.sub, key_id, scope_uuid, data.expires_at
-        )
-        # key_id in the response carries the caller's prefixing
-        grant = {**grant, "key_id": data.key_id}
-        created = [grant]
-    else:
-        # agent_id passes through raw — grant_scope_to_agent canonicalizes
-        created = api_keys.grant_scope_to_agent(
-            core._conn, payload.sub, data.agent_id, scope_uuid, data.expires_at
-        )
-        created = [{**g, "agent_id": data.agent_id} for g in created]
-
-    core._conn.commit()
     return jsonify({"grants": created, "count": len(created)}), 201
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/grants", methods=["GET"])
@@ -477,14 +477,13 @@ def list_grants():
             {"key_id": key_id, "agent_id": agent_id}
         )
 
-    core = get_core()
-    grants = api_keys.list_grants(
-        core._conn, payload.sub,
-        key_id=uid.strip_prefix(key_id) if key_id else None,
-        agent_id=agent_id,
-    )
+    with get_core() as core:
+        grants = api_keys.list_grants(
+            core._conn, payload.sub,
+            key_id=uid.strip_prefix(key_id) if key_id else None,
+            agent_id=agent_id,
+        )
     return jsonify(grants), 200
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/grants/<grant_id>", methods=["DELETE"])
@@ -501,11 +500,10 @@ def revoke_grant(grant_id: str):
     """
     payload = _authenticate_jwt()
 
-    core = get_core()
-    result = api_keys.revoke_grant(core._conn, payload.sub, grant_id)
-    core._conn.commit()
+    with get_core() as core:
+        with core.write_txn():
+            result = api_keys.revoke_grant(core._conn, payload.sub, grant_id)
     return jsonify(result), 200
-    # Connection closes automatically via __del__
 
 
 # ============================================================================
@@ -552,11 +550,10 @@ def list_api_keys():
     payload = _authenticate_jwt()
 
     # List API keys for user
-    core = get_core()
-    api_keys_list = api_keys.list_api_keys(core._conn, payload.sub)
+    with get_core() as core:
+        api_keys_list = api_keys.list_api_keys(core._conn, payload.sub)
 
     return jsonify([key.model_dump() for key in api_keys_list]), 200
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/api-keys/", methods=["POST"])
@@ -603,9 +600,9 @@ def create_api_key(data: APIKeyCreate):
     payload = _authenticate_jwt()
 
     # Create API key
-    core = get_core()
-    api_key = api_keys.create_api_key(core._conn, payload.sub, data)
-    core._conn.commit()
+    with get_core() as core:
+        with core.write_txn():
+            api_key = api_keys.create_api_key(core._conn, payload.sub, data)
 
     logger.info(f"API key created: {api_key.name} for user {payload.sub}")
 
@@ -648,9 +645,9 @@ def revoke_api_key(api_key_id: str):
     payload = _authenticate_jwt()
 
     # Revoke API key
-    core = get_core()
-    success = api_keys.revoke_api_key(core._conn, api_key_id, payload.sub)
-    core._conn.commit()
+    with get_core() as core:
+        with core.write_txn():
+            success = api_keys.revoke_api_key(core._conn, api_key_id, payload.sub)
 
     if not success:
         raise ResourceNotFound(
@@ -661,7 +658,6 @@ def revoke_api_key(api_key_id: str):
     logger.info(f"API key revoked: {api_key_id} by user {payload.sub}")
 
     return jsonify({"message": "API key revoked successfully"}), 200
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/api-keys/<api_key_id>", methods=["PATCH"])
@@ -705,17 +701,17 @@ def update_api_key(data: APIKeyUpdate, api_key_id: str):
             {"expected_fields": ["agent_id", "capabilities", "description"]}
         )
 
-    core = get_core()
-    key = None
-    if sets_agent:
-        key = api_keys.bind_agent_to_key(core._conn, api_key_id, payload.sub, data.agent_id)
-    if sets_capabilities:
-        key = api_keys.set_key_capabilities(
-            core._conn, api_key_id, payload.sub, data.capabilities)
-    if sets_description:
-        key = api_keys.set_key_description(
-            core._conn, api_key_id, payload.sub, data.description)
-    core._conn.commit()
+    with get_core() as core:
+        with core.write_txn():
+            key = None
+            if sets_agent:
+                key = api_keys.bind_agent_to_key(core._conn, api_key_id, payload.sub, data.agent_id)
+            if sets_capabilities:
+                key = api_keys.set_key_capabilities(
+                    core._conn, api_key_id, payload.sub, data.capabilities)
+            if sets_description:
+                key = api_keys.set_key_description(
+                    core._conn, api_key_id, payload.sub, data.description)
 
     # RFC-010 INV-2 / §5.3: (re-)attribution is explicit and auditable
     if sets_agent:
@@ -737,7 +733,6 @@ def update_api_key(data: APIKeyUpdate, api_key_id: str):
     )
 
     return jsonify(key.model_dump()), 200
-    # Connection closes automatically via __del__
 
 
 # ============================================================================
@@ -770,9 +765,9 @@ def create_agent(data: AgentCreate):
     """
     payload = _authenticate_jwt()
 
-    core = get_core()
-    agent = api_keys.create_agent(core._conn, payload.sub, data)
-    core._conn.commit()
+    with get_core() as core:
+        with core.write_txn():
+            agent = api_keys.create_agent(core._conn, payload.sub, data)
 
     # RFC-010 INV-2: the mint is traceable to a JWT-authenticated operator
     _record_identity_action(
@@ -783,7 +778,6 @@ def create_agent(data: AgentCreate):
     logger.info(f"Agent minted: {agent.label} ({agent.agent_id}) by user {payload.sub}")
 
     return jsonify(agent.model_dump()), 201
-    # Connection closes automatically via __del__
 
 
 @auth_bp.route("/agents", methods=["GET"])
@@ -804,11 +798,10 @@ def list_agents():
     """
     payload = _authenticate_jwt()
 
-    core = get_core()
-    agents = api_keys.list_agents(core._conn, payload.sub)
+    with get_core() as core:
+        agents = api_keys.list_agents(core._conn, payload.sub)
 
     return jsonify([agent.model_dump() for agent in agents]), 200
-    # Connection closes automatically via __del__
 
 
 # ============================================================================
