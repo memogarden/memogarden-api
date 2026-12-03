@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
 
@@ -42,6 +43,7 @@ operator_bp = Blueprint("operator", __name__)
 # in the Action log — no new write path. Absence of a recommendation means
 # escalate (the operator decides unaided); the sidecar is operator-owned
 # data, never a store of record.
+_RECS_CACHE_LOCK = threading.Lock()
 _RECS_CACHE: dict = {"path": None, "mtime": None, "doc": {}}
 
 
@@ -49,12 +51,16 @@ def _recs_path() -> Path:
     env = os.environ.get("MEMOGARDEN_TRIAGE_RECS")
     if env:
         return Path(env)
-    if _RECS_CACHE["path"] is not None:
-        return _RECS_CACHE["path"]
+    with _RECS_CACHE_LOCK:
+        cached = _RECS_CACHE["path"]
+    if cached is not None:
+        return cached
     with get_soil() as soil:
         path = soil.db_path.parent / "triage-model" / "recommendations.json"
-    _RECS_CACHE["path"] = path
-    return path
+    with _RECS_CACHE_LOCK:
+        if _RECS_CACHE["path"] is None:
+            _RECS_CACHE["path"] = path
+        return _RECS_CACHE["path"]
 
 
 def _load_recs() -> dict:
@@ -69,19 +75,24 @@ def _load_recs() -> dict:
         mtime = path.stat().st_mtime_ns
     except OSError:
         return {}
-    if _RECS_CACHE["mtime"] == mtime:
-        return _RECS_CACHE["doc"]
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.warning("unreadable triage recommendations sidecar at %s", path)
-        return {}
-    if not isinstance(doc, dict) or not isinstance(doc.get("recs"), dict):
-        logger.warning("malformed triage recommendations sidecar at %s", path)
-        return {}
-    _RECS_CACHE["mtime"] = mtime
-    _RECS_CACHE["doc"] = doc
-    return doc
+    with _RECS_CACHE_LOCK:
+        if (
+            _RECS_CACHE["mtime"] == mtime
+            and _RECS_CACHE.get("loaded_path", path) == path
+        ):
+            return _RECS_CACHE["doc"]
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            logger.warning("unreadable triage recommendations sidecar at %s", path)
+            return {}
+        if not isinstance(doc, dict) or not isinstance(doc.get("recs"), dict):
+            logger.warning("malformed triage recommendations sidecar at %s", path)
+            return {}
+        _RECS_CACHE["mtime"] = mtime
+        _RECS_CACHE["loaded_path"] = path
+        _RECS_CACHE["doc"] = doc
+        return doc
 
 # Scope labels live on facts in metadata.scopes and on entities in
 # data.scopes (RFC-014 §10) — both as plain uuids (DB convention).
@@ -116,24 +127,24 @@ def _resolve_scope(scope_ref: str) -> dict:
     """
     plain = uid.strip_prefix(scope_ref)
     label = _BUILTIN_ALIASES.get(scope_ref, scope_ref)
-    core = get_core()
-    row = core._conn.execute(
-        "SELECT uuid, data, created_at FROM entity WHERE type = 'Scope' "
-        "AND superseded_by IS NULL AND uuid IN (?, ?)",
-        (plain, uid.add_core_prefix(plain)),
-    ).fetchone()
-    if row is None:
+    with get_core() as core:
         row = core._conn.execute(
             "SELECT uuid, data, created_at FROM entity WHERE type = 'Scope' "
-            "AND superseded_by IS NULL AND json_extract(data, '$.label') = ?",
-            (label,),
+            "AND superseded_by IS NULL AND uuid IN (?, ?)",
+            (plain, uid.add_core_prefix(plain)),
         ).fetchone()
-    if row is None:
-        raise ValidationError(
-            f"unknown scope: {scope_ref!r} (not a uuid, alias, or label)",
-            {"scope": scope_ref},
-        )
-    return {"uuid": row["uuid"], "data": row["data"], "created_at": row["created_at"]}
+        if row is None:
+            row = core._conn.execute(
+                "SELECT uuid, data, created_at FROM entity WHERE type = 'Scope' "
+                "AND superseded_by IS NULL AND json_extract(data, '$.label') = ?",
+                (label,),
+            ).fetchone()
+        if row is None:
+            raise ValidationError(
+                f"unknown scope: {scope_ref!r} (not a uuid, alias, or label)",
+                {"scope": scope_ref},
+            )
+        return {"uuid": row["uuid"], "data": row["data"], "created_at": row["created_at"]}
 
 
 # The triage queue collapses supersedes chains for family/stub captions
@@ -146,22 +157,25 @@ def _resolve_scope(scope_ref: str) -> dict:
 # fixtures (each with its own database) never share entries. Returns a
 # SHARED mapping — read-only use.
 _SUP_MAP_TTL = 30.0
+_SUP_MAP_LOCK = threading.Lock()
 _sup_map_cache: dict = {"key": None, "at": -_SUP_MAP_TTL, "map": {}}
 
 
 def _load_sup_map() -> dict:
-    with get_soil() as soil_conn:
-        key = str(soil_conn.db_path)
-        now = time.monotonic()
-        if _sup_map_cache["key"] == key and now - _sup_map_cache["at"] < _SUP_MAP_TTL:
-            return _sup_map_cache["map"]
-        rows = soil_conn._get_connection().execute(
-            "SELECT uuid, superseded_by FROM item WHERE superseded_by IS NOT NULL"
-        ).fetchall()
-    _sup_map_cache["key"] = key
-    _sup_map_cache["at"] = now
-    _sup_map_cache["map"] = {r["uuid"]: r["superseded_by"] for r in rows}
-    return _sup_map_cache["map"]
+    with _SUP_MAP_LOCK:
+        with get_soil() as soil_conn:
+            key = str(soil_conn.db_path)
+            now = time.monotonic()
+            if _sup_map_cache["key"] == key and now - _sup_map_cache["at"] < _SUP_MAP_TTL:
+                return _sup_map_cache["map"]
+            rows = soil_conn._get_connection().execute(
+                "SELECT uuid, superseded_by FROM item WHERE superseded_by IS NOT NULL"
+            ).fetchall()
+        sup_map = {r["uuid"]: r["superseded_by"] for r in rows}
+        _sup_map_cache["key"] = key
+        _sup_map_cache["at"] = now
+        _sup_map_cache["map"] = sup_map
+        return sup_map
 
 
 def _triage_series_map(core, entity_rows) -> dict:
@@ -304,220 +318,222 @@ def triage_queue():
     # Entity canonical time lives in type-specific data fields (gcal Events:
     # starts_at; tada Tasks/Recurrences: start_at) — COALESCE down to
     # updated_at so untyped entities still sort by import recency.
-    core = get_core()
-    entities = core._conn.execute(
-        f"""SELECT uuid, type, created_at, updated_at, data
-            FROM entity WHERE {entity_where}
-            ORDER BY COALESCE(
-                json_extract(data, '$.starts_at'),
-                json_extract(data, '$.start_at'),
-                updated_at) DESC LIMIT ? OFFSET ?""",
-        (*entity_params, limit, offset),
-    ).fetchall()
-    total_entities = core._conn.execute(
-        f"SELECT COUNT(*) AS n FROM entity WHERE {entity_where}", entity_params
-    ).fetchone()["n"]
+    with get_core() as core:
+        entities = core._conn.execute(
+            f"""SELECT uuid, type, created_at, updated_at, data
+                FROM entity WHERE {entity_where}
+                ORDER BY COALESCE(
+                    json_extract(data, '$.starts_at'),
+                    json_extract(data, '$.start_at'),
+                    updated_at) DESC LIMIT ? OFFSET ?""",
+            (*entity_params, limit, offset),
+        ).fetchall()
+        total_entities = core._conn.execute(
+            f"SELECT COUNT(*) AS n FROM entity WHERE {entity_where}", entity_params
+        ).fetchone()["n"]
 
-    def _loads(value):
-        if isinstance(value, str):
-            return json.loads(value)
-        return value
+        def _loads(value):
+            if isinstance(value, str):
+                return json.loads(value)
+            return value
 
-    # Families (RFC-015 §3.3): children are grouped under their parent so a
-    # triage decision covers the family (console cascades filings). Two
-    # linkages exist today: tada Notes (child metadata.task_source_id ->
-    # parent fact data.source_id) and generic contained_by relations
-    # (child -> parent). Only pairs with BOTH endpoints inside the returned
-    # window are reported; children whose parent fell outside the window
-    # get a parent STUB (live version resolved anywhere in the corpus) so
-    # the console can caption the orphan instead of showing a mystery row.
-    child_parent: dict = {}
-    parents_by_source_id: dict = {}
-    for r in facts:
-        source_id = (_loads(r["data"]) or {}).get("source_id")
-        if source_id:
-            parents_by_source_id[source_id] = uid.add_soil_prefix(r["uuid"])
-    for r in facts:
-        task_source_id = (_loads(r["metadata"]) or {}).get("task_source_id")
-        if task_source_id and task_source_id in parents_by_source_id:
-            child_parent[uid.add_soil_prefix(r["uuid"])] = parents_by_source_id[task_source_id]
-    item_by_bare: dict = {}
-    for r in facts:
-        prefixed = uid.add_soil_prefix(r["uuid"])
-        item_by_bare[prefixed.removeprefix("soil_")] = prefixed
-    for r in entities:
-        prefixed = uid.add_core_prefix(r["uuid"])
-        item_by_bare[prefixed.removeprefix("core_")] = prefixed
+        # Families (RFC-015 §3.3): children are grouped under their parent so a
+        # triage decision covers the family (console cascades filings). Two
+        # linkages exist today: tada Notes (child metadata.task_source_id ->
+        # parent fact data.source_id) and generic contained_by relations
+        # (child -> parent). Only pairs with BOTH endpoints inside the returned
+        # window are reported; children whose parent fell outside the window
+        # get a parent STUB (live version resolved anywhere in the corpus) so
+        # the console can caption the orphan instead of showing a mystery row.
+        child_parent: dict = {}
+        parents_by_source_id: dict = {}
+        for r in facts:
+            source_id = (_loads(r["data"]) or {}).get("source_id")
+            if source_id:
+                parents_by_source_id[source_id] = uid.add_soil_prefix(r["uuid"])
+        for r in facts:
+            task_source_id = (_loads(r["metadata"]) or {}).get("task_source_id")
+            if task_source_id and task_source_id in parents_by_source_id:
+                child_parent[uid.add_soil_prefix(r["uuid"])] = parents_by_source_id[task_source_id]
+        item_by_bare: dict = {}
+        for r in facts:
+            prefixed = uid.add_soil_prefix(r["uuid"])
+            item_by_bare[prefixed.removeprefix("soil_")] = prefixed
+        for r in entities:
+            prefixed = uid.add_core_prefix(r["uuid"])
+            item_by_bare[prefixed.removeprefix("core_")] = prefixed
 
-    # contained_by pairs live in BOTH relation stores: soil's system_relation
-    # (provider-created — gmail attachments -> emails, session links) and
-    # core's user_relation (RFC-002, dormant). Relation targets may sit on a
-    # superseded email version — system#11 semantics: an amended email's
-    # attachments keep parented to the version they were captured for — so
-    # collapse supersedes chains to the live parent before matching the
-    # window.
-    if entity_type:
-        rel_rows = []
-        sup_map = {}
-    else:
-        with get_soil() as soil2:
-            rconn = soil2._get_connection()
-            rel_rows = rconn.execute(
-                "SELECT source, target FROM system_relation WHERE kind = 'contained_by'"
-            ).fetchall()
-        sup_map = _load_sup_map()
-
-    def _live_target(prefixed: str) -> str:
-        # system#14: the walk itself lives in system.soil.coherence; this
-        # wrapper keeps the queue's degrade-on-cycle contract (drop the
-        # pair loudly rather than hang or 500).
-        live, _chain, cycle = resolve_chain(prefixed, sup_map)
-        if cycle:
-            logger.warning("supersedes cycle detected at %s; containment pair dropped", prefixed)
-        return live
-
-    user_rel_rows = core._conn.execute(
-        "SELECT source, target FROM user_relation WHERE kind = 'contained_by'"
-    ).fetchall()
-    for rel in list(rel_rows) + list(user_rel_rows):
-        child = item_by_bare.get(rel["source"].removeprefix("soil_").removeprefix("core_"))
-        parent = item_by_bare.get(
-            _live_target(rel["target"]).removeprefix("soil_").removeprefix("core_")
-        )
-        if child and parent and child != parent:
-            child_parent[child] = parent
-
-    # Out-of-window parents split two ways (2026-11-21 operator decision,
-    # refining the v1 orphan-stub semantics where actions always stayed on
-    # the child):
-    #   - Parent still TRIAGE-LABELED (undecided, just on an older page):
-    #     PULL it into the window and link the family, so the operator makes
-    #     one cascading decision for parent + children — grouping and
-    #     cascade are the whole point of families.
-    #   - Parent already FILED or UNSCOPED (decision made): keep a caption
-    #     STUB only, and never rewrite the parent — the console offers
-    #     "→ with parent" on the sibling card instead, moving the CHILDREN
-    #     to the parent's destination. Re-opening decided items would
-    #     re-litigate choices already made and churn the queue.
-    parent_stubs: dict = {}
-    # prefixed parent uuid -> payload dict (facts/entities), populated when a
-    # triage-labeled out-of-window parent is pulled into the window.
-    pulled_facts: dict = {}
-    pulled_entities: dict = {}
-
-    def _row_scopes(row, *, entity: bool) -> list:
-        """Live scopes of a parent row (facts: metadata.scopes, entities:
-        data.scopes — both bare uuids per DB convention)."""
-        source = _loads(row["data"]) or {} if entity else (_loads(row["metadata"]) or {})
-        return source.get("scopes") or []
-
-    def _stub_from_item(row) -> dict:
-        data = _loads(row["data"]) or {}
-        meta = _loads(row["metadata"]) or {}
-        return {
-            "uuid": uid.add_soil_prefix(row["uuid"]),
-            "type": row["_type"],
-            "title": data.get("title") or data.get("subject")
-            or data.get("description") or data.get("label") or "",
-            "scopes": meta.get("scopes") or [],
-        }
-
-    def _stub_from_entity(row) -> dict:
-        data = _loads(row["data"]) or {}
-        return {
-            "uuid": uid.add_core_prefix(row["uuid"]),
-            "type": row["type"],
-            "title": data.get("title") or data.get("subject")
-            or data.get("description") or data.get("label") or "",
-            "scopes": data.get("scopes") or [],
-        }
-
-    def _pull_item_parent(row, child: str) -> None:
-        """Admit a triage-labeled out-of-window soil item into the window."""
-        prefixed = uid.add_soil_prefix(row["uuid"])
-        if prefixed not in pulled_facts:
-            pulled_facts[prefixed] = {
-                "uuid": prefixed,
-                "type": row["_type"],
-                "realized_at": row["realized_at"],
-                "canonical_at": row["canonical_at"],
-                "data": _loads(row["data"]),
-                "metadata": _loads(row["metadata"]) or {},
-                "pulled_in": True,
-            }
-        child_parent[child] = prefixed
-
-    def _pull_entity_parent(row, child: str) -> None:
-        """Admit a triage-labeled out-of-window core entity into the window."""
-        prefixed = uid.add_core_prefix(row["uuid"])
-        if prefixed not in pulled_entities:
-            payload = {
-                "uuid": prefixed,
-                "type": row["type"],
-                "updated_at": row["updated_at"],
-                "canonical_at": (
-                    (_loads(row["data"]) or {}).get("starts_at")
-                    or (_loads(row["data"]) or {}).get("start_at")
-                    or row["updated_at"] or ""
-                ),
-                "data": _loads(row["data"]),
-                "pulled_in": True,
-            }
-            pulled_entities[prefixed] = payload
-        child_parent[child] = prefixed
-
-    # tada-style children: resolve the live parent by source_id. Triage-
-    # labeled parents get pulled in; decided parents become caption stubs.
-    for r in facts:
-        task_source_id = (_loads(r["metadata"]) or {}).get("task_source_id")
-        child_uuid = uid.add_soil_prefix(r["uuid"])
-        if not task_source_id or child_uuid in child_parent:
-            continue
-        with get_soil() as soil2:
-            prow = soil2._get_connection().execute(
-                "SELECT uuid, _type, realized_at, canonical_at, data, metadata FROM item "
-                "WHERE json_extract(data, '$.source_id') = ? "
-                "AND superseded_by IS NULL LIMIT 1",
-                (task_source_id,),
-            ).fetchone()
-        if prow is None:
-            continue
-        if scope_uuid in _row_scopes(prow, entity=False):
-            _pull_item_parent(prow, child_uuid)
+        # contained_by pairs live in BOTH relation stores: soil's system_relation
+        # (provider-created — gmail attachments -> emails, session links) and
+        # core's user_relation (RFC-002, dormant). Relation targets may sit on a
+        # superseded email version — system#11 semantics: an amended email's
+        # attachments keep parented to the version they were captured for — so
+        # collapse supersedes chains to the live parent before matching the
+        # window.
+        if entity_type:
+            rel_rows = []
+            sup_map = {}
         else:
-            parent_stubs[child_uuid] = _stub_from_item(prow)
+            with get_soil() as soil2:
+                rconn = soil2._get_connection()
+                rel_rows = rconn.execute(
+                    "SELECT source, target FROM system_relation WHERE kind = 'contained_by'"
+                ).fetchall()
+            sup_map = _load_sup_map()
 
-    # contained_by children without in-window parents: resolve the target's
-    # live version (the target may live in either layer). Same dual-store
-    # read + supersedes collapse as the families map above. NB: soil stores
-    # item uuids WITH the soil_ prefix (system_relation targets match), so
-    # the item lookup uses the prefixed form; entity rows are bare.
-    for rel in list(rel_rows) + list(user_rel_rows):
-        child = item_by_bare.get(rel["source"].removeprefix("soil_").removeprefix("core_"))
-        if child is None or child in child_parent:
-            continue
-        live_target = _live_target(rel["target"])
-        bare_target = live_target.removeprefix("soil_").removeprefix("core_")
-        with get_soil() as soil2:
-            prow = soil2._get_connection().execute(
-                "SELECT uuid, _type, realized_at, canonical_at, data, metadata FROM item "
-                "WHERE uuid = ? AND superseded_by IS NULL LIMIT 1", (live_target,)
-            ).fetchone()
-        if prow is not None:
+        def _live_target(prefixed: str) -> str:
+            # system#14: the walk itself lives in system.soil.coherence; this
+            # wrapper keeps the queue's degrade-on-cycle contract (drop the
+            # pair loudly rather than hang or 500).
+            live, _chain, cycle = resolve_chain(prefixed, sup_map)
+            if cycle:
+                logger.warning("supersedes cycle detected at %s; containment pair dropped", prefixed)
+            return live
+
+        user_rel_rows = core._conn.execute(
+            "SELECT source, target FROM user_relation WHERE kind = 'contained_by'"
+        ).fetchall()
+        for rel in list(rel_rows) + list(user_rel_rows):
+            child = item_by_bare.get(rel["source"].removeprefix("soil_").removeprefix("core_"))
+            parent = item_by_bare.get(
+                _live_target(rel["target"]).removeprefix("soil_").removeprefix("core_")
+            )
+            if child and parent and child != parent:
+                child_parent[child] = parent
+
+        # Out-of-window parents split two ways (2026-11-21 operator decision,
+        # refining the v1 orphan-stub semantics where actions always stayed on
+        # the child):
+        #   - Parent still TRIAGE-LABELED (undecided, just on an older page):
+        #     PULL it into the window and link the family, so the operator makes
+        #     one cascading decision for parent + children — grouping and
+        #     cascade are the whole point of families.
+        #   - Parent already FILED or UNSCOPED (decision made): keep a caption
+        #     STUB only, and never rewrite the parent — the console offers
+        #     "→ with parent" on the sibling card instead, moving the CHILDREN
+        #     to the parent's destination. Re-opening decided items would
+        #     re-litigate choices already made and churn the queue.
+        parent_stubs: dict = {}
+        # prefixed parent uuid -> payload dict (facts/entities), populated when a
+        # triage-labeled out-of-window parent is pulled into the window.
+        pulled_facts: dict = {}
+        pulled_entities: dict = {}
+
+        def _row_scopes(row, *, entity: bool) -> list:
+            """Live scopes of a parent row (facts: metadata.scopes, entities:
+            data.scopes — both bare uuids per DB convention)."""
+            source = _loads(row["data"]) or {} if entity else (_loads(row["metadata"]) or {})
+            return source.get("scopes") or []
+
+        def _stub_from_item(row) -> dict:
+            data = _loads(row["data"]) or {}
+            meta = _loads(row["metadata"]) or {}
+            return {
+                "uuid": uid.add_soil_prefix(row["uuid"]),
+                "type": row["_type"],
+                "title": data.get("title") or data.get("subject")
+                or data.get("description") or data.get("label") or "",
+                "scopes": meta.get("scopes") or [],
+            }
+
+        def _stub_from_entity(row) -> dict:
+            data = _loads(row["data"]) or {}
+            return {
+                "uuid": uid.add_core_prefix(row["uuid"]),
+                "type": row["type"],
+                "title": data.get("title") or data.get("subject")
+                or data.get("description") or data.get("label") or "",
+                "scopes": data.get("scopes") or [],
+            }
+
+        def _pull_item_parent(row, child: str) -> None:
+            """Admit a triage-labeled out-of-window soil item into the window."""
+            prefixed = uid.add_soil_prefix(row["uuid"])
+            if prefixed not in pulled_facts:
+                pulled_facts[prefixed] = {
+                    "uuid": prefixed,
+                    "type": row["_type"],
+                    "realized_at": row["realized_at"],
+                    "canonical_at": row["canonical_at"],
+                    "data": _loads(row["data"]),
+                    "metadata": _loads(row["metadata"]) or {},
+                    "pulled_in": True,
+                }
+            child_parent[child] = prefixed
+
+        def _pull_entity_parent(row, child: str) -> None:
+            """Admit a triage-labeled out-of-window core entity into the window."""
+            prefixed = uid.add_core_prefix(row["uuid"])
+            if prefixed not in pulled_entities:
+                payload = {
+                    "uuid": prefixed,
+                    "type": row["type"],
+                    "updated_at": row["updated_at"],
+                    "canonical_at": (
+                        (_loads(row["data"]) or {}).get("starts_at")
+                        or (_loads(row["data"]) or {}).get("start_at")
+                        or row["updated_at"] or ""
+                    ),
+                    "data": _loads(row["data"]),
+                    "pulled_in": True,
+                }
+                pulled_entities[prefixed] = payload
+            child_parent[child] = prefixed
+
+        # tada-style children: resolve the live parent by source_id. Triage-
+        # labeled parents get pulled in; decided parents become caption stubs.
+        for r in facts:
+            task_source_id = (_loads(r["metadata"]) or {}).get("task_source_id")
+            child_uuid = uid.add_soil_prefix(r["uuid"])
+            if not task_source_id or child_uuid in child_parent:
+                continue
+            with get_soil() as soil2:
+                prow = soil2._get_connection().execute(
+                    "SELECT uuid, _type, realized_at, canonical_at, data, metadata FROM item "
+                    "WHERE json_extract(data, '$.source_id') = ? "
+                    "AND superseded_by IS NULL LIMIT 1",
+                    (task_source_id,),
+                ).fetchone()
+            if prow is None:
+                continue
             if scope_uuid in _row_scopes(prow, entity=False):
-                _pull_item_parent(prow, child)
+                _pull_item_parent(prow, child_uuid)
             else:
-                parent_stubs[child] = _stub_from_item(prow)
-            continue
-        erow = core._conn.execute(
-            "SELECT uuid, type, updated_at, data FROM entity "
-            "WHERE uuid = ? AND superseded_by IS NULL LIMIT 1", (bare_target,)
-        ).fetchone()
-        if erow is not None:
-            if scope_uuid in _row_scopes(erow, entity=True):
-                _pull_entity_parent(erow, child)
-            else:
-                parent_stubs[child] = _stub_from_entity(erow)
+                parent_stubs[child_uuid] = _stub_from_item(prow)
+
+        # contained_by children without in-window parents: resolve the target's
+        # live version (the target may live in either layer). Same dual-store
+        # read + supersedes collapse as the families map above. NB: soil stores
+        # item uuids WITH the soil_ prefix (system_relation targets match), so
+        # the item lookup uses the prefixed form; entity rows are bare.
+        for rel in list(rel_rows) + list(user_rel_rows):
+            child = item_by_bare.get(rel["source"].removeprefix("soil_").removeprefix("core_"))
+            if child is None or child in child_parent:
+                continue
+            live_target = _live_target(rel["target"])
+            bare_target = live_target.removeprefix("soil_").removeprefix("core_")
+            with get_soil() as soil2:
+                prow = soil2._get_connection().execute(
+                    "SELECT uuid, _type, realized_at, canonical_at, data, metadata FROM item "
+                    "WHERE uuid = ? AND superseded_by IS NULL LIMIT 1", (live_target,)
+                ).fetchone()
+            if prow is not None:
+                if scope_uuid in _row_scopes(prow, entity=False):
+                    _pull_item_parent(prow, child)
+                else:
+                    parent_stubs[child] = _stub_from_item(prow)
+                continue
+            erow = core._conn.execute(
+                "SELECT uuid, type, updated_at, data FROM entity "
+                "WHERE uuid = ? AND superseded_by IS NULL LIMIT 1", (bare_target,)
+            ).fetchone()
+            if erow is not None:
+                if scope_uuid in _row_scopes(erow, entity=True):
+                    _pull_entity_parent(erow, child)
+                else:
+                    parent_stubs[child] = _stub_from_entity(erow)
+
+        series_map = _triage_series_map(core, entities)
 
     # A child processed BEFORE its parent was pulled (relation order) may
     # carry a stub for a parent that has since been admitted — consolidate:
@@ -596,7 +612,7 @@ def triage_queue():
         # decision on one card will sweep (a birthday is 70–90 identical
         # occurrences; the largest series is 1,452). Scope edits on series
         # members cascade server-side (handle_edit); this is display-only.
-        "series": _triage_series_map(core, entities),
+        "series": series_map,
     }
     if recs_doc:
         response["decision_model"] = {
@@ -1247,91 +1263,91 @@ def scopes_overview():
     """
     _authenticate_jwt()
 
-    core = get_core()
-
-    scope_rows = core._conn.execute(
-        "SELECT uuid, data, created_at FROM entity "
-        "WHERE type = 'Scope' AND superseded_by IS NULL ORDER BY created_at ASC"
-    ).fetchall()
-
     with get_soil() as soil:
         fact_counts = {
             r["scope_uuid"]: r["n"]
             for r in soil._get_connection().execute(_FACT_SCOPES_SQL).fetchall()
         }
-    entity_counts: dict = {}
-    for r in core._conn.execute(_ENTITY_SCOPES_SQL).fetchall():
-        entity_counts.setdefault(r["scope_uuid"], {})[r["entity_type"]] = r["n"]
 
-    scopes = []
-    for row in scope_rows:
-        data = row["data"]
-        if isinstance(data, str):
-            data = json.loads(data)
-        scopes.append({
-            "uuid": uid.add_core_prefix(row["uuid"]),
-            "label": data.get("label"),
-            "description": data.get("description"),
-            "visibility": data.get("visibility") or "private",
-            "created_at": row["created_at"],
-            "fact_count": fact_counts.get(row["uuid"], 0),
-            "entity_counts": entity_counts.get(row["uuid"], {}),
-        })
+    with get_core() as core:
+        scope_rows = core._conn.execute(
+            "SELECT uuid, data, created_at FROM entity "
+            "WHERE type = 'Scope' AND superseded_by IS NULL ORDER BY created_at ASC"
+        ).fetchall()
 
-    # Live keys + grants, with agent attribution resolved to labels.
-    key_rows = core._conn.execute(
-        """SELECT k.id, k.name, k.key_prefix, k.agent_entity_id, k.grants,
-                  k.last_seen, k.revoked_at, a.data AS agent_data
-           FROM api_keys k
-           LEFT JOIN entity a ON a.uuid = k.agent_entity_id
-           WHERE k.revoked_at IS NULL
-           ORDER BY k.created_at ASC"""
-    ).fetchall()
-    grants = []
-    for row in key_rows:
-        raw_grants = row["grants"]
-        if isinstance(raw_grants, str):
-            raw_grants = json.loads(raw_grants)
-        agent_data = row["agent_data"]
-        if isinstance(agent_data, str):
-            agent_data = json.loads(agent_data) if agent_data else {}
-        grants.append({
-            "key_id": uid.add_core_prefix(row["id"]),
-            "key_label": row["name"],
-            "key_prefix": row["key_prefix"],
-            "agent_entity_id": uid.add_core_prefix(row["agent_entity_id"])
-            if row["agent_entity_id"] else None,
-            "agent_label": (agent_data or {}).get("label"),
-            "last_seen": row["last_seen"],
-            "grants": raw_grants or [],
-        })
+        entity_counts: dict = {}
+        for r in core._conn.execute(_ENTITY_SCOPES_SQL).fetchall():
+            entity_counts.setdefault(r["scope_uuid"], {})[r["entity_type"]] = r["n"]
 
-    policy_rows = core._conn.execute(
-        "SELECT name, scope_policy FROM providers ORDER BY name ASC"
-    ).fetchall()
-    policies = {}
-    for row in policy_rows:
-        raw = row["scope_policy"]
-        policies[row["name"]] = (
-            json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
-        )
+        scopes = []
+        for row in scope_rows:
+            data = row["data"]
+            if isinstance(data, str):
+                data = json.loads(data)
+            scopes.append({
+                "uuid": uid.add_core_prefix(row["uuid"]),
+                "label": data.get("label"),
+                "description": data.get("description"),
+                "visibility": data.get("visibility") or "private",
+                "created_at": row["created_at"],
+                "fact_count": fact_counts.get(row["uuid"], 0),
+                "entity_counts": entity_counts.get(row["uuid"], {}),
+            })
 
-    # Per-account overrides (RFC-012 pattern): NULL = inherit provider policy.
-    account_rows = core._conn.execute(
-        "SELECT provider_name, id, label, subject, scope_policy "
-        "FROM provider_accounts ORDER BY provider_name, label, subject ASC"
-    ).fetchall()
-    account_policies: dict = {}
-    for row in account_rows:
-        raw = row["scope_policy"]
-        account_policies.setdefault(row["provider_name"], []).append({
-            "id": row["id"],
-            "label": row["label"],
-            "subject": row["subject"],
-            "scope_policy": (
+        # Live keys + grants, with agent attribution resolved to labels.
+        key_rows = core._conn.execute(
+            """SELECT k.id, k.name, k.key_prefix, k.agent_entity_id, k.grants,
+                      k.last_seen, k.revoked_at, a.data AS agent_data
+               FROM api_keys k
+               LEFT JOIN entity a ON a.uuid = k.agent_entity_id
+               WHERE k.revoked_at IS NULL
+               ORDER BY k.created_at ASC"""
+        ).fetchall()
+        grants = []
+        for row in key_rows:
+            raw_grants = row["grants"]
+            if isinstance(raw_grants, str):
+                raw_grants = json.loads(raw_grants)
+            agent_data = row["agent_data"]
+            if isinstance(agent_data, str):
+                agent_data = json.loads(agent_data) if agent_data else {}
+            grants.append({
+                "key_id": uid.add_core_prefix(row["id"]),
+                "key_label": row["name"],
+                "key_prefix": row["key_prefix"],
+                "agent_entity_id": uid.add_core_prefix(row["agent_entity_id"])
+                if row["agent_entity_id"] else None,
+                "agent_label": (agent_data or {}).get("label"),
+                "last_seen": row["last_seen"],
+                "grants": raw_grants or [],
+            })
+
+        policy_rows = core._conn.execute(
+            "SELECT name, scope_policy FROM providers ORDER BY name ASC"
+        ).fetchall()
+        policies = {}
+        for row in policy_rows:
+            raw = row["scope_policy"]
+            policies[row["name"]] = (
                 json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
-            ),
-        })
+            )
+
+        # Per-account overrides (RFC-012 pattern): NULL = inherit provider policy.
+        account_rows = core._conn.execute(
+            "SELECT provider_name, id, label, subject, scope_policy "
+            "FROM provider_accounts ORDER BY provider_name, label, subject ASC"
+        ).fetchall()
+        account_policies: dict = {}
+        for row in account_rows:
+            raw = row["scope_policy"]
+            account_policies.setdefault(row["provider_name"], []).append({
+                "id": row["id"],
+                "label": row["label"],
+                "subject": row["subject"],
+                "scope_policy": (
+                    json.loads(raw) if isinstance(raw, str) and raw else (raw or None)
+                ),
+            })
 
     return jsonify({
         "enforcement": enforcement_enabled(),

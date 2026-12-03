@@ -56,8 +56,6 @@ def _authenticate_request():
     This function is called by both @auth_required decorator and
     the transactions blueprint's before_request:authenticate handler.
     """
-    core = get_core()
-
     # Try JWT token authentication first
     auth_header = request.headers.get("Authorization", "")
     if auth_header.startswith("Bearer "):
@@ -91,56 +89,55 @@ def _authenticate_request():
     # Try API key authentication
     api_key = request.headers.get("X-API-Key", "")
     if api_key:
-        result = api_keys.verify_api_key_and_get_user(core._conn, api_key)
-        if result:
+        with get_core() as core:
+            result = api_keys.verify_api_key_and_get_user(core._conn, api_key, core=core)
+            user = service.get_user_by_id(core._conn, result[0]) if result else None
+        if result and user:
             user_id, api_key_id, agent_entity_id, grants, capabilities = result
 
-            # Get user details
-            user = service.get_user_by_id(core._conn, user_id)
-            if user:
-                # Store user info in flask.g
-                g.user_id = user.id
-                g.username = user.username
-                g.is_admin = user.is_admin
-                g.auth_method = "api_key"
-                g.api_key_id = api_key_id
-                # RFC-011 §4.3: the presenting key's scope grants ([] =
-                # unscoped-only; JWT sessions carry None = sovereignty)
-                g.grants = grants
-                # E3: restricted key classes — non-empty capabilities limit
-                # the key to the capabilities' endpoint surface (checked
-                # below, before dispatch)
-                g.key_capabilities = capabilities
-                # RFC-010: bound keys attribute to the Agent entity;
-                # unbound keys attribute to the owning username with
-                # actor_type "api_key" (the queryable attribution gap)
-                if agent_entity_id:
-                    g.actor = agent_entity_id
-                    g.actor_type = "agent"
-                else:
-                    g.actor = user.username
-                    g.actor_type = "api_key"
+            # Store user info in flask.g
+            g.user_id = user.id
+            g.username = user.username
+            g.is_admin = user.is_admin
+            g.auth_method = "api_key"
+            g.api_key_id = api_key_id
+            # RFC-011 §4.3: the presenting key's scope grants ([] =
+            # unscoped-only; JWT sessions carry None = sovereignty)
+            g.grants = grants
+            # E3: restricted key classes — non-empty capabilities limit
+            # the key to the capabilities' endpoint surface (checked
+            # below, before dispatch)
+            g.key_capabilities = capabilities
+            # RFC-010: bound keys attribute to the Agent entity;
+            # unbound keys attribute to the owning username with
+            # actor_type "api_key" (the queryable attribution gap)
+            if agent_entity_id:
+                g.actor = agent_entity_id
+                g.actor_type = "agent"
+            else:
+                g.actor = user.username
+                g.actor_type = "api_key"
 
-                # E3 enforcement: a restricted key may only call endpoints
-                # covered by its capabilities' route sets. JWT sessions are
-                # operator-sovereign and skip this gate. Read-only over the
-                # key row (auth hot-path invariant).
-                if capabilities:
-                    allowed: set[str] = set()
-                    for cap in capabilities:
-                        allowed |= CAPABILITY_ROUTES.get(cap, frozenset())
-                    if request.endpoint not in allowed:
-                        raise PermissionDenied(
-                            "API key capabilities do not cover this endpoint",
-                            {
-                                "code": "capability_denied",
-                                "capabilities": capabilities,
-                                "endpoint": request.endpoint,
-                            },
-                        )
+            # E3 enforcement: a restricted key may only call endpoints
+            # covered by its capabilities' route sets. JWT sessions are
+            # operator-sovereign and skip this gate. Read-only over the
+            # key row (auth hot-path invariant).
+            if capabilities:
+                allowed: set[str] = set()
+                for cap in capabilities:
+                    allowed |= CAPABILITY_ROUTES.get(cap, frozenset())
+                if request.endpoint not in allowed:
+                    raise PermissionDenied(
+                        "API key capabilities do not cover this endpoint",
+                        {
+                            "code": "capability_denied",
+                            "capabilities": capabilities,
+                            "endpoint": request.endpoint,
+                        },
+                    )
 
-                logger.debug(f"API key authentication successful for user {g.username}")
-                return  # Authentication succeeded
+            logger.debug(f"API key authentication successful for user {g.username}")
+            return  # Authentication succeeded
 
         logger.warning("Invalid API key")
         raise AuthenticationError("Invalid API key", {"code": "invalid_api_key"})
@@ -325,10 +322,11 @@ def first_time_only(f):
     """
     @wraps(f)
     def wrapper(*args, **kwargs):
-        core = get_core()
+        with get_core() as core:
+            has_admin = service.has_admin_user(core._conn)
 
         # Check if admin already exists
-        if service.has_admin_user(core._conn):
+        if has_admin:
             logger.warning("First-time endpoint accessed after setup completed")
             raise AuthenticationError(
                 "Setup has already been completed. This endpoint is disabled."

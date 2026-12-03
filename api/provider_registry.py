@@ -12,8 +12,9 @@ This module owns CRUD and registration-time validation:
 - its class must conform to the Provider Protocol (PRD: sync() yielding
   Facts; create_relations optional).
 
-Connection handling follows the api_keys middleware precedent: raw SQL via
-get_core()._conn (see api/middleware/api.py).
+Connection handling follows the api_keys middleware precedent: raw SQL inside
+`with get_core() as core:` (and `core.write_txn()` for writes; see
+api/middleware/api.py).
 """
 
 import importlib
@@ -288,26 +289,25 @@ def register_provider(data: RegisterProviderRequest) -> dict:
     capabilities = validate_provider_class(data.module, data.class_name)
     now = isodatetime.now()
 
-    core = get_core()
     try:
-        core._conn.execute(
-            """INSERT INTO providers
-               (name, module, class, interval, enabled, description, config,
-                capabilities, registered_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                data.name,
-                data.module,
-                data.class_name,
-                data.interval,
-                1 if data.enabled else 0,
-                data.description,
-                json.dumps(data.config),
-                json.dumps(capabilities),
-                now,
-            ),
-        )
-        core._conn.commit()
+        with get_core() as core, core.write_txn():
+            core._conn.execute(
+                """INSERT INTO providers
+                   (name, module, class, interval, enabled, description, config,
+                    capabilities, registered_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    data.name,
+                    data.module,
+                    data.class_name,
+                    data.interval,
+                    1 if data.enabled else 0,
+                    data.description,
+                    json.dumps(data.config),
+                    json.dumps(capabilities),
+                    now,
+                ),
+            )
     except sqlite3.IntegrityError:
         raise LockConflictError(
             f"provider '{data.name}' is already registered",
@@ -321,11 +321,11 @@ def register_provider(data: RegisterProviderRequest) -> dict:
 
 def list_providers() -> list[dict]:
     """List all registered providers with status."""
-    core = get_core()
-    rows = core._conn.execute(
-        f"SELECT {_COLUMNS} FROM providers ORDER BY name ASC"
-    ).fetchall()
-    return [_row_to_manifest(row) for row in rows]
+    with get_core() as core:
+        rows = core._conn.execute(
+            f"SELECT {_COLUMNS} FROM providers ORDER BY name ASC"
+        ).fetchall()
+        return [_row_to_manifest(row) for row in rows]
 
 
 def get_provider(name: str) -> dict:
@@ -334,13 +334,13 @@ def get_provider(name: str) -> dict:
     Raises:
         ResourceNotFound: If no provider with that name is registered
     """
-    core = get_core()
-    row = core._conn.execute(
-        f"SELECT {_COLUMNS} FROM providers WHERE name = ?", (name,)
-    ).fetchone()
-    if row is None:
-        raise ResourceNotFound(f"provider '{name}' is not registered", {"name": name})
-    return _row_to_manifest(row)
+    with get_core() as core:
+        row = core._conn.execute(
+            f"SELECT {_COLUMNS} FROM providers WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(f"provider '{name}' is not registered", {"name": name})
+        return _row_to_manifest(row)
 
 
 def update_provider(name: str, data: UpdateProviderRequest) -> dict:
@@ -367,12 +367,11 @@ def update_provider(name: str, data: UpdateProviderRequest) -> dict:
         manifest = get_provider(name)
         _fresh_import(manifest["module"])
         capabilities = validate_provider_class(manifest["module"], manifest["class"])
-        core = get_core()
-        core._conn.execute(
-            "UPDATE providers SET capabilities = ? WHERE name = ?",
-            (json.dumps(capabilities), name),
-        )
-        core._conn.commit()
+        with get_core() as core, core.write_txn():
+            core._conn.execute(
+                "UPDATE providers SET capabilities = ? WHERE name = ?",
+                (json.dumps(capabilities), name),
+            )
 
     fields = data.model_dump(exclude_unset=True)
     fields.pop("refresh_capabilities", None)  # a flag, not a column
@@ -389,12 +388,11 @@ def update_provider(name: str, data: UpdateProviderRequest) -> dict:
                 assignments.append(f"{key} = ?")
                 params.append(value)
         params.append(name)
-        core = get_core()
-        core._conn.execute(
-            f"UPDATE providers SET {', '.join(assignments)} WHERE name = ?",
-            params,
-        )
-        core._conn.commit()
+        with get_core() as core, core.write_txn():
+            core._conn.execute(
+                f"UPDATE providers SET {', '.join(assignments)} WHERE name = ?",
+                params,
+            )
 
     return get_provider(name)
 
@@ -416,18 +414,17 @@ def set_scope_policy(name: str, policy: dict | None) -> dict:
     Returns:
         Updated manifest
     """
-    core = get_core()
-    row = core._conn.execute(
-        "SELECT name FROM providers WHERE name = ?", (name,)
-    ).fetchone()
-    if row is None:
-        raise ResourceNotFound(f"provider '{name}' is not registered", {"name": name})
+    with get_core() as core, core.write_txn():
+        row = core._conn.execute(
+            "SELECT name FROM providers WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(f"provider '{name}' is not registered", {"name": name})
 
-    core._conn.execute(
-        "UPDATE providers SET scope_policy = ? WHERE name = ?",
-        (json.dumps(policy) if policy is not None else None, name),
-    )
-    core._conn.commit()
+        core._conn.execute(
+            "UPDATE providers SET scope_policy = ? WHERE name = ?",
+            (json.dumps(policy) if policy is not None else None, name),
+        )
     return get_provider(name)
 
 
@@ -470,19 +467,19 @@ def _row_to_account(row) -> dict:
     }
 
 
-def _get_account_row(provider_name: str, account_id: str):
-    core = get_core()
-    row = core._conn.execute(
-        f"SELECT {_ACCOUNT_COLUMNS} FROM provider_accounts "
-        "WHERE provider_name = ? AND id = ?",
-        (provider_name, account_id),
-    ).fetchone()
-    if row is None:
-        raise ResourceNotFound(
-            f"account '{account_id}' is not registered for provider '{provider_name}'",
-            {"provider": provider_name, "account_id": account_id},
-        )
-    return row
+def _get_account_row(provider_name: str, account_id: str) -> dict:
+    with get_core() as core:
+        row = core._conn.execute(
+            f"SELECT {_ACCOUNT_COLUMNS} FROM provider_accounts "
+            "WHERE provider_name = ? AND id = ?",
+            (provider_name, account_id),
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(
+                f"account '{account_id}' is not registered for provider '{provider_name}'",
+                {"provider": provider_name, "account_id": account_id},
+            )
+        return dict(row)
 
 
 def provider_platforms(name: str) -> list[str] | None:
@@ -558,27 +555,26 @@ def register_account(provider_name: str, data: RegisterAccountRequest) -> dict:
 
     account_id = str(uuid.uuid4())
     now = isodatetime.now()
-    core = get_core()
     try:
-        core._conn.execute(
-            """INSERT INTO provider_accounts
-               (id, provider_name, platform, subject, label, status,
-                credential_ref, config, capabilities, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
-            (
-                account_id,
-                provider_name,
-                data.platform,
-                data.subject,
-                data.label,
-                data.credential_ref or f"{data.platform}:{data.subject}",
-                json.dumps(data.config),
-                json.dumps(data.capabilities),
-                now,
-                now,
-            ),
-        )
-        core._conn.commit()
+        with get_core() as core, core.write_txn():
+            core._conn.execute(
+                """INSERT INTO provider_accounts
+                   (id, provider_name, platform, subject, label, status,
+                    credential_ref, config, capabilities, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)""",
+                (
+                    account_id,
+                    provider_name,
+                    data.platform,
+                    data.subject,
+                    data.label,
+                    data.credential_ref or f"{data.platform}:{data.subject}",
+                    json.dumps(data.config),
+                    json.dumps(data.capabilities),
+                    now,
+                    now,
+                ),
+            )
     except sqlite3.IntegrityError:
         raise LockConflictError(
             f"provider '{provider_name}' already has an account for subject "
@@ -596,13 +592,13 @@ def register_account(provider_name: str, data: RegisterAccountRequest) -> dict:
 def list_accounts(provider_name: str) -> list[dict]:
     """List a provider's account bindings (RFC-012 §6.1)."""
     get_provider(provider_name)  # 404 if unknown
-    core = get_core()
-    rows = core._conn.execute(
-        f"SELECT {_ACCOUNT_COLUMNS} FROM provider_accounts "
-        "WHERE provider_name = ? ORDER BY subject ASC",
-        (provider_name,),
-    ).fetchall()
-    return [_row_to_account(row) for row in rows]
+    with get_core() as core:
+        rows = core._conn.execute(
+            f"SELECT {_ACCOUNT_COLUMNS} FROM provider_accounts "
+            "WHERE provider_name = ? ORDER BY subject ASC",
+            (provider_name,),
+        ).fetchall()
+        return [_row_to_account(row) for row in rows]
 
 
 def get_account(provider_name: str, account_id: str) -> dict:
@@ -624,33 +620,39 @@ def update_account(
     Returns:
         Updated manifest
     """
-    _get_account_row(provider_name, account_id)  # 404 if unknown
-
     fields = data.model_dump(exclude_unset=True)
-    if fields:
-        assignments, params = [], []
-        for key, value in fields.items():
-            if key == "config":
-                assignments.append("config = ?")
-                params.append(json.dumps(value))
-            elif key == "scope_policy":
-                # dict → JSON text; explicit null clears the override
-                # (SQL NULL = inherit the provider-level policy again)
-                assignments.append("scope_policy = ?")
-                params.append(json.dumps(value) if value is not None else None)
-            else:
-                assignments.append(f"{key} = ?")
-                params.append(value)
-        assignments.append("updated_at = ?")
-        params.append(isodatetime.now())
-        params.extend([provider_name, account_id])
-        core = get_core()
-        core._conn.execute(
-            f"UPDATE provider_accounts SET {', '.join(assignments)} "
-            "WHERE provider_name = ? AND id = ?",
-            params,
-        )
-        core._conn.commit()
+    with get_core() as core, core.write_txn():
+        row = core._conn.execute(
+            "SELECT id FROM provider_accounts WHERE provider_name = ? AND id = ?",
+            (provider_name, account_id),
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(
+                f"account '{account_id}' is not registered for provider '{provider_name}'",
+                {"provider": provider_name, "account_id": account_id},
+            )
+        if fields:
+            assignments, params = [], []
+            for key, value in fields.items():
+                if key == "config":
+                    assignments.append("config = ?")
+                    params.append(json.dumps(value))
+                elif key == "scope_policy":
+                    # dict → JSON text; explicit null clears the override
+                    # (SQL NULL = inherit the provider-level policy again)
+                    assignments.append("scope_policy = ?")
+                    params.append(json.dumps(value) if value is not None else None)
+                else:
+                    assignments.append(f"{key} = ?")
+                    params.append(value)
+            assignments.append("updated_at = ?")
+            params.append(isodatetime.now())
+            params.extend([provider_name, account_id])
+            core._conn.execute(
+                f"UPDATE provider_accounts SET {', '.join(assignments)} "
+                "WHERE provider_name = ? AND id = ?",
+                params,
+            )
 
     return get_account(provider_name, account_id)
 
@@ -665,13 +667,16 @@ def remove_account(provider_name: str, account_id: str) -> None:
     Raises:
         ResourceNotFound: Unknown provider or account
     """
-    _get_account_row(provider_name, account_id)  # 404 if unknown
-    core = get_core()
-    core._conn.execute(
-        "DELETE FROM provider_accounts WHERE provider_name = ? AND id = ?",
-        (provider_name, account_id),
-    )
-    core._conn.commit()
+    with get_core() as core, core.write_txn():
+        cursor = core._conn.execute(
+            "DELETE FROM provider_accounts WHERE provider_name = ? AND id = ?",
+            (provider_name, account_id),
+        )
+        if cursor.rowcount == 0:
+            raise ResourceNotFound(
+                f"account '{account_id}' is not registered for provider '{provider_name}'",
+                {"provider": provider_name, "account_id": account_id},
+            )
     logger.info("Provider account removed: %s/%s", provider_name, account_id)
 
 
@@ -686,15 +691,18 @@ def set_account_status(provider_name: str, account_id: str, status: str,
     Raises:
         ResourceNotFound: Unknown provider or account
     """
-    _get_account_row(provider_name, account_id)  # 404 if unknown
-    core = get_core()
-    core._conn.execute(
-        """UPDATE provider_accounts
-           SET status = ?, error = ?, updated_at = ?
-           WHERE provider_name = ? AND id = ?""",
-        (status, error, isodatetime.now(), provider_name, account_id),
-    )
-    core._conn.commit()
+    with get_core() as core, core.write_txn():
+        cursor = core._conn.execute(
+            """UPDATE provider_accounts
+               SET status = ?, error = ?, updated_at = ?
+               WHERE provider_name = ? AND id = ?""",
+            (status, error, isodatetime.now(), provider_name, account_id),
+        )
+        if cursor.rowcount == 0:
+            raise ResourceNotFound(
+                f"account '{account_id}' is not registered for provider '{provider_name}'",
+                {"provider": provider_name, "account_id": account_id},
+            )
     return get_account(provider_name, account_id)
 
 
@@ -707,20 +715,27 @@ def mark_account_verified(provider_name: str, account_id: str, ok: bool,
     Operator-set holds are respected: a disabled or revoked account keeps
     its status (verification records the outcome only).
     """
-    row = _get_account_row(provider_name, account_id)
-    if row["status"] in ("disabled", "revoked"):
-        status = row["status"]
-    else:
-        status = "active" if ok else "needs_reauth"
-    core = get_core()
-    core._conn.execute(
-        """UPDATE provider_accounts
-           SET status = ?, error = ?, last_verified_at = ?, updated_at = ?
-           WHERE provider_name = ? AND id = ?""",
-        (status, None if ok else error, isodatetime.now(), isodatetime.now(),
-         provider_name, account_id),
-    )
-    core._conn.commit()
+    now = isodatetime.now()
+    with get_core() as core, core.write_txn():
+        row = core._conn.execute(
+            "SELECT status FROM provider_accounts WHERE provider_name = ? AND id = ?",
+            (provider_name, account_id),
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(
+                f"account '{account_id}' is not registered for provider '{provider_name}'",
+                {"provider": provider_name, "account_id": account_id},
+            )
+        if row["status"] in ("disabled", "revoked"):
+            status = row["status"]
+        else:
+            status = "active" if ok else "needs_reauth"
+        core._conn.execute(
+            """UPDATE provider_accounts
+               SET status = ?, error = ?, last_verified_at = ?, updated_at = ?
+               WHERE provider_name = ? AND id = ?""",
+            (status, None if ok else error, now, now, provider_name, account_id),
+        )
     return get_account(provider_name, account_id)
 
 
@@ -734,22 +749,22 @@ def get_due_accounts(now: str | None = None) -> list[dict]:
     if now is None:
         now = isodatetime.now()
     qual = ", ".join(f"a.{c.strip()}" for c in _ACCOUNT_COLUMNS.split(","))
-    core = get_core()
-    rows = core._conn.execute(
-        f"""SELECT {qual}, p.interval AS provider_interval
-            FROM provider_accounts a
-            JOIN providers p ON p.name = a.provider_name
-            WHERE p.enabled = 1 AND a.status = 'active'
-              AND (a.next_due_at IS NULL OR a.next_due_at <= ?)
-            ORDER BY a.provider_name ASC, a.subject ASC""",
-        (now,),
-    )
-    accounts = []
-    for row in rows.fetchall():
-        account = _row_to_account(row)
-        account["effective_interval"] = row["interval"] or row["provider_interval"]
-        accounts.append(account)
-    return accounts
+    with get_core() as core:
+        rows = core._conn.execute(
+            f"""SELECT {qual}, p.interval AS provider_interval
+                FROM provider_accounts a
+                JOIN providers p ON p.name = a.provider_name
+                WHERE p.enabled = 1 AND a.status = 'active'
+                  AND (a.next_due_at IS NULL OR a.next_due_at <= ?)
+                ORDER BY a.provider_name ASC, a.subject ASC""",
+            (now,),
+        ).fetchall()
+        accounts = []
+        for row in rows:
+            account = _row_to_account(row)
+            account["effective_interval"] = row["interval"] or row["provider_interval"]
+            accounts.append(account)
+        return accounts
 
 
 def get_due_providers(now: str | None = None) -> list[dict]:
@@ -760,18 +775,18 @@ def get_due_providers(now: str | None = None) -> list[dict]:
     """
     if now is None:
         now = isodatetime.now()
-    core = get_core()
-    rows = core._conn.execute(
-        f"""SELECT {_COLUMNS} FROM providers
-            WHERE enabled = 1 AND (next_due_at IS NULL OR next_due_at <= ?)
-              AND NOT EXISTS (
-                  SELECT 1 FROM provider_accounts
-                  WHERE provider_accounts.provider_name = providers.name
-              )
-            ORDER BY name ASC""",
-        (now,),
-    ).fetchall()
-    return [_row_to_manifest(row) for row in rows]
+    with get_core() as core:
+        rows = core._conn.execute(
+            f"""SELECT {_COLUMNS} FROM providers
+                WHERE enabled = 1 AND (next_due_at IS NULL OR next_due_at <= ?)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM provider_accounts
+                      WHERE provider_accounts.provider_name = providers.name
+                  )
+                ORDER BY name ASC""",
+            (now,),
+        ).fetchall()
+        return [_row_to_manifest(row) for row in rows]
 
 
 def get_last_success_at(name: str, account_id: str = "") -> str | None:
@@ -782,21 +797,21 @@ def get_last_success_at(name: str, account_id: str = "") -> str | None:
     the providers aggregate read — the pre-RFC-012 behavior account-less
     providers rely on.
     """
-    core = get_core()
-    if account_id == "":
-        row = core._conn.execute(
-            "SELECT last_run_at FROM providers WHERE name = ? AND last_status = 'success'",
-            (name,),
-        ).fetchone()
-        return row["last_run_at"] if row else None
-    with _RUNS_LOCK:
-        row = core._conn.execute(
-            """SELECT MAX(finished_at) AS last_success
-               FROM provider_runs
-               WHERE provider_name = ? AND account_id = ? AND status = 'success'""",
-            (name, account_id),
-        ).fetchone()
-    return row["last_success"] if row else None
+    with get_core() as core:
+        if account_id == "":
+            row = core._conn.execute(
+                "SELECT last_run_at FROM providers WHERE name = ? AND last_status = 'success'",
+                (name,),
+            ).fetchone()
+            return row["last_run_at"] if row else None
+        with _RUNS_LOCK:
+            row = core._conn.execute(
+                """SELECT MAX(finished_at) AS last_success
+                   FROM provider_runs
+                   WHERE provider_name = ? AND account_id = ? AND status = 'success'""",
+                (name, account_id),
+            ).fetchone()
+        return row["last_success"] if row else None
 
 
 def claim_run(name: str, triggered_by: str, account_id: str = "",
@@ -828,9 +843,8 @@ def claim_run(name: str, triggered_by: str, account_id: str = "",
     """
     run_id = str(uuid.uuid4())
     now = isodatetime.now()
-    core = get_core()
     try:
-        with _RUNS_LOCK:
+        with _RUNS_LOCK, get_core() as core, core.write_txn():
             core._conn.execute(
                 """INSERT INTO provider_runs
                    (id, provider_name, account_id, status, started_at, triggered_by,
@@ -839,7 +853,6 @@ def claim_run(name: str, triggered_by: str, account_id: str = "",
                 (run_id, name, account_id, now, triggered_by, triggered_by_key,
                  external_app_id),
             )
-            core._conn.commit()
     except sqlite3.IntegrityError:
         where = f"'{name}'/{account_id}" if account_id else f"'{name}'"
         raise LockConflictError(
@@ -880,8 +893,7 @@ def finish_run(
     except ValueError:
         next_due_at = None
 
-    core = get_core()
-    with _RUNS_LOCK:
+    with _RUNS_LOCK, get_core() as core, core.write_txn():
         core._conn.execute(
             """UPDATE provider_runs
                SET status = ?, finished_at = ?, detail = ?
@@ -910,7 +922,6 @@ def finish_run(
                    WHERE name = ?""",
                 (run_id, started_at, status, name),
             )
-        core._conn.commit()
 
 
 def cleanup_orphaned_runs() -> int:
@@ -923,18 +934,18 @@ def cleanup_orphaned_runs() -> int:
         Number of rows marked failed
     """
     now = isodatetime.now()
-    core = get_core()
-    cursor = core._conn.execute(
-        """UPDATE provider_runs
-           SET status = 'failed', finished_at = ?,
-               detail = '{"error": "interrupted by server restart"}'
-           WHERE status = 'running'""",
-        (now,),
-    )
-    core._conn.commit()
-    if cursor.rowcount:
-        logger.warning("Marked %d orphaned provider run(s) as failed", cursor.rowcount)
-    return cursor.rowcount
+    with get_core() as core, core.write_txn():
+        cursor = core._conn.execute(
+            """UPDATE provider_runs
+               SET status = 'failed', finished_at = ?,
+                   detail = '{"error": "interrupted by server restart"}'
+               WHERE status = 'running'""",
+            (now,),
+        )
+        count = cursor.rowcount
+    if count:
+        logger.warning("Marked %d orphaned provider run(s) as failed", count)
+    return count
 
 
 def _row_to_run(row) -> dict:
@@ -995,8 +1006,7 @@ def list_runs(
         clauses.append("status = ?")
         params.append(status)
     params.append(capped)
-    core = get_core()
-    with _RUNS_LOCK:
+    with _RUNS_LOCK, get_core() as core:
         rows = core._conn.execute(
             f"""SELECT id, provider_name, account_id, status, started_at,
                        finished_at, triggered_by, detail
@@ -1006,7 +1016,7 @@ def list_runs(
                 LIMIT ?""",
             params,
         ).fetchall()
-    return [_row_to_run(row) for row in rows]
+        return [_row_to_run(row) for row in rows]
 
 
 def get_run(run_id: str) -> dict:
@@ -1015,8 +1025,7 @@ def get_run(run_id: str) -> dict:
     Raises:
         ResourceNotFound: Unknown run id
     """
-    core = get_core()
-    with _RUNS_LOCK:
+    with _RUNS_LOCK, get_core() as core:
         row = core._conn.execute(
             """SELECT id, provider_name, account_id, status, started_at,
                       finished_at, triggered_by, detail
@@ -1024,6 +1033,6 @@ def get_run(run_id: str) -> dict:
                WHERE id = ?""",
             (run_id,),
         ).fetchone()
-    if row is None:
-        raise ResourceNotFound("Run not found", {"run_id": run_id})
-    return _row_to_run(row)
+        if row is None:
+            raise ResourceNotFound("Run not found", {"run_id": run_id})
+        return _row_to_run(row)
