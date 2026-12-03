@@ -5,13 +5,15 @@ This configuration is optimized for Raspberry Pi (limited CPU/memory).
 For more powerful servers, you may increase worker count.
 
 Environment Variables:
-    MEMOGARDEN_WORKERS    - Number of worker processes (default: 2)
-    MEMOGARDEN_TIMEOUT    - Worker timeout in seconds (default: 30)
-    MEMOGARDEN_BIND       - Bind address (default: 127.0.0.1:5000)
-    MEMOGARDEN_PID_FILE   - PID file path (default: /var/run/memogarden/memogarden.pid)
-    MEMOGARDEN_ACCESS_LOG - Access log path (default: /var/log/memogarden/access.log)
-    MEMOGARDEN_ERROR_LOG  - Error log path (default: /var/log/memogarden/error.log)
-    MEMOGARDEN_LOG_LEVEL  - Log level (default: INFO)
+    MEMOGARDEN_WORKER_CLASS - Gunicorn worker class (default: gthread)
+    MEMOGARDEN_WORKERS      - Number of worker processes (default: 1)
+    MEMOGARDEN_THREADS      - Threads per gthread worker (default: 12)
+    MEMOGARDEN_TIMEOUT      - Worker timeout in seconds (default: 30)
+    MEMOGARDEN_BIND         - Bind address (default: 127.0.0.1:5000)
+    MEMOGARDEN_PID_FILE     - PID file path (default: /var/run/memogarden/memogarden.pid)
+    MEMOGARDEN_ACCESS_LOG   - Access log path (default: /var/log/memogarden/access.log)
+    MEMOGARDEN_ERROR_LOG    - Error log path (default: /var/log/memogarden/error.log)
+    MEMOGARDEN_LOG_LEVEL    - Log level (default: INFO)
 
 See: https://docs.gunicorn.org/en/stable/settings.html
 """
@@ -39,14 +41,19 @@ keepalive = int(os.getenv("MEMOGARDEN_KEEPALIVE", "5"))
 # Worker Configuration
 #=============================================================================
 
-# Worker type: sync is recommended for SQLite (WAL mode)
-# For async operations, consider gevent or eventlet
-worker_class = "sync"
+# Worker type: 1 gthread worker gives concurrent request + SSE handling while
+# keeping one RSS baseline (HACM Argon2id 1 GiB unlock spike stays inside the
+# cgroup cap, process-local _KDF_LOCK and SSEManager stay intact, and SQLite
+# WAL + Core.write_txn() / Soil.write_txn() handle concurrent threads safely).
+# Rollback: MEMOGARDEN_WORKER_CLASS=sync.
+worker_class = os.getenv("MEMOGARDEN_WORKER_CLASS", "gthread")
 
-# Number of workers (environment override)
-# Raspberry Pi: 2-4 workers (limited CPU)
-# Production server: (2 x CPU cores) + 1
-workers = int(os.getenv("MEMOGARDEN_WORKERS", "2"))
+# Number of worker processes (keep at 1 unless HACM KDF lock, SSEManager,
+# RotatingFileHandler, and cleanup_orphaned_runs are made multi-process safe)
+workers = int(os.getenv("MEMOGARDEN_WORKERS", "1"))
+
+# Threads per gthread worker (ignored by sync)
+threads = int(os.getenv("MEMOGARDEN_THREADS", "12"))
 
 # Maximum number of simultaneous requests per worker
 # For sync workers, this is usually 1 (serialized requests)
