@@ -428,10 +428,12 @@ function cleanDocLabel(l) {
 
 // Human-readable card title: prefer real names/titles, then document
 // labels stripped of their generated rendering suffix, then a Message
-// sender+snippet — the raw uuid only as the last resort.
+// sender+snippet — the raw uuid only as the last resort. Telemetry-ish
+// members (SessionEvent/PageVisit) carry no title fields, so their
+// discriminators (event kind, url) fall in just before the uuid.
 function friendlyTitle(item) {
     const d = item.data || {};
-    const base = d.subject || d.title || d.filename || cleanDocLabel(d.label) || d.description || d.summary;
+    const base = d.subject || d.title || d.filename || cleanDocLabel(d.label) || d.description || d.summary || d.event || d.url;
     if (base) return base;
     if (d.body) {
         const snippet = String(d.body).replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -464,9 +466,27 @@ function memberLine(item) {
     return `<div class="text-xs text-gray-500 dark:text-gray-400 truncate cursor-pointer hover:text-gray-700 dark:hover:text-gray-300 hover:underline" title="${esc(item.uuid)} — tap to view" onclick="event.stopPropagation(); openItemModal('${esc(item.uuid)}')">↳ ${esc(item.type || 'item')} · ${esc(title)} · ${fmtTime(item.canonical_at || item.realized_at || item.updated_at)}</div>`;
 }
 
+// Member list under a parent card: past 5, collapse the tail behind a
+// toggle (200-member session litters rendered every line — useless noise).
+const MEMBER_PREVIEW_N = 5;
 function familyBlock(kids) {
     if (!kids.length) return '';
-    return `<div class="mt-1 ml-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5">${kids.map(memberLine).join('')}</div>`;
+    const box = 'mt-1 ml-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5';
+    if (kids.length <= MEMBER_PREVIEW_N) {
+        return `<div class="${box}">${kids.map(memberLine).join('')}</div>`;
+    }
+    const more = kids.length - MEMBER_PREVIEW_N;
+    return `<div class="${box}">
+        ${kids.slice(0, MEMBER_PREVIEW_N).map(memberLine).join('')}
+        <div class="hidden">${kids.slice(MEMBER_PREVIEW_N).map(memberLine).join('')}</div>
+        <button class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline" data-more-label="▾ +${more} more" onclick="event.stopPropagation(); toggleMembers(this)">▾ +${more} more</button>
+    </div>`;
+}
+
+function toggleMembers(btn) {
+    const rest = btn.previousElementSibling;
+    const hidden = rest.classList.toggle('hidden');
+    btn.textContent = hidden ? btn.dataset.moreLabel : '▴ show less';
 }
 
 // uuids -> labels via the scopes overview (prefix-stripped compare, since
@@ -488,6 +508,35 @@ function stubStatus(stub) {
     return 'filed → ' + scopeLabels(stub.scopes);
 }
 
+// What the in-window members say about their parent, as one line: the
+// time span they cover, the mix of what happened (SessionEvent kinds,
+// visited hosts) — the part that makes a 200-event session card
+// decidable without opening a single member.
+function memberSummary(members) {
+    // Span renders on the UTC clock (toISOString), while member lines print
+    // the raw stored string — good enough for a summary line's shape.
+    const ts = members
+        .map(m => Date.parse(m.canonical_at || m.realized_at || m.updated_at))
+        .filter(t => !isNaN(t));
+    let span = '';
+    if (ts.length) {
+        const a = fmtTime(new Date(Math.min(...ts)).toISOString());
+        const b = fmtTime(new Date(Math.max(...ts)).toISOString());
+        span = a === b ? a : `${a} → ${b}`;
+    }
+    const kinds = {};
+    const hosts = new Set();
+    for (const m of members) {
+        const d = m.data || {};
+        if (d.event) kinds[d.event] = (kinds[d.event] || 0) + 1;
+        if (d.url) hosts.add(String(d.url).replace(/^https?:\/\//, '').split('/')[0]);
+    }
+    const kindStr = Object.entries(kinds).sort((x, y) => y[1] - x[1])
+        .slice(0, 4).map(([k, c]) => `${k} ×${c}`).join(' · ');
+    const hostStr = [...hosts].filter(Boolean).slice(0, 3).join(', ');
+    return [span, kindStr, hostStr].filter(Boolean).join('  ·  ');
+}
+
 // One card per decided-parent stub: caption + tappable member lines +
 // the full filing action set, cascading across the litter.
 function stubGroupCard(group) {
@@ -498,13 +547,16 @@ function stubGroupCard(group) {
     const kind = itemKind(first.uuid);
     const kept = members.every(m => dismissed.has(m.uuid));
     const n = members.length;
+    const summary = memberSummary(members);
+    const parentName = cleanDocLabel(stub.title) || stub.uuid;
     return `
     <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
         <input type="checkbox" data-uuid="${esc(first.uuid)}" data-kind="${esc(kind)}" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
         <div class="flex-1 min-w-0">
-            <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(cleanDocLabel(stub.title) || stub.uuid)}</div>
+            <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(parentName)}${stub.machine ? ` · <span class="text-gray-400 dark:text-gray-500">${esc(stub.machine)}</span>` : ''}</div>
             <div class="text-xs text-gray-500 dark:text-gray-400">${n} member${n === 1 ? '' : 's'} in triage · parent ${esc(stubStatus(stub))}</div>
-            <div class="mt-1 ml-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5">${members.map(memberLine).join('')}</div>
+            ${summary ? `<div class="text-xs text-gray-400 dark:text-gray-500 truncate" title="${esc(summary)} — what the in-triage members cover: kinds/hosts for telemetry-ish members">${esc(summary)}</div>` : ''}
+            ${familyBlock(members)}
         </div>
         <div class="flex gap-1 flex-wrap w-full sm:w-auto">
             ${OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted').map(s =>
