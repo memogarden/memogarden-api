@@ -1024,8 +1024,10 @@ async function reclassifyOrigins(originUuids, btn) {
         let note = `Reclassified just now: ${amended} sent to Triage`;
         if (noop) note += ` · ${noop} already there (no-op)`;
         if (failures.length) note += ` · ${failures.length} failed`;
-        PROV_NOTE = note;
+        // set AFTER loadProvenance — a fresh audit load clears the note
         await loadProvenance();
+        PROV_NOTE = note;
+        renderProvenance();
         if (btn) btn.disabled = false;  // re-arm: the next audit may flag more
     } catch (error) {
         showError('Reclassify failed: ' + error.message);
