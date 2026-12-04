@@ -1531,7 +1531,7 @@ document.getElementById('docMoreBtn').addEventListener('click', () => runDocSear
 
 // deep-link restore (see the initialTab read in the first script block):
 // everything setTab('documents') touches is defined by here
-if (['entities', 'calendars', 'chats', 'documents'].includes(initialTab)) setTab(initialTab);
+if (['entities', 'calendars', 'chats', 'documents', 'provenance'].includes(initialTab)) setTab(initialTab);
 </script>
 
 {% endblock %}
