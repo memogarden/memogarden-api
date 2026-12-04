@@ -24,6 +24,7 @@ from system.exceptions import ValidationError
 from system.soil import get_soil, resolve_chain, resolve_live
 from utils import uid
 
+from .. import calendars
 from ..middleware.decorators import _authenticate_jwt
 from ..middleware.scope_access import enforcement_enabled
 from ..search_daemon import INDEXED_TYPES, TYPE_ALIASES, index_lag, index_watermark
@@ -899,6 +900,39 @@ def _index_lag(soil) -> dict:
     if watermark is None:
         return {}
     return {"index_lag": index_lag(soil, watermark)}
+
+
+@operator_bp.get("/calendars/<uuid>/member-stats")
+def calendar_member_stats(uuid: str):
+    """Blast radius for the Calendar backfill dialog (Calendar slice,
+    2026-12-04): live member Event count for one Calendar entity, keyed by
+    the shared (source, account, calendar_id) triple. Read-only — the
+    backfill itself rides /mg edit with cascade_members (the console's
+    confirm dialog is the operator gate)."""
+    _authenticate_jwt()
+    bare = uuid.removeprefix("core_")
+    with get_core() as core:
+        row = core.entity.get_by_id(bare)
+        if row is None:
+            return jsonify({"error": "entity not found", "uuid": bare}), 404
+        if row.get("type") != "Calendar":
+            return jsonify(
+                {"error": "not a Calendar entity", "type": row.get("type")}
+            ), 404
+        data = row.get("data") or {}
+        key = calendars.calendar_key(data)
+        if key is None:
+            return jsonify(
+                {"error": "calendar entity is missing its natural key",
+                 "uuid": bare}
+            ), 404
+        return jsonify({
+            "uuid": uid.add_core_prefix(bare),
+            "type": "Calendar",
+            "title": data.get("title"),
+            "calendar_id": data.get("calendar_id"),
+            "members": calendars.calendar_member_stats(core, key),
+        })
 
 
 @operator_bp.get("/items/search")
