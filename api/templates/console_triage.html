@@ -36,6 +36,7 @@
 <ul id="tabs" class="tabs-scroll flex gap-2 text-sm overflow-x-auto whitespace-nowrap">
     <li><button data-tab="facts" class="tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium">Facts (<span id="cntFacts">…</span>)</button></li>
     <li><button data-tab="entities" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Entities (<span id="cntEntities">…</span>)</button></li>
+    <li><button data-tab="calendars" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Calendars (<span id="cntCalendars">…</span>)</button></li>
     <li><button data-tab="chats" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Chats (<span id="cntChats">…</span>)</button></li>
     <li><button data-tab="documents" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Documents <span id="cntDocs" class="text-xs text-gray-400"></span></button></li>
 </ul>
@@ -50,6 +51,7 @@
 <div id="evalStrip" class="hidden mb-3 px-3 py-2 bg-white dark:bg-gray-900 shadow rounded-lg text-xs text-gray-600 dark:text-gray-400"></div>
 <div id="factsList" class="space-y-2"></div>
 <div id="entitiesList" class="space-y-2 hidden"></div>
+<div id="calendarsList" class="space-y-2 hidden"></div>
 <div id="chatsList" class="space-y-2 hidden"></div>
 
 <div id="docsPanel" class="hidden">
@@ -129,6 +131,10 @@
 let TRIAGE = { scope: null, facts: [], entities: [], total_facts: 0, total_entities: 0, containment: {}, series: {} };
 let CHATS = [];
 let TOTAL_CHATS = 0;
+// Calendar slice (2026-12-04): dedicated tab — the container scoping
+// surface, one decision (with member backfill) per calendar.
+let CALENDARS = [];
+let TOTAL_CALENDARS = 0;
 let OVERVIEW = null;
 let dismissed = new Set();
 let activeTab = 'facts';
@@ -148,7 +154,9 @@ let SERIES = {};
 let SERIES_KEY_BY_UUID = {};
 
 function activeCheckboxListSelector() {
-    return activeTab === 'chats' ? '#chatsList' : '#factsList';
+    if (activeTab === 'chats') return '#chatsList';
+    if (activeTab === 'calendars') return '#calendarsList';
+    return '#factsList';
 }
 
 document.getElementById('selAll').addEventListener('change', function() {
@@ -297,7 +305,41 @@ function renderTriage() {
         }).join('');
     }
     renderChats();
+    renderCalendars();
     updateSelectAll();
+}
+
+// Calendar slice (2026-12-04): the container tab — one card per calendar
+// entity, same filing actions as entities (relabel carries the member
+// backfill dialog; → Public likewise). Server-filtered via
+// ?entity_type=Calendar (the Chats-tab pattern).
+function renderCalendars() {
+    document.getElementById('cntCalendars').textContent = String(TOTAL_CALENDARS);
+    const el = document.getElementById('calendarsList');
+    if (!CALENDARS.length) {
+        el.innerHTML = '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-8 text-center text-gray-400 dark:text-gray-500">No calendars in triage.</div>';
+        return;
+    }
+    el.innerHTML = CALENDARS.map(c => {
+        const d = c.data || {};
+        const title = d.title || d.calendar_id || c.uuid;
+        const src = d.source || 'calendar';
+        const role = d.access_role ? ' · ' + d.access_role : '';
+        return `
+        <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
+            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
+            <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(c.uuid)}')" title="Tap to view calendar details">
+                <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
+                <div class="text-xs text-gray-500 dark:text-gray-400">Calendar · ${esc(src)}${role} · ${fmtTime(c.updated_at || c.created_at)} · ${shortUuid(c.uuid)}</div>
+            </div>
+            <div class="flex gap-1 flex-wrap w-full sm:w-auto">
+                ${OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted').map(s =>
+                    `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(c.uuid)}','entity',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`
+                ).join('')}
+                <button class="px-2 py-1 text-xs border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40" title="remove all scopes from this calendar — it becomes unscoped (globally visible); offers to backfill its events" onclick="makePublic('${esc(c.uuid)}','entity')">→ Public</button>
+            </div>
+        </div>`;
+    }).join('');
 }
 
 function renderChats() {
@@ -333,7 +375,8 @@ function renderChats() {
 function findItem(uuid) {
     return TRIAGE.facts.find(x => x.uuid === uuid)
         || TRIAGE.entities.find(x => x.uuid === uuid)
-        || CHATS.find(x => x.uuid === uuid);
+        || CHATS.find(x => x.uuid === uuid)
+        || CALENDARS.find(x => x.uuid === uuid);
 }
 
 // Map a recommendation pred to a scope button target: scope label -> uuid;
@@ -520,6 +563,12 @@ function removeFromQueue(targetUuid) {
             TOTAL_CHATS = Math.max(0, TOTAL_CHATS - 1);
             if (idx < 0) TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
         }
+        const calidx = CALENDARS.findIndex(x => x.uuid === u);
+        if (calidx >= 0) {
+            CALENDARS.splice(calidx, 1);
+            TOTAL_CALENDARS = Math.max(0, TOTAL_CALENDARS - 1);
+            if (idx < 0) TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
+        }
     }
     renderTriage();
     updateBadge();
@@ -569,7 +618,7 @@ async function applyPublicOne(uuid, cascadeMembers) {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
     } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
+        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid) || CALENDARS.find(c => c.uuid === uuid);
         const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) };
         if (cascadeMembers) body.cascade_members = true;
         result = await mg(body);
@@ -711,7 +760,7 @@ async function applyRelabelOne(uuid, scopeUuids, cascadeMembers) {
         const item = TRIAGE.facts.find(f => f.uuid === uuid);
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
     } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
+        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid) || CALENDARS.find(c => c.uuid === uuid);
         const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) };
         if (cascadeMembers) body.cascade_members = true;
         result = await mg(body);
@@ -817,6 +866,7 @@ function setTab(name) {
     if (btn) btn.className = 'tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium';
     document.getElementById('factsList').classList.toggle('hidden', name !== 'facts');
     document.getElementById('entitiesList').classList.toggle('hidden', name !== 'entities');
+    document.getElementById('calendarsList').classList.toggle('hidden', name !== 'calendars');
     document.getElementById('chatsList').classList.toggle('hidden', name !== 'chats');
     document.getElementById('docsPanel').classList.toggle('hidden', name !== 'documents');
     if (name === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
@@ -1038,11 +1088,24 @@ async function loadQueue() {
             renderChats();
             updateSelectAll();
         });
+        // Calendar slice (2026-12-04): same lightweight entity_type query
+        // as chats — the container tab paints without waiting for the
+        // full Soil scan.
+        const loadCalendars = api(`/api/v1/triage?entity_type=Calendar&limit=500`).then(calRes => {
+            CALENDARS = (calRes && calRes.entities) || [];
+            TOTAL_CALENDARS = (calRes && typeof calRes.total_entities === 'number') ? calRes.total_entities : CALENDARS.length;
+            renderCalendars();
+            updateSelectAll();
+        });
         if (activeTab === 'chats') {
             await loadChats;
         }
+        if (activeTab === 'calendars') {
+            await loadCalendars;
+        }
         const triageRes = await api(`/api/v1/triage?limit=200&sort=${SORT}`);
         await loadChats;
+        await loadCalendars;
         TRIAGE = triageRes;
         renderTriage();
         renderSortToggle(TRIAGE.sort || 'recent');
@@ -1296,7 +1359,7 @@ document.getElementById('docMoreBtn').addEventListener('click', () => runDocSear
 
 // deep-link restore (see the initialTab read in the first script block):
 // everything setTab('documents') touches is defined by here
-if (['entities', 'chats', 'documents'].includes(initialTab)) setTab(initialTab);
+if (['entities', 'calendars', 'chats', 'documents'].includes(initialTab)) setTab(initialTab);
 </script>
 
 {% endblock %}
