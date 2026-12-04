@@ -159,6 +159,7 @@ let activeTab = 'facts';
 // lazy-loaded on first tab open (the resolve is a ~2-3s full-corpus walk).
 let PROV = null;
 let provLoaded = false;
+let PROV_NOTE = null;  // last reclassify outcome, shown until next audit load
 let CHILD_PARENT = {};
 let CHILDREN_BY_PARENT = {};
 // Out-of-triage parent stubs (2026-11-21): children whose live parent is
@@ -950,6 +951,7 @@ async function loadProvenance() {
     try {
         const res = await api('/api/v1/triage/provenance');
         PROV = res;
+        PROV_NOTE = null;
         renderProvenance();
     } catch (error) {
         showError('Provenance audit failed: ' + error.message);
@@ -969,7 +971,8 @@ function renderProvenance() {
         `<b class="text-amber-700 dark:text-amber-400">${c.incomplete ?? 0} incomplete</b>`];
     if (c.not_evaluable) bits.push(`${c.not_evaluable} too small to judge`);
     if (c.uniform_shown) bits.push(`showing ${c.uniform_shown} uniform`);
-    document.getElementById('provSummary').innerHTML = bits.join(' · ');
+    document.getElementById('provSummary').innerHTML = bits.join(' · ') +
+        (PROV_NOTE ? `<div class="mt-1 text-gray-500 dark:text-gray-400">${esc(PROV_NOTE)}</div>` : '');
     const trees = (PROV.trees || []).filter(t => t.verdict !== 'uniform');
     document.getElementById('provList').innerHTML = trees.length
         ? trees.map(renderProvTree).join('')
@@ -1011,8 +1014,17 @@ async function reclassifyOrigins(originUuids, btn) {
             method: 'POST',
             body: { origin_uuids: originUuids },
         });
+        const results = (res && res.results) || [];
         const failures = (res && res.failures) || [];
         if (failures.length) showError(`${failures.length} origin(s) failed: ` + failures.map(f => `${f.uuid}: ${f.error}`).join('; '));
+        // Say what happened — a re-click after the origins are already in
+        // Triage is a legitimate all-no-op, not a silent failure.
+        const amended = results.filter(r => r.amended).length;
+        const noop = results.length - amended;
+        let note = `Reclassified just now: ${amended} sent to Triage`;
+        if (noop) note += ` · ${noop} already there (no-op)`;
+        if (failures.length) note += ` · ${failures.length} failed`;
+        PROV_NOTE = note;
         await loadProvenance();
         if (btn) btn.disabled = false;  // re-arm: the next audit may flag more
     } catch (error) {
