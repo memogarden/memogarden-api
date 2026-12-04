@@ -103,6 +103,9 @@ def _document_row_payload(row) -> dict:
         "sha256": data.get("sha256"),
         "derived_from": uid.add_soil_prefix(metadata.get("derived_from"))
         if metadata.get("derived_from") else None,
+        # SG-9 scope labels (facts carry them in metadata.scopes) — shown
+        # in artilab's document listing (operator, 2026-12-04)
+        "scopes": metadata.get("scopes") or [],
         "live": sup is None,
         "superseded_by": uid.add_soil_prefix(sup) if sup else None,
         "realized_at": row["realized_at"],

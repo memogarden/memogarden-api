@@ -60,7 +60,8 @@ def _make_document_fact(file_uuid: str, engine: str = "docling",
                         content_path: str | None = None,
                         superseded_by: str | None = None,
                         payload: dict | None = None,
-                        uuid: str | None = None) -> str:
+                        uuid: str | None = None,
+                        scopes: list | None = None) -> str:
     """One Document fact. superseded_by is the row's own pointer — to
     model "successor supersedes predecessor", pre-generate the
     successor's uuid, create the PREDECESSOR with superseded_by=<it>,
@@ -84,7 +85,8 @@ def _make_document_fact(file_uuid: str, engine: str = "docling",
             canonical_at=isodatetime.now(),
             data=data,
             metadata={"provider": "docling-extractor", "derived_from": file_uuid,
-                      "engine": engine, "engine_version": "1.0", "scopes": []},
+                      "engine": engine, "engine_version": "1.0",
+                      "scopes": scopes},
             integrity_hash=None,
             fidelity="full",
             superseded_by=superseded_by,
@@ -159,7 +161,7 @@ def test_flag_is_jwt_only(client, core, auth_headers_apikey):
 def test_list_documents_rows_and_filters(client, core, auth_headers):
     att = _make_file_fact("a.pdf")
     d1 = _make_document_fact(att, engine="docling")
-    d2 = _make_document_fact(att, engine="glm-ocr")
+    d2 = _make_document_fact(att, engine="glm-ocr", scopes=["scope-x"])
 
     r = client.get("/api/v1/documents", headers=auth_headers)
     assert r.status_code == 200
@@ -172,6 +174,8 @@ def test_list_documents_rows_and_filters(client, core, auth_headers):
     assert row["format"] == "glm_ocr_document"
     assert row["live"] is True
     assert row["derived_from"] == att  # prefixed as stored; add_soil_prefix idempotent
+    # SG-9 scope labels ride the listing (artilab list chips, 2026-12-04)
+    assert row["scopes"] == ["scope-x"]
 
     r = client.get("/api/v1/documents?engine=docling", headers=auth_headers)
     assert {d["uuid"] for d in r.get_json()["documents"]} == {d1}
