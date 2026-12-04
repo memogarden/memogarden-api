@@ -63,6 +63,7 @@ from ..schemas.semantic import (
 from ..search_daemon import index_lag, index_watermark
 from ..search_daemon import rerank_scores as daemon_rerank
 from ..search_daemon import search as daemon_search
+from ..calendars import calendar_key, calendar_members
 from ..series import series_key, series_members
 from .decorators import with_audit
 
@@ -87,6 +88,9 @@ BASELINE_ENTITY_TYPES = {
     "Entity",  # Generic entity type
     "ConversationLog",  # Session 18: Project Studio conversation
     "Scope",  # Session 24: Project Studio scope management
+    # Calendar slice (2026-12-04): container entity for an event stream
+    # (ConversationLog precedent); providers upsert it via upsert_entities.
+    "Calendar",
 }
 
 # RFC-010 INV-1: identity entity types cannot be created, edited, or
@@ -416,6 +420,31 @@ def handle_edit(request: EditRequest, actor: str) -> dict:
                                 require_scope_grant(changed)
                         s_data["scopes"] = new_scopes
                         core.entity.update_data(sibling["uuid"], s_data)
+
+            # Calendar slice (2026-12-04): a scope decision on a Calendar
+            # entity may backfill its member events — OPT-IN via
+            # cascade_members (contrast the series sweep's default-on: a
+            # calendar's blast radius is a whole calendar — O&K holds 18.5k
+            # events — and blanket relabels of that size must never be an
+            # accident). The console's backfill dialog is the gate. Same
+            # transaction as the primary edit; members already carrying the
+            # destination are no-ops (D8 idempotency: update_data still
+            # runs, but produces no changed-fields delta); per-member
+            # symmetric label gate exactly as in the series sweep.
+            if request.cascade_members and scopes_touched and row.get("type") == "Calendar":
+                c_key = calendar_key(row.get("data") or {})
+                if c_key is not None:
+                    new_scopes = list((row.get("data") or {}).get("scopes") or [])
+                    for member in calendar_members(core, c_key):
+                        m_data = member["data"]
+                        if isinstance(m_data, str):
+                            m_data = json.loads(m_data)
+                        old_labels = set(m_data.get("scopes") or [])
+                        if enforcement_enabled() and not requester_has_all_scopes():
+                            for changed in old_labels.symmetric_difference(set(new_scopes)):
+                                require_scope_grant(changed)
+                        m_data["scopes"] = new_scopes
+                        core.entity.update_data(member["uuid"], m_data)
 
         # Session 20B: Publish SSE event for Scope modification (post-commit)
         if row.get("type") == "Scope":

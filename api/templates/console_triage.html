@@ -562,7 +562,7 @@ function dismissRow(uuid) {
 // parent (the Note filed apart from its Task would orphan in triage).
 // Returns the /mg result so callers can capture an amended fact's new
 // uuid (D8 pointer migration).
-async function applyPublicOne(uuid) {
+async function applyPublicOne(uuid, cascadeMembers) {
     const kind = itemKind(uuid);
     let result;
     if (kind === 'fact') {
@@ -570,7 +570,9 @@ async function applyPublicOne(uuid) {
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
     } else {
         const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
-        result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) });
+        const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) };
+        if (cascadeMembers) body.cascade_members = true;
+        result = await mg(body);
     }
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
     return result;
@@ -594,6 +596,23 @@ function isChatEntity(uuid) {
     return !!(item && item.type === 'ConversationLog');
 }
 
+// Calendar slice (2026-12-04): Calendar entities carry a member cascade —
+// a scope decision on the calendar may backfill its events (opt-in dialog).
+function isCalendarEntity(uuid) {
+    const item = findItem(uuid);
+    return !!(item && item.type === 'Calendar');
+}
+
+async function calendarMemberCount(uuid) {
+    // Live member count for the backfill dialog; 0 on any failure → the
+    // relabel degrades to a plain calendar-entity edit.
+    try {
+        const bare = String(uuid).replace(/^(core_|soil_)/, '');
+        const res = await api(`/api/v1/calendars/${encodeURIComponent(bare)}/member-stats`);
+        return res && res.members ? (res.members.count || 0) : 0;
+    } catch (e) { return 0; }
+}
+
 async function makePublic(targetUuid, kind) {
     clearError();
     const family = familyOf(targetUuid);
@@ -609,11 +628,26 @@ async function makePublic(targetUuid, kind) {
         `Make public${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
         (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
         `\nContinue?`)) return;
+    // Calendar slice (2026-12-04): a calendar's decision may backfill its
+    // events — offer the member sweep (default-checked: OK = backfill).
+    let cascadeMembers = false;
+    if (isCalendarEntity(targetUuid)) {
+        const n = await calendarMemberCount(targetUuid);
+        if (n > 0) {
+            const d = (findItem(targetUuid) || {}).data || {};
+            const label = d.title || 'this calendar';
+            if (confirm(`“${label}” — also make all ${n} events in this calendar public? They become unscoped (globally visible); future events inherit it automatically.`)) {
+                cascadeMembers = true;
+            } else if (!confirm(`Make the calendar entity only public? The ${n} events keep their current scopes (new events still inherit).`)) {
+                return;
+            }
+        }
+    }
     const { targets, swept } = sweepTargets(targetUuid);
     try {
         const docUuidMap = {};
         for (const u of targets) {
-            const res = await applyPublicOne(u);
+            const res = await applyPublicOne(u, cascadeMembers && u === targetUuid);
             if (res && res.result && res.result.uuid && res.result.uuid !== u) {
                 docUuidMap[u] = res.result.uuid; // amended fact moved uuid
             }
@@ -670,7 +704,7 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
 // SG-9: the amended fact carries exactly the destination labels.
 // Returns the /mg result so callers can capture an amended fact's new
 // uuid (D8 pointer migration).
-async function applyRelabelOne(uuid, scopeUuids) {
+async function applyRelabelOne(uuid, scopeUuids, cascadeMembers) {
     const kind = itemKind(uuid);
     let result;
     if (kind === 'fact') {
@@ -678,7 +712,9 @@ async function applyRelabelOne(uuid, scopeUuids) {
         result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
     } else {
         const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid);
-        result = await mg({ op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) });
+        const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) };
+        if (cascadeMembers) body.cascade_members = true;
+        result = await mg(body);
     }
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
     return result;
@@ -698,11 +734,26 @@ async function relabel(targetUuid, kind, scopeUuids) {
         `File to scope${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
         (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
         `\nContinue?`)) return;
+    // Calendar slice (2026-12-04): a calendar's decision may backfill its
+    // events — offer the member sweep (default-checked: OK = backfill).
+    let cascadeMembers = false;
+    if (isCalendarEntity(targetUuid)) {
+        const n = await calendarMemberCount(targetUuid);
+        if (n > 0) {
+            const d = (findItem(targetUuid) || {}).data || {};
+            const label = d.title || 'this calendar';
+            if (confirm(`“${label}” — also backfill all ${n} events in this calendar to the same scope? Future events inherit it automatically.`)) {
+                cascadeMembers = true;
+            } else if (!confirm(`Apply to the calendar entity only? The ${n} events keep their current scopes (new events still inherit).`)) {
+                return;
+            }
+        }
+    }
     const { targets, swept } = sweepTargets(targetUuid);
     try {
         const docUuidMap = {};
         for (const u of targets) {
-            const res = await applyRelabelOne(u, scopeUuids);
+            const res = await applyRelabelOne(u, scopeUuids, cascadeMembers && u === targetUuid);
             if (res && res.result && res.result.uuid && res.result.uuid !== u) {
                 docUuidMap[u] = res.result.uuid; // amended fact moved uuid
             }

@@ -40,6 +40,7 @@ from utils import isodatetime, uid
 from utils.scope import resolve_scope_ref
 
 from . import provider_registry
+from .calendars import calendar_key
 from .middleware.scope_access import inherit_derived_scopes
 from .search_daemon import _embed_sock
 from .series import series_key, series_members
@@ -577,11 +578,14 @@ def _upsert_entity(
 
     Update semantics: incoming top-level keys merge OVER the stored data
     (absent keys keep stored values; an explicit null clears), then the
-    operator's scope policy is re-applied to the merged result — labels
-    follow the live policy, a provider-set `scopes` wins (SG-7). Google
-    resources arrive complete on change, so merge is faithful; the merge
-    exists for tombstones, whose payloads guarantee only ids — the stamps
-    must not clobber stored belief fields (RFC-014 §4.5).
+    scope ladder re-applies to the merged result — labels follow the most
+    specific decision (provider-set `scopes` wins (SG-7), then the series
+    decision (api#94), then the calendar's (Calendar slice, 2026-12-04),
+    then the live policy; the fail-closed Triage stamp is not a decision
+    and never overrides a stored one). Google resources arrive complete on
+    change, so merge is faithful; the merge exists for tombstones, whose
+    payloads guarantee only ids — the stamps must not clobber stored
+    belief fields (RFC-014 §4.5).
 
     No-op rule: stored etag AND source_status both unchanged → skip (an
     hourly run over an unchanged calendar stays cheap, and the delta
@@ -642,14 +646,16 @@ def _upsert_entity(
         ):
             return "noop"
 
-    # Scope label (RFC-014 §10): provider-set wins; otherwise the series
-    # decision (api#94 inheritance), otherwise the live policy. Labels ride
-    # `data.scopes` — the entity analogue of fact metadata.scopes (entities
-    # have no metadata column; the future entity read-path enforcement
-    # reads this).
+    # Scope label (RFC-014 §10): provider-set wins; otherwise the most
+    # specific decision — series (api#94), then calendar (Calendar slice,
+    # 2026-12-04), then the live policy. Labels ride `data.scopes` — the
+    # entity analogue of fact metadata.scopes (entities have no metadata
+    # column; the future entity read-path enforcement reads this).
+    triage_uuid = resolve_scope("triage")
     if stored is None:
-        if not _inherit_series_scopes(incoming, core, entity_type):
-            _apply_entity_scopes(incoming, scope_policy, resolve_scope)
+        if not _inherit_series_scopes(incoming, core, entity_type, triage_uuid):
+            if not _inherit_calendar_scopes(incoming, core, entity_type, triage_uuid):
+                _apply_entity_scopes(incoming, scope_policy, resolve_scope)
         core.entity.create(entity_type=entity_type, data=incoming)
         return "created"
 
@@ -659,14 +665,26 @@ def _upsert_entity(
     # absent keys keep stored values — Google resources arrive complete
     # on change, and tombstones are stamp-only payloads that must not
     # clobber stored belief fields. Stored runtime labels don't survive
-    # the merge; api#94 series inheritance then restores the series'
+    # the merge; the inheritance ladder then restores the most specific
     # decision on top (without it every etag bump would silently re-label
-    # decided instances to the policy default — the drift #94 kills), and
-    # only an undecided series falls through to the live policy.
+    # decided items to the policy default — the drift #94 kills), and
+    # only an undecided item falls through to the live policy.
     merged = {k: v for k, v in stored_data.items() if k != "scopes"}
     merged.update(incoming)
-    if not _inherit_series_scopes(merged, core, entity_type):
-        _apply_entity_scopes(merged, scope_policy, resolve_scope)
+    # The fail-closed stamp never overrides a decision: a provider that
+    # stamps its default ("triage", e.g. whatsapp chat-entity metadata)
+    # must not wipe the operator's stored decision on re-upsert. When the
+    # merged result carries exactly the stamp, restore the stored decision
+    # if there was one; otherwise drop the stamp and let the ladder decide
+    # fresh (series → calendar → policy), stamp included.
+    if _scopes_are_stamp(merged.get("scopes"), triage_uuid):
+        if _decided_scopes(stored_data.get("scopes"), triage_uuid):
+            merged["scopes"] = list(stored_data["scopes"])
+        else:
+            merged.pop("scopes", None)
+    if not _inherit_series_scopes(merged, core, entity_type, triage_uuid):
+        if not _inherit_calendar_scopes(merged, core, entity_type, triage_uuid):
+            _apply_entity_scopes(merged, scope_policy, resolve_scope)
     changed = {
         field: {"from": stored_data.get(field), "to": value}
         for field, value in merged.items()
@@ -874,24 +892,54 @@ def _inherit_parent_scopes(fact: Fact, soil) -> None:
         fact.metadata = metadata
 
 
-def _inherit_series_scopes(target: dict, core, entity_type: str) -> bool:
+def _scopes_are_stamp(scopes, triage_uuid) -> bool:
+    """True when a scopes list is exactly the runtime fail-closed stamp
+    ([<triage>]).
+
+    The stamp is the signature of 'no decision has been made here yet',
+    never of a decision: the operator's console never offers '→ Triage'
+    (the Triage scope is filtered out of every action-button set), and
+    providers only stamp triage as their fail-closed default (SG-7
+    stamping, e.g. the whatsapp chat-entity metadata). Treating it as
+    undecided lets container/series decisions override a stale policy
+    label without weakening any real decision ([] and every named scope
+    remain decisions).
+    """
+    return triage_uuid is not None and list(scopes or []) == [triage_uuid]
+
+
+def _decided_scopes(scopes, triage_uuid) -> bool:
+    """True when a scopes list carries a decision: a list at all, and not
+    exactly the fail-closed stamp ([] — → Public — is a decision)."""
+    return isinstance(scopes, list) and not _scopes_are_stamp(scopes, triage_uuid)
+
+
+def _inherit_series_scopes(target: dict, core, entity_type: str,
+                           triage_uuid: str | None = None) -> bool:
     """api#94: an occurrence of an already-decided series inherits the
     series' scopes at ingestion.
 
     Series scope is DERIVED (no new entity type — api#94 operator decision):
-    the most recent live sibling that carries a scopes KEY at all is the
+    the most recent live sibling that carries a scopes DECISION is the
     series' current decision, and its list is copied verbatim. A present-
     but-empty [] is a real decision (cleared / → Public) and inherits like
     any label — otherwise every etag bump would re-label Public series back
-    to the policy default. Siblings never decided (no scopes key) are
-    ignored, so a never-triaged series still follows the policy.
+    to the policy default. Siblings never decided are ignored, so a
+    never-triaged series still follows the policy.
+
+    Amended 2026-12-04 (Calendar slice): the fail-closed Triage stamp
+    ([<triage>]) is not a decision — a sibling carrying only the policy
+    default is skipped, so a decided calendar (or policy change) can reach
+    recurring instances that were seeded under the fail-closed default
+    instead of being locked to it forever by their series key.
 
     Precedence: provider-set scopes win (truthy `scopes` on the target →
     no-op, and the policy early-returns on them too), then series
-    inheritance, then the scope policy — hence this runs BEFORE
-    _apply_entity_scopes at both upsert paths, returning whether it fired
-    so the caller can skip the policy when a series decision landed
-    (including the empty-list one the policy would otherwise overwrite).
+    inheritance, then calendar inheritance, then the scope policy — hence
+    this runs BEFORE the calendar/policy steps at both upsert paths,
+    returning whether it fired so the caller can skip the later steps when
+    a series decision landed (including the empty-list one the policy
+    would otherwise overwrite).
 
     A per-instance override (edit with cascade_series=false) reverts if
     Google later changes that occurrence: the sync treats the changed event
@@ -904,10 +952,13 @@ def _inherit_series_scopes(target: dict, core, entity_type: str) -> bool:
             _apply_entity_scopes receives (scopes ride data.scopes).
         core: open Core context (the run loop holds one).
         entity_type: the entity type being stored.
+        triage_uuid: the resolved triage scope uuid (stamp detection);
+            None disables stamp detection (legacy behavior).
 
     Returns:
         True when a series decision was applied (scopes key now set,
-        possibly []); False when the caller should fall through to policy.
+        possibly []); False when the caller should fall through to the
+        calendar/policy steps.
     """
     if target.get("scopes"):
         return False  # provider labeled it — provider wins
@@ -918,10 +969,67 @@ def _inherit_series_scopes(target: dict, core, entity_type: str) -> bool:
         s_data = sibling["data"]
         if isinstance(s_data, str):
             s_data = json.loads(s_data)
-        if "scopes" in (s_data or {}):
-            target["scopes"] = list(s_data["scopes"] or [])
+        s_scopes = (s_data or {}).get("scopes")
+        if _decided_scopes(s_scopes, triage_uuid):
+            target["scopes"] = list(s_scopes)
             return True
     return False
+
+
+def _inherit_calendar_scopes(target: dict, core, entity_type: str,
+                             triage_uuid: str | None = None) -> bool:
+    """Calendar slice (2026-12-04): a decided Calendar's scopes govern its
+    event stream at ingestion — the ConversationLog chat→Message analogue
+    for entities.
+
+    Two directions, one belief:
+    - An Event upsert inherits its calendar's CURRENT decision (looked up
+      by the shared natural key {source, account, calendar_id}) when no
+      more specific series decision exists — the blanket default for the
+      stream, [] included (whole calendar public, e.g. holidays).
+    - A Calendar upsert inherits its OWN stored decision: the update path
+      strips stored scopes before re-labeling, so without the self-lookup
+      every Google-side calendarList etag bump would re-triage a decided
+      calendar (the same drift the series inheritance kills for events).
+
+    The fail-closed Triage stamp on the calendar is not a decision: a
+    freshly seeded (policy-stamped) calendar leaves its events to the
+    ladder's later steps, exactly like an undecided series sibling.
+
+    Precedence: provider-set scopes win, then series (api#94 — a specific
+    recurring decision refines the calendar's blanket), then calendar,
+    then the scope policy — this runs between them at both upsert paths.
+
+    Args:
+        target: the entity data dict (merged upsert payload), mutated in
+            place when a calendar decision applies.
+        core: open Core context (the run loop holds one).
+        entity_type: the entity type being stored ("Event" or "Calendar").
+        triage_uuid: the resolved triage scope uuid (stamp detection);
+            None disables stamp detection.
+
+    Returns:
+        True when a calendar decision was applied (scopes key now set,
+        possibly []); False when the caller should fall through to policy.
+    """
+    if target.get("scopes"):
+        return False  # provider labeled it — provider wins
+    if entity_type not in ("Event", "Calendar"):
+        return False
+    key = calendar_key(target)
+    if key is None:
+        return False
+    stored = core.entity.find_by_data("Calendar", key)
+    if stored is None:
+        return False
+    c_data = stored.get("data")
+    if isinstance(c_data, str):
+        c_data = json.loads(c_data) if c_data else {}
+    c_scopes = (c_data or {}).get("scopes")
+    if not _decided_scopes(c_scopes, triage_uuid):
+        return False
+    target["scopes"] = list(c_scopes)
+    return True
 
 
 def _apply_scope_policy(fact: Fact, policy: dict | None, resolve_scope) -> None:

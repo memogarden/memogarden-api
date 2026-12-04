@@ -93,6 +93,16 @@ class EditRequest(SemanticRequest):
         default=True,
         description="Scope edits cascade to all instances of the target's recurring series (default true)",
     )
+    # Calendar slice (2026-12-04): scope edits on a Calendar entity may
+    # backfill its member events — OPT-IN (default false), because a
+    # calendar's blast radius is a whole calendar (O&K: 18.5k events) and
+    # blanket relabels of that size must never be an accident; the
+    # console's backfill dialog is the gate. Consumed by handle_edit —
+    # never stored on the entity.
+    cascade_members: bool = Field(
+        default=False,
+        description="Scope edits on a Calendar entity backfill its member events (opt-in; default false)",
+    )
 
     @field_validator('unset')
     @classmethod
