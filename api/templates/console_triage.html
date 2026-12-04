@@ -1014,6 +1014,7 @@ async function reclassifyOrigins(originUuids, btn) {
         const failures = (res && res.failures) || [];
         if (failures.length) showError(`${failures.length} origin(s) failed: ` + failures.map(f => `${f.uuid}: ${f.error}`).join('; '));
         await loadProvenance();
+        if (btn) btn.disabled = false;  // re-arm: the next audit may flag more
     } catch (error) {
         showError('Reclassify failed: ' + error.message);
         if (btn) btn.disabled = false;
