@@ -215,7 +215,7 @@ function renderTriage() {
             const g = SIBLING_GROUP_OF[f.uuid];
             if (g) return g.rendered ? '' : stubGroupCard(g);
             const d = f.data || {};
-            const title = d.subject || d.title || d.filename || d.description || d.summary || f.uuid;
+            const title = friendlyTitle(f);
             const account = (f.metadata || {}).account || d.account || '';
             const src = (f.metadata || {}).source || (f.metadata || {}).provider || '';
             const kept = dismissed.has(f.uuid);
@@ -372,6 +372,26 @@ function itemKind(uuid) {
 // left here is a DECIDED parent). Siblings of one parent share a card;
 // filings cascade across the litter via familyOf, and "→ with parent"
 // moves the children to the parent's destination without touching it.
+// Strip the generated rendering suffix from document labels
+// (statement.pdf.glm-ocr.json → statement.pdf).
+function cleanDocLabel(l) {
+    return String(l || '').replace(/\.(docling|glm-ocr)\.json$/i, '');
+}
+
+// Human-readable card title: prefer real names/titles, then document
+// labels stripped of their generated rendering suffix, then a Message
+// sender+snippet — the raw uuid only as the last resort.
+function friendlyTitle(item) {
+    const d = item.data || {};
+    const base = d.subject || d.title || d.filename || cleanDocLabel(d.label) || d.description || d.summary;
+    if (base) return base;
+    if (d.body) {
+        const snippet = String(d.body).replace(/\s+/g, ' ').trim().slice(0, 80);
+        if (snippet) return (d.sender ? d.sender + ': ' : '') + snippet;
+    }
+    return item.uuid;
+}
+
 function computeStubGroups() {
     STUB_GROUPS = [];
     SIBLING_GROUP_OF = {};
@@ -392,8 +412,7 @@ function computeStubGroups() {
 // Member line rendered under a parent card or inside a sibling group —
 // tappable: members are items with full content of their own.
 function memberLine(item) {
-    const d = item.data || {};
-    const title = d.subject || d.title || d.filename || d.description || d.summary || item.uuid;
+    const title = friendlyTitle(item);
     return `<div class="text-xs text-gray-500 dark:text-gray-400 truncate cursor-pointer hover:text-gray-700 dark:hover:text-gray-300 hover:underline" title="${esc(item.uuid)} — tap to view" onclick="event.stopPropagation(); openItemModal('${esc(item.uuid)}')">↳ ${esc(item.type || 'item')} · ${esc(title)} · ${fmtTime(item.canonical_at || item.realized_at || item.updated_at)}</div>`;
 }
 
@@ -435,7 +454,7 @@ function stubGroupCard(group) {
     <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
         <input type="checkbox" data-uuid="${esc(first.uuid)}" data-kind="${esc(kind)}" class="mt-1 rounded triage-cb" onchange="updateCount()">
         <div class="flex-1 min-w-0">
-            <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(stub.title || stub.uuid)}</div>
+            <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(cleanDocLabel(stub.title) || stub.uuid)}</div>
             <div class="text-xs text-gray-500 dark:text-gray-400">${n} member${n === 1 ? '' : 's'} in triage · parent ${esc(stubStatus(stub))}</div>
             <div class="mt-1 ml-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5">${members.map(memberLine).join('')}</div>
         </div>
