@@ -154,8 +154,12 @@ let SERIES = {};
 let SERIES_KEY_BY_UUID = {};
 
 function activeCheckboxListSelector() {
+    // Per-tab list — pre-2026-12-04 the entities tab fell through to the
+    // hidden #factsList, so a bulk Apply there filed facts the operator
+    // could not see.
     if (activeTab === 'chats') return '#chatsList';
     if (activeTab === 'calendars') return '#calendarsList';
+    if (activeTab === 'entities') return '#entitiesList';
     return '#factsList';
 }
 
@@ -290,6 +294,7 @@ function renderTriage() {
                 : '';
             return `
             <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
+                <input type="checkbox" data-uuid="${esc(e.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
                 <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(e.uuid)}')" title="Tap to view full item">
                     <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
                     <div class="text-xs text-gray-500 dark:text-gray-400">${esc(e.type)} ${account ? '· account: ' + esc(account) : ''} · ${fmtTime(e.canonical_at || e.updated_at)} · ${shortUuid(e.uuid)}${seriesBadge}${e.pulled_in ? ' · <span title="parent still in triage — pulled in from an older page so the family decides together">↩ pulled in</span>' : ''}</div>
