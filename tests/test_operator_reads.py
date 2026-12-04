@@ -300,6 +300,36 @@ def test_triage_orphan_stub_follows_supersedes(client, auth_headers, core):
     assert stub["scopes"] == []
 
 
+def test_triage_entity_stub_carries_machine(client, auth_headers, core):
+    """Session-entity stubs carry `machine` (RFC-013: sessions are
+    machine-bound) so the console captions same-named sessions on
+    different machines distinctly."""
+    triage = _make_scope(core, "Triage / Untrusted")
+    session_uuid = core.entity.create(
+        entity_type="Session",
+        data={"title": "whatsapp", "machine": "js-xiaomi",
+              "active_participants": [], "artifact_uuids": []})
+    no_machine_uuid = core.entity.create(
+        entity_type="Session",
+        data={"title": "dbs", "active_participants": [], "artifact_uuids": []})
+    core._conn.commit()
+    child = _labeled_fact("session event", [triage])
+    _soil_relation(child, session_uuid)
+    child2 = _labeled_fact("session event 2", [triage])
+    _soil_relation(child2, no_machine_uuid)
+
+    response = client.get("/api/v1/triage", headers=auth_headers)
+    assert response.status_code == 200
+    data = response.get_json()
+    stubs = data["containment"]["parent_stubs"]
+    stub = stubs[child]
+    assert stub["uuid"].removeprefix("core_") == session_uuid.removeprefix("core_")
+    assert stub["type"] == "Session"
+    assert stub["machine"] == "js-xiaomi"
+    # absent key -> "" -> the template omits the machine span entirely
+    assert stubs[child2]["machine"] == ""
+
+
 def test_triage_pulls_in_undecided_parent(client, auth_headers, core):
     """2026-11-21 decision: a child whose live parent is STILL TRIAGE-LABELED
     but outside the rendered window gets the parent PULLED IN — the family

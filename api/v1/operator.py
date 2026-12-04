@@ -445,6 +445,9 @@ def triage_queue():
                 "title": data.get("title") or data.get("subject")
                 or data.get("description") or data.get("label") or "",
                 "scopes": data.get("scopes") or [],
+                # machine-bound parents (RFC-013 sessions) — display-only
+                # context, distinguishes same-named sessions across machines
+                "machine": data.get("machine") or "",
             }
 
         def _pull_item_parent(row, child: str) -> None:
