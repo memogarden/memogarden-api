@@ -1,0 +1,268 @@
+"""Provenance-tree resolution and scope-uniformity audit (RFC-017).
+
+Read-only walk over the live classification universe — Email/Message/File/
+Document/Note facts plus Artifact entities — building provenance trees from
+the inheritance edges RFC-017 §4.1 ratifies:
+
+- soil ``contained_by`` (email attachments, feed responses, notes)
+- soil ``result_of`` (derivation; provider-run Action bookkeeping excluded)
+- fact ``metadata.derived_from`` (docling/glm-ocr documents → their file)
+- Artifact ``data.source.document_uuid`` / ``file_uuid`` pointers
+
+Trees are connected components; a component's parentless members are its
+**origins**. Every edge endpoint is collapsed to its live version first
+(system#11: relations may point at superseded versions; system#14 contract:
+a cycle drops the pair loudly rather than hanging).
+
+Verdicts follow the operator's audit rule (RFC-017 §4.4): every
+scope-bearing member must carry the same effective scope — Triage included,
+so a decided tree with a member still in Triage is a conflict. Members with
+no scopes at all don't vote but make an otherwise-uniform tree
+``incomplete``. Conflicted/incomplete origins go back to Triage for review.
+"""
+
+import json
+import logging
+from collections import defaultdict
+
+from system.soil.coherence import resolve_chain
+from utils import uid
+
+logger = logging.getLogger(__name__)
+
+# The classification universe: fact types that carry or anchor decisions.
+FACT_TYPES = ("Email", "Message", "File", "Document", "Note")
+# result_of is dominated by provider-run bookkeeping — never classification.
+NON_CLASSIFICATION_TYPES = ("Action", "ActionResult")
+# Triage aliases: the builtin scope uuid is deployment-specific, so the
+# caller passes it in and uniformity treats it as its own scope value.
+TRIAGE_MARK = "Triage"
+
+
+def _loads(value):
+    if isinstance(value, str):
+        return json.loads(value)
+    return value or {}
+
+
+def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
+    """Build provenance trees and verdict each one for scope uniformity.
+
+    Args:
+        soil_conn: raw sqlite connection to Soil (read-only use).
+        core_conn: raw sqlite connection to Core (read-only use).
+        triage_uuid: plain uuid of the builtin Triage scope.
+
+    Returns:
+        {"counts": {...}, "trees": [...]} — trees sorted
+        conflict → incomplete → uniform, each as
+        {verdict, scopes, origins, members, member_count}.
+    """
+    scope_labels = {}
+    for row in core_conn.execute(
+        "SELECT uuid, data FROM entity WHERE type = 'Scope' "
+        "AND superseded_by IS NULL"
+    ):
+        scope_labels[row["uuid"]] = _loads(row["data"]).get("label") or row["uuid"]
+
+    # ---- universe: live facts + live Artifacts ---------------------------
+    # Labels and scopes extract in SQL — json_extract runs in C, and
+    # pulling full `data` here would parse 40k email bodies in Python.
+    members: dict[str, dict] = {}
+    derived_from: dict[str, str] = {}
+    for row in soil_conn.execute(
+        f"""SELECT uuid, _type,
+                   json_extract(metadata, '$.scopes') AS scopes,
+                   json_extract(metadata, '$.derived_from') AS derived_from,
+                   COALESCE(json_extract(data, '$.title'),
+                            json_extract(data, '$.filename'),
+                            json_extract(data, '$.label'),
+                            json_extract(data, '$.subject'),
+                            uuid) AS label
+            FROM item
+            WHERE _type IN (?, ?, ?, ?, ?) AND superseded_by IS NULL""",
+        FACT_TYPES,
+    ):
+        prefixed = uid.add_soil_prefix(row["uuid"])
+        try:
+            scopes = [s for s in (json.loads(row["scopes"] or "[]")) if s]
+        except ValueError:
+            scopes = []
+        members[prefixed] = {
+            "kind": "fact",
+            "type": row["_type"],
+            "label": (row["label"] or row["uuid"])[:70],
+            "scopes": scopes,
+        }
+        if row["derived_from"]:
+            derived_from[prefixed] = row["derived_from"]
+    artifact_source: dict[str, dict] = {}
+    for row in core_conn.execute(
+        "SELECT uuid, data FROM entity WHERE type = 'Artifact' "
+        "AND superseded_by IS NULL"
+    ):
+        data = _loads(row["data"])
+        members[uid.add_core_prefix(row["uuid"])] = {
+            "kind": "entity",
+            "type": "Artifact",
+            "label": (data.get("label") or row["uuid"])[:70],
+            "scopes": [s for s in (data.get("scopes") or []) if s],
+        }
+        source = data.get("source")
+        if isinstance(source, dict):
+            artifact_source[uid.add_core_prefix(row["uuid"])] = source
+
+    # ---- supersedes collapse (system#11) ----------------------------------
+    # Built eagerly (narrow scan), but resolve_chain only runs for endpoints
+    # that actually sit in a chain — live uuids (the overwhelming majority)
+    # skip the walk entirely.
+    sup_map = {
+        r["uuid"]: r["superseded_by"]
+        for r in soil_conn.execute(
+            "SELECT uuid, superseded_by FROM item WHERE superseded_by IS NOT NULL"
+        )
+    }
+
+    def live(prefixed: str) -> str | None:
+        if prefixed not in sup_map:
+            return prefixed
+        resolved, _chain, cycle = resolve_chain(prefixed, sup_map)
+        if cycle:
+            logger.warning("provenance: supersedes cycle at %s; edge dropped", prefixed)
+            return None
+        return resolved
+
+    # ---- child -> parent edges within the universe ------------------------
+    parent_of: dict[str, set[str]] = defaultdict(set)
+
+    def add_edge(child_prefixed: str, parent_prefixed: str):
+        child = live(child_prefixed)
+        parent = live(parent_prefixed)
+        if not child or not parent or child == parent:
+            return
+        # Members are the typed universe only; parents outside it (Tasks,
+        # Events, Subscriptions — containment context per RFC-017 §4.1)
+        # don't join the tree, and the child stays its own origin.
+        if child not in members or parent not in members:
+            return
+        parent_of[child].add(parent)
+
+    for row in soil_conn.execute(
+        "SELECT source, target FROM system_relation "
+        "WHERE kind IN ('contained_by', 'result_of')"
+    ):
+        child, parent = row["source"], row["target"]
+        child_row = members.get(uid.add_soil_prefix(child))
+        if child_row is None or child_row["type"] in NON_CLASSIFICATION_TYPES:
+            continue
+        parent_row = members.get(uid.add_soil_prefix(parent))
+        if parent_row is not None and parent_row["type"] in NON_CLASSIFICATION_TYPES:
+            continue
+        add_edge(uid.add_soil_prefix(child), uid.add_soil_prefix(parent))
+
+    for child_prefixed, parent in derived_from.items():
+        if parent:
+            add_edge(child_prefixed, uid.add_soil_prefix(uid.strip_prefix(parent)))
+
+    for artifact_prefixed, source in artifact_source.items():
+        for key in ("document_uuid", "file_uuid"):
+            pointer = source.get(key)
+            if pointer:
+                add_edge(artifact_prefixed, uid.add_soil_prefix(uid.strip_prefix(pointer)))
+
+    # ---- union-find over the edge graph ------------------------------------
+    nodes = set(parent_of)
+    for parents in parent_of.values():
+        nodes.update(parents)
+    uf = {n: n for n in nodes}
+
+    def find(x):
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    for child, parents in parent_of.items():
+        for parent in parents:
+            root_child, root_parent = find(child), find(parent)
+            if root_child != root_parent:
+                uf[root_parent] = root_child
+
+    components: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        components[find(node)].append(node)
+
+    # ---- verdicts -----------------------------------------------------------
+    def effective_scope(member_uuid: str):
+        scopes = members[member_uuid]["scopes"]
+        if not scopes:
+            return None
+        non_triage = [s for s in scopes if s != triage_uuid]
+        if not non_triage:
+            return TRIAGE_MARK
+        return scope_labels.get(non_triage[0], non_triage[0])
+
+    def member_view(uuid_: str) -> dict:
+        member = members[uuid_]
+        scopes = member["scopes"]
+        return {
+            "uuid": uuid_,
+            "kind": member["kind"],
+            "type": member["type"],
+            "label": member["label"],
+            "scope": effective_scope(uuid_),
+            "scopes": scopes,
+            "origin": uuid_ not in parent_of,
+        }
+
+    trees = []
+    counts = {
+        "components": len(components),
+        "evaluated": 0,
+        "uniform": 0,
+        "conflict": 0,
+        "incomplete": 0,
+        "not_evaluable": 0,
+        "origins_to_review": 0,
+    }
+    for component in components.values():
+        if len(component) < 2:
+            counts["not_evaluable"] += 1
+            continue
+        decided = {c: effective_scope(c) for c in component}
+        decided = {c: s for c, s in decided.items() if s is not None}
+        distinct = set(decided.values())
+        if not decided:
+            counts["not_evaluable"] += 1
+            continue
+        counts["evaluated"] += 1
+        origins = [c for c in component if c not in parent_of]
+        if len(distinct) >= 2:
+            verdict = "conflict"
+            counts["conflict"] += 1
+            counts["origins_to_review"] += len(origins)
+        elif len(decided) == len(component):
+            verdict = "uniform"
+            counts["uniform"] += 1
+        else:
+            verdict = "incomplete"
+            counts["incomplete"] += 1
+            counts["origins_to_review"] += len(origins)
+        trees.append({
+            "verdict": verdict,
+            "scopes": sorted(distinct),
+            "origins": [member_view(o) for o in origins],
+            "members": sorted(
+                (member_view(c) for c in component),
+                key=lambda m: (not m["origin"], m["type"], m["label"]),
+            ),
+            "member_count": len(component),
+        })
+
+    order = {"conflict": 0, "incomplete": 1, "uniform": 2}
+    trees.sort(key=lambda t: (
+        order[t["verdict"]],
+        (t["origins"] or [{"label": ""}])[0]["label"],
+    ))
+    counts["trees"] = len(trees)
+    return {"counts": counts, "trees": trees}

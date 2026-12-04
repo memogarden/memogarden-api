@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from system.core import get_core
 from system.exceptions import ValidationError
@@ -25,7 +25,10 @@ from system.soil import get_soil, resolve_chain, resolve_live
 from utils import uid
 
 from .. import calendars
+from .. import provenance
+from ..handlers.soil import handle_amend
 from ..middleware.decorators import _authenticate_jwt
+from ..schemas.semantic import AmendRequest
 from ..middleware.scope_access import enforcement_enabled
 from ..search_daemon import INDEXED_TYPES, TYPE_ALIASES, index_lag, index_watermark
 from ..search_daemon import rerank_scores as daemon_rerank
@@ -625,6 +628,105 @@ def triage_queue():
             "tau": recs_doc.get("tau"),
         }
     return jsonify(response)
+
+
+@operator_bp.get("/triage/provenance")
+def provenance_audit():
+    """Provenance-tree scope-uniformity audit (RFC-017 §4/§5).
+
+    Resolves the live classification universe (Email/Message/File/Document/
+    Note facts + Artifacts) into provenance trees and verdicts each:
+    ``conflict`` — members decided differently (Triage counts, so a decided
+    tree with a member still queued is a conflict); ``incomplete`` — one
+    scope but undecided members; ``uniform`` — leave alone. Conflicts and
+    incompletes always return; uniform trees are capped at
+    ``?uniform_limit=N`` (default 0 — the counts carry the total).
+    """
+    _authenticate_jwt()
+
+    triage = _resolve_scope("triage")
+    try:
+        uniform_limit = max(0, min(int(request.args.get("uniform_limit", "0")), 200))
+    except ValueError:
+        raise ValidationError(
+            "uniform_limit must be an integer",
+            {"uniform_limit": request.args.get("uniform_limit")},
+        ) from None
+
+    with get_soil() as soil, get_core() as core:
+        result = provenance.resolve_provenance_trees(
+            soil._get_connection(), core._conn, triage["uuid"]
+        )
+    trees = result["trees"]
+    non_uniform = [t for t in trees if t["verdict"] != "uniform"]
+    uniform = [t for t in trees if t["verdict"] == "uniform"]
+    counts = dict(result["counts"])
+    counts["uniform_shown"] = min(uniform_limit, len(uniform))
+    return jsonify({"counts": counts, "trees": non_uniform + uniform[:uniform_limit]})
+
+
+@operator_bp.post("/triage/provenance/reclassify")
+def provenance_reclassify():
+    """RFC-017 §4.4 audit action: send tree origins back to Triage.
+
+    Body: ``{"origin_uuids": [...]}`` — origins of conflicted/incomplete
+    trees as reported by GET /triage/provenance. Each origin is amended so
+    the Triage scope joins its labels (existing scopes stay until the
+    operator re-files — the console Apply replaces them wholesale). Writes
+    ride the same attributed amend path as console relabels, so the audit
+    trail and the eval window see them identically.
+    """
+    _authenticate_jwt()
+
+    body = request.get_json(silent=True) or {}
+    origin_uuids = body.get("origin_uuids")
+    if not isinstance(origin_uuids, list) or not origin_uuids:
+        raise ValidationError(
+            "origin_uuids must be a non-empty list",
+            {"origin_uuids": type(origin_uuids).__name__},
+        )
+    if len(origin_uuids) > 500:
+        raise ValidationError(
+            "origin_uuids capped at 500 per call",
+            {"count": len(origin_uuids)},
+        )
+    triage = _resolve_scope("triage")
+    actor = g.actor
+
+    results, failures = [], []
+    with get_soil() as soil:
+        for ref in origin_uuids:
+            try:
+                # system#14: the ref may be stale (an earlier reclassify in
+                # this same call superseded it) — resolve the live version
+                # before reading or the amend dies on the superseded guard.
+                live_uuid, _chain = resolve_live(soil, ref)
+                original = soil.get_fact(uid.strip_prefix(live_uuid))
+                if original is None:
+                    failures.append({"uuid": ref, "error": "fact not found"})
+                    continue
+                scopes = list((original.metadata or {}).get("scopes") or [])
+                if triage["uuid"] in scopes:
+                    results.append({
+                        "uuid": ref, "amended": False,
+                        "reason": "already in triage", "scopes": scopes,
+                    })
+                    continue
+                amend = handle_amend(
+                    AmendRequest(
+                        op="amend", target=live_uuid, data=original.data,
+                        metadata={"scopes": scopes + [triage["uuid"]]},
+                    ),
+                    actor,
+                )
+                results.append({
+                    "uuid": ref, "amended": True,
+                    "new_uuid": amend.get("uuid"),
+                    "scopes": scopes + [triage["uuid"]],
+                })
+            except Exception as exc:  # noqa: BLE001 — per-origin isolation
+                failures.append({"uuid": ref, "error": str(exc)})
+    return jsonify({"results": results, "failures": failures})
 
 
 @operator_bp.get("/triage/eval")

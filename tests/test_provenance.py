@@ -1,0 +1,250 @@
+"""Provenance-tree audit tests (RFC-017 §4/§5, console Provenance tab).
+
+- GET  /api/v1/triage/provenance            — trees + uniformity verdicts
+- POST /api/v1/triage/provenance/reclassify — origins back to Triage
+
+Both are JWT-only (operator console reads/writes). The reclassify write
+rides the same attributed amend path as console relabels, so existing
+scopes stay and Triage joins them until the operator re-files.
+"""
+
+import pytest
+from system.soil import Fact, generate_soil_uuid, get_soil
+from system.soil.relation import SystemRelation
+from utils import isodatetime
+
+TRIAGE_LABEL = "Triage / Untrusted"
+
+
+def _scope(core, label: str) -> str:
+    uuid = core.entity.create(
+        entity_type="Scope",
+        data={"label": label, "active_participants": [], "artifact_uuids": []},
+    )
+    core._conn.commit()  # endpoints open their own connection
+    return uuid
+
+
+def _fact(core, _type: str, data: dict, metadata: dict | None) -> str:
+    with get_soil() as soil:
+        return soil.create_fact(Fact(
+            uuid=generate_soil_uuid(), _type=_type,
+            realized_at=isodatetime.now(), canonical_at=isodatetime.now(),
+            data=data, metadata=metadata, integrity_hash=None, fidelity="full",
+        ))
+
+
+def _contain(soil_unused, child: str, parent: str, kind: str = "contained_by"):
+    with get_soil() as soil:
+        soil.create_relation(SystemRelation(
+            uuid=generate_soil_uuid(), kind=kind,
+            source=child, target=parent,
+            source_type="item", target_type="item",
+            created_at=0, evidence=None, metadata=None,
+        ))
+
+
+def _artifact(core, label: str, scopes: list, document_uuid: str | None,
+              file_uuid: str | None) -> str:
+    source = {}
+    if document_uuid:
+        source["document_uuid"] = document_uuid
+    if file_uuid:
+        source["file_uuid"] = file_uuid
+    uuid = core.entity.create(
+        entity_type="Artifact",
+        data={"label": label, "scopes": list(scopes), "source": source,
+              "content_type": "text/markdown", "content": "x"},
+    )
+    core._conn.commit()
+    return uuid
+
+
+def _tree_labels(res):
+    return {(t["verdict"], tuple(sorted(t["scopes"]))) for t in res["trees"]}
+
+
+@pytest.fixture
+def triage_uuid(core):
+    return _scope(core, TRIAGE_LABEL)
+
+
+def test_uniform_tree_left_alone(client, auth_headers, core, triage_uuid):
+    """A tree where every member carries Finances is uniform — origins are
+    not flagged, no reclassify targets."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "statement.pdf"},
+                      {"scopes": [finances]})
+    doc_uuid = _fact(core, "Document", {"label": "statement.pdf.docling.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    _artifact(core, "statement.pdf", [finances], doc_uuid, file_uuid)
+
+    res = client.get("/api/v1/triage/provenance?uniform_limit=10", headers=auth_headers)
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["counts"]["uniform"] == 1
+    assert body["counts"]["conflict"] == 0
+    assert body["counts"]["origins_to_review"] == 0
+    tree = body["trees"][0]
+    assert tree["verdict"] == "uniform"
+    assert len(tree["origins"]) == 1
+    assert tree["origins"][0]["type"] == "File"
+
+
+def test_conflict_triage_member_flags_tree(client, auth_headers, core, triage_uuid):
+    """A decided Finances tree with one member still in Triage is a
+    conflict (Triage counts as a scope value); every parentless member is
+    an origin — both roots of a grafted tree."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "bill.pdf"}, {"scopes": [finances]})
+    doc_uuid = _fact(core, "Document", {"label": "bill.pdf.docling.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    _artifact(core, "bill.pdf", [finances], doc_uuid, file_uuid)
+    # Second root: an OCR document derived from a remediation Message that
+    # never left Triage — the live remediation-graft shape.
+    remediation = _fact(core, "Message", {"title": "Remediation request"},
+                        {"scopes": [triage_uuid]})
+    ocr_uuid = _fact(core, "Document", {"label": "bill.pdf.glm-ocr.json"},
+                     {"scopes": [finances],
+                      "derived_from": file_uuid})
+    _contain(None, ocr_uuid, remediation, kind="result_of")
+
+    res = client.get("/api/v1/triage/provenance?uniform_limit=10", headers=auth_headers)
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["counts"]["conflict"] == 1
+    tree = body["trees"][0]
+    assert tree["verdict"] == "conflict"
+    assert sorted(tree["scopes"]) == ["Finances", "Triage"]
+    # The whole component merges into one tree. Parentless members are the
+    # origins: the File (content chain root) and the remediation Message
+    # (the OCR document has parents — File via derived_from, Message via
+    # result_of — so it is not an origin).
+    origin_types = sorted(o["type"] for o in tree["origins"])
+    assert origin_types == ["File", "Message"]
+    assert body["counts"]["origins_to_review"] == 2
+
+
+def test_incomplete_undecided_member(client, auth_headers, core, triage_uuid):
+    """One decided scope + a member with no scopes at all = incomplete."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "scan.pdf"}, None)
+    doc_uuid = _fact(core, "Document", {"label": "scan.pdf.docling.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    _artifact(core, "scan.pdf", [finances], doc_uuid, file_uuid)
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    assert body["counts"]["incomplete"] == 1
+    assert body["counts"]["uniform"] == 0
+    assert body["trees"][0]["scopes"] == ["Finances"]
+
+
+def test_reclassify_adds_triage_keeps_scopes(client, auth_headers, core, triage_uuid):
+    """The audit action amends the origin so Triage joins its labels;
+    existing scopes stay until re-file. Idempotent on a second call."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "bill.pdf"}, {"scopes": [finances]})
+    doc_uuid = _fact(core, "Document", {"label": "bill.pdf.docling.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    _artifact(core, "bill.pdf", [finances], doc_uuid, file_uuid)
+    remediation = _fact(core, "Message", {"title": "Remediation request"},
+                        {"scopes": [triage_uuid]})
+    ocr_uuid = _fact(core, "Document", {"label": "bill.pdf.glm-ocr.json"},
+                     {"scopes": [finances],
+                      "derived_from": file_uuid})
+    _contain(None, ocr_uuid, remediation, kind="result_of")
+
+    tree = client.get("/api/v1/triage/provenance",
+                      headers=auth_headers).get_json()["trees"][0]
+    origins = [o["uuid"] for o in tree["origins"]]
+
+    res = client.post(
+        "/api/v1/triage/provenance/reclassify",
+        headers=auth_headers,
+        json={"origin_uuids": origins},
+    )
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    # The File origin gains Triage; the remediation Message is already
+    # there — a recorded no-op, not a new version.
+    amended = [r for r in body["results"] if r["amended"]]
+    skipped = [r for r in body["results"] if not r["amended"]]
+    assert len(amended) == 1
+    assert len(skipped) == 1
+    assert skipped[0]["reason"] == "already in triage"
+
+    with get_soil() as soil:
+        for r in amended:
+            fact = soil.get_fact(r["new_uuid"].removeprefix("soil_"))
+            scopes = fact.metadata["scopes"]
+            assert triage_uuid in scopes
+            assert finances in scopes  # existing scope stays until re-file
+
+    # Second pass: triage is already there → no-op, no new versions.
+    res2 = client.post(
+        "/api/v1/triage/provenance/reclassify",
+        headers=auth_headers,
+        json={"origin_uuids": origins},
+    )
+    body2 = res2.get_json()
+    assert body2["failures"] == []
+    assert all(not r["amended"] and r["reason"] == "already in triage"
+               for r in body2["results"])
+
+    # The audit still flags the tree (a Triage member vs Finances members),
+    # but the origins are now queued for review in the triage queue itself.
+    body3 = client.get("/api/v1/triage/provenance",
+                       headers=auth_headers).get_json()
+    assert body3["counts"]["conflict"] == 1
+
+
+def test_reclassify_requires_jwt_and_body(client, auth_headers, auth_headers_apikey):
+    """JWT-only like every console surface; empty body is a validation
+    error, not a silent no-op."""
+    res = client.post("/api/v1/triage/provenance/reclassify",
+                      headers=auth_headers_apikey,
+                      json={"origin_uuids": ["soil_x"]})
+    assert res.status_code in (401, 403)
+
+    res = client.post("/api/v1/triage/provenance/reclassify",
+                      headers=auth_headers, json={})
+    assert res.status_code == 400
+
+
+def test_superseded_parent_collapses_to_live(client, auth_headers, core, triage_uuid):
+    """system#11: an attachment parented to an amended (superseded) email
+    version resolves to the live email — the tree stays one component."""
+    finances = _scope(core, "Finances")
+    v1 = _fact(core, "Email", {"title": "statement mail"}, {"scopes": [finances]})
+    with get_soil() as soil:
+        v2 = soil.create_fact(Fact(
+            uuid=generate_soil_uuid(), _type="Email",
+            realized_at=isodatetime.now(), canonical_at=isodatetime.now(),
+            data={"title": "statement mail (corrected)"},
+            metadata={"scopes": [finances]}, integrity_hash=None,
+            fidelity="full",
+        ))
+        soil.mark_superseded(v1, v2, isodatetime.now())
+    att = _fact(core, "File", {"filename": "stmt.pdf"}, {"scopes": [finances]})
+    _contain(None, att, v1)  # parented to the dead version
+
+    body = client.get("/api/v1/triage/provenance?uniform_limit=10",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["uniform"] == 1
+    tree = body["trees"][0]
+    # The live email v2 is the origin — the dead version is transparent.
+    assert len(tree["origins"]) == 1
+    assert tree["origins"][0]["label"] == "statement mail (corrected)"
+
+
+def test_action_bookkeeping_is_not_a_tree(client, auth_headers, core, triage_uuid):
+    """provider-run result_of pairs (ActionResult → Action) never join the
+    classification universe."""
+    action = _fact(core, "Action", {"operation": "run"}, None)
+    result = _fact(core, "ActionResult", {"ok": True}, None)
+    _contain(None, result, action, kind="result_of")
+
+    body = client.get("/api/v1/triage/provenance",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["evaluated"] == 0

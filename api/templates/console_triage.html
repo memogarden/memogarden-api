@@ -39,6 +39,7 @@
     <li><button data-tab="calendars" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Calendars (<span id="cntCalendars">…</span>)</button></li>
     <li><button data-tab="chats" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Chats (<span id="cntChats">…</span>)</button></li>
     <li><button data-tab="documents" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Documents <span id="cntDocs" class="text-xs text-gray-400"></span></button></li>
+    <li><button data-tab="provenance" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Provenance <span id="cntProv" class="text-xs text-gray-400"></span></button></li>
 </ul>
 <div class="flex gap-1 text-xs" role="group" aria-label="queue sort">
     <button id="sortExplore" onclick="setSort('explore')"
@@ -53,6 +54,22 @@
 <div id="entitiesList" class="space-y-2 hidden"></div>
 <div id="calendarsList" class="space-y-2 hidden"></div>
 <div id="chatsList" class="space-y-2 hidden"></div>
+
+<div id="provPanel" class="hidden">
+    <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
+        RFC-017 provenance audit — every provenance tree should carry one
+        scope throughout. <b class="text-red-700 dark:text-red-400">conflict</b>
+        = members decided differently, <b class="text-amber-700 dark:text-amber-400">incomplete</b>
+        = one scope but undecided members. Sending an origin back to Triage
+        re-queues it for review; existing scopes stay until you re-file.
+        Uniform trees are healthy — counted, not listed.
+    </p>
+    <div id="provSummary" class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 mb-3 text-sm text-gray-600 dark:text-gray-400">Resolving provenance trees…</div>
+    <div class="mb-3">
+        <button id="provReclassifyAll" class="hidden px-3 py-1.5 border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 rounded-lg text-sm hover:bg-red-50 dark:hover:bg-red-900/40"></button>
+    </div>
+    <div id="provList" class="space-y-2"></div>
+</div>
 
 <div id="docsPanel" class="hidden">
     <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
@@ -138,6 +155,10 @@ let TOTAL_CALENDARS = 0;
 let OVERVIEW = null;
 let dismissed = new Set();
 let activeTab = 'facts';
+// RFC-017 provenance audit (2026-12-05): trees + scope-uniformity verdicts,
+// lazy-loaded on first tab open (the resolve is a ~2-3s full-corpus walk).
+let PROV = null;
+let provLoaded = false;
 let CHILD_PARENT = {};
 let CHILDREN_BY_PARENT = {};
 // Out-of-triage parent stubs (2026-11-21): children whose live parent is
@@ -160,6 +181,10 @@ function activeCheckboxListSelector() {
     if (activeTab === 'chats') return '#chatsList';
     if (activeTab === 'calendars') return '#calendarsList';
     if (activeTab === 'entities') return '#entitiesList';
+    // Provenance rows have no checkboxes — point at a checkbox-less panel
+    // so select-all/bulk-apply degrade to "nothing selected" instead of
+    // falling through to the hidden #factsList (the 2026-12-04 incident).
+    if (activeTab === 'provenance') return '#provPanel';
     return '#factsList';
 }
 
@@ -916,6 +941,94 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     else if (chainCount) location.reload();
 });
 
+// ---- Provenance audit (RFC-017 §5, 2026-12-05) ----
+// One card per non-uniform provenance tree; a decision on the origin
+// re-queues the tree for review (origins keep their scopes until re-filed).
+
+async function loadProvenance() {
+    clearError();
+    try {
+        const res = await api('/api/v1/triage/provenance');
+        PROV = res;
+        renderProvenance();
+    } catch (error) {
+        showError('Provenance audit failed: ' + error.message);
+        document.getElementById('provSummary').textContent = '';
+    }
+}
+
+function renderProvenance() {
+    if (!PROV) return;
+    const c = PROV.counts || {};
+    const flagged = (c.conflict || 0) + (c.incomplete || 0);
+    const cnt = document.getElementById('cntProv');
+    if (cnt) cnt.textContent = flagged ? `(${flagged} ⚠)` : '(✓)';
+    const bits = [`${c.evaluated ?? '…'} trees evaluated`,
+        `<b class="text-green-700 dark:text-green-400">${c.uniform ?? 0} uniform</b>`,
+        `<b class="text-red-700 dark:text-red-400">${c.conflict ?? 0} conflict</b>`,
+        `<b class="text-amber-700 dark:text-amber-400">${c.incomplete ?? 0} incomplete</b>`];
+    if (c.not_evaluable) bits.push(`${c.not_evaluable} too small to judge`);
+    if (c.uniform_shown) bits.push(`showing ${c.uniform_shown} uniform`);
+    document.getElementById('provSummary').innerHTML = bits.join(' · ');
+    const trees = (PROV.trees || []).filter(t => t.verdict !== 'uniform');
+    document.getElementById('provList').innerHTML = trees.length
+        ? trees.map(renderProvTree).join('')
+        : '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-4 text-sm text-green-700 dark:text-green-400">Every provenance tree carries one scope throughout — nothing to review.</div>';
+    const all = document.getElementById('provReclassifyAll');
+    if (flagged && (c.origins_to_review || 0) > 0) {
+        all.textContent = `Send all ${c.origins_to_review} tree origin(s) back to Triage`;
+        all.classList.remove('hidden');
+    } else {
+        all.classList.add('hidden');
+    }
+}
+
+function renderProvTree(t) {
+    const bad = t.verdict === 'conflict';
+    const border = bad ? 'border-red-300 dark:border-red-800' : 'border-amber-300 dark:border-amber-800';
+    const badge = bad ? 'bg-red-50 dark:bg-red-900/40 text-red-700 dark:text-red-300' : 'bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300';
+    const originArgs = (t.origins || []).map(o => `'${esc(o.uuid)}'`).join(',');
+    const members = (t.members || []).map(m =>
+        `<div class="flex items-center gap-2 text-xs py-0.5">` +
+        `<span class="text-gray-400 dark:text-gray-500 w-16 shrink-0">${esc(m.type)}</span>` +
+        `<span class="flex-1 truncate">${esc(m.label)}</span>` +
+        `<span class="shrink-0 ${m.scope ? '' : 'text-gray-400 dark:text-gray-500'} ${m.origin ? 'font-semibold' : ''}">${esc(m.scope || 'no scope')}${m.origin ? ' · origin' : ''}</span>` +
+        `</div>`).join('');
+    return `<div class="bg-white dark:bg-gray-900 shadow rounded-lg border ${border} p-3">` +
+        `<div class="flex items-center justify-between gap-2 mb-1">` +
+        `<span class="text-xs px-2 py-0.5 rounded ${badge}">${esc(t.verdict)} · ${esc((t.scopes || []).join(' vs '))}</span>` +
+        `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="reclassifyOrigins([${originArgs}], this)">→ Triage (origin)</button>` +
+        `</div>` +
+        `<div class="text-xs text-gray-500 dark:text-gray-400 mb-1">${t.member_count} member(s)</div>` +
+        members + `</div>`;
+}
+
+async function reclassifyOrigins(originUuids, btn) {
+    if (!originUuids || !originUuids.length) return;
+    if (btn) btn.disabled = true;
+    try {
+        const res = await api('/api/v1/triage/provenance/reclassify', {
+            method: 'POST',
+            body: { origin_uuids: originUuids },
+        });
+        const failures = (res && res.failures) || [];
+        if (failures.length) showError(`${failures.length} origin(s) failed: ` + failures.map(f => `${f.uuid}: ${f.error}`).join('; '));
+        await loadProvenance();
+    } catch (error) {
+        showError('Reclassify failed: ' + error.message);
+        if (btn) btn.disabled = false;
+    }
+}
+
+document.getElementById('provReclassifyAll').addEventListener('click', function() {
+    const origins = (PROV && PROV.trees || [])
+        .filter(t => t.verdict !== 'uniform')
+        .flatMap(t => (t.origins || []).map(o => o.uuid));
+    if (!origins.length) { showError('Nothing to reclassify'); return; }
+    if (!confirm(`Send ${origins.length} tree origin(s) back to Triage for review?\nExisting scopes stay until you re-file each tree.`)) return;
+    reclassifyOrigins(origins, this);
+});
+
 function setTab(name) {
     activeTab = name;
     document.querySelectorAll('.tab').forEach(b => b.className = 'tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400');
@@ -925,8 +1038,10 @@ function setTab(name) {
     document.getElementById('entitiesList').classList.toggle('hidden', name !== 'entities');
     document.getElementById('calendarsList').classList.toggle('hidden', name !== 'calendars');
     document.getElementById('chatsList').classList.toggle('hidden', name !== 'chats');
+    document.getElementById('provPanel').classList.toggle('hidden', name !== 'provenance');
     document.getElementById('docsPanel').classList.toggle('hidden', name !== 'documents');
     if (name === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
+    if (name === 'provenance' && !provLoaded) { provLoaded = true; loadProvenance(); }
     updateSelectAll();
     // the tab survives force-refresh via ?tab= — a bare /console/triage
     // always opens Facts (operator: no last-visited cookie semantics)
