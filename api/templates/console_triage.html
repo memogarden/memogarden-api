@@ -253,7 +253,7 @@ function renderTriage() {
                 ? recScopeUuid(rec.pred) : null;
             return `
             <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
-                <input type="checkbox" data-uuid="${esc(f.uuid)}" data-kind="fact" class="mt-1 rounded triage-cb" onchange="updateCount()">
+                <input type="checkbox" data-uuid="${esc(f.uuid)}" data-kind="fact" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
                 <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(f.uuid)}')" title="Tap to view full item">
                     <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
                     <div class="text-xs text-gray-500 dark:text-gray-400">${esc(f.type)} · ${esc(src)} ${account ? '· account: ' + esc(account) : ''} · ${fmtTime(f.canonical_at || f.realized_at)} · <a href="/item/${esc(f.uuid)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" class="underline decoration-dotted hover:text-gray-700 dark:hover:text-gray-300" title="open item inspector in new tab">${shortUuid(f.uuid)}</a>${(TRIAGE.sort === 'explore' && f.rec && typeof f.rec.nn_dist === 'number') ? ` · <span title="cosine distance to the nearest decided item — high = nothing like it labeled yet">d=${f.rec.nn_dist.toFixed(2)}</span>` : ''}${f.pulled_in ? ' · <span title="parent still in triage — pulled in from an older page so the family decides together">↩ pulled in</span>' : ''}</div>
@@ -294,7 +294,7 @@ function renderTriage() {
                 : '';
             return `
             <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
-                <input type="checkbox" data-uuid="${esc(e.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
+                <input type="checkbox" data-uuid="${esc(e.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
                 <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(e.uuid)}')" title="Tap to view full item">
                     <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
                     <div class="text-xs text-gray-500 dark:text-gray-400">${esc(e.type)} ${account ? '· account: ' + esc(account) : ''} · ${fmtTime(e.canonical_at || e.updated_at)} · ${shortUuid(e.uuid)}${seriesBadge}${e.pulled_in ? ' · <span title="parent still in triage — pulled in from an older page so the family decides together">↩ pulled in</span>' : ''}</div>
@@ -332,7 +332,7 @@ function renderCalendars() {
         const role = d.access_role ? ' · ' + d.access_role : '';
         return `
         <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
-            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
+            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
             <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(c.uuid)}')" title="Tap to view calendar details">
                 <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
                 <div class="text-xs text-gray-500 dark:text-gray-400">Calendar · ${esc(src)}${role} · ${fmtTime(c.updated_at || c.created_at)} · ${shortUuid(c.uuid)}</div>
@@ -362,7 +362,7 @@ function renderChats() {
         const ctype = d.chat_type || '';
         return `
         <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
-            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateCount()">
+            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
             <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(c.uuid)}')" title="Tap to view chat details">
                 <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
                 <div class="text-xs text-gray-500 dark:text-gray-400">ConversationLog · ${esc(src)}${ctype ? ' · ' + esc(ctype) : ''} · ${fmtTime(c.updated_at || c.created_at)} · ${shortUuid(c.uuid)}</div>
@@ -500,7 +500,7 @@ function stubGroupCard(group) {
     const n = members.length;
     return `
     <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
-        <input type="checkbox" data-uuid="${esc(first.uuid)}" data-kind="${esc(kind)}" class="mt-1 rounded triage-cb" onchange="updateCount()">
+        <input type="checkbox" data-uuid="${esc(first.uuid)}" data-kind="${esc(kind)}" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
         <div class="flex-1 min-w-0">
             <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(cleanDocLabel(stub.title) || stub.uuid)}</div>
             <div class="text-xs text-gray-500 dark:text-gray-400">${n} member${n === 1 ? '' : 's'} in triage · parent ${esc(stubStatus(stub))}</div>
