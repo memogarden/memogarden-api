@@ -23,7 +23,7 @@ no scopes at all don't vote but make an otherwise-uniform tree
 
 import json
 import logging
-from collections import defaultdict
+from collections import defaultdict, deque
 
 from system.soil.coherence import resolve_chain
 from utils import uid
@@ -213,6 +213,8 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "scope": effective_scope(uuid_),
             "scopes": scopes,
             "origin": uuid_ not in parent_of,
+            "parent": best_parent.get(uuid_),
+            "depth": depth_of.get(uuid_, 0),
         }
 
     trees = []
@@ -237,6 +239,25 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             continue
         counts["evaluated"] += 1
         origins = [c for c in component if c not in parent_of]
+
+        # Derivation chain: min hops from any origin, BFS downward from the
+        # parentless members; best_parent records the parent that yields the
+        # minimal depth (multi-parent members hang at their shortest chain).
+        children_of = defaultdict(list)
+        for child, parents in parent_of.items():
+            for par in parents:
+                children_of[par].append(child)
+        depth_of: dict[str, int] = {}
+        best_parent: dict[str, str | None] = {}
+        queue: deque = deque((o, None, 0) for o in origins)
+        while queue:
+            node, par, hops = queue.popleft()
+            if node in depth_of and depth_of[node] <= hops:
+                continue
+            depth_of[node] = hops
+            best_parent[node] = par
+            for child in children_of.get(node, ()):
+                queue.append((child, node, hops + 1))
         if len(distinct) >= 2:
             verdict = "conflict"
             counts["conflict"] += 1

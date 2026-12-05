@@ -255,7 +255,9 @@ function renderTriage() {
             const d = f.data || {};
             const title = friendlyTitle(f);
             const account = (f.metadata || {}).account || d.account || '';
-            const src = (f.metadata || {}).source || (f.metadata || {}).provider || '';
+            let src = (f.metadata || {}).source || (f.metadata || {}).provider || '';
+            const proto = (f.metadata || {}).protocol || '';
+            if (proto) src = proto.replace(/\.v\d+$/, '');  // remediation.request.v1 → remediation.request
             const kept = dismissed.has(f.uuid);
             const kids = (CHILDREN_BY_PARENT[f.uuid] || []).map(findItem).filter(Boolean);
             // Decision-model recommendation (2026-11-22): no badge — the
@@ -986,26 +988,69 @@ function renderProvenance() {
     }
 }
 
+// Provenance tree card: origin first, then the dotted derivation chain
+// (↳ rows indented by depth), members past 5 collapsed behind a toggle —
+// same idiom as the session-card member lists (RFC-017 §5, 2026-12-05).
+function provRows(t) {
+    const members = t.members || [];
+    const byParent = {};
+    for (const m of members) {
+        const k = m.parent || '';
+        (byParent[k] = byParent[k] || []).push(m);
+    }
+    const rows = [];
+    const seen = new Set();
+    const visit = (m, depth) => {
+        if (seen.has(m.uuid)) return;
+        seen.add(m.uuid);
+        rows.push({ m, depth });
+        for (const c of (byParent[m.uuid] || [])) visit(c, depth + 1);
+    };
+    for (const o of members.filter(x => x.origin)) visit(o, 0);
+    for (const m of members) if (!seen.has(m.uuid)) rows.push({ m, depth: 1 });
+    return rows;
+}
+
+function provRowLine(r) {
+    const m = r.m;
+    const indent = r.depth > 0 ? ` style="margin-left:${(r.depth - 1) * 14}px"` : '';
+    const glyph = r.depth > 0 ? '↳ ' : '';
+    const scope = m.scope
+        ? `<span class="${m.scope === 'Triage' ? 'text-gray-400 dark:text-gray-500' : ''}">${esc(m.scope)}</span>`
+        : '<span class="text-gray-400 dark:text-gray-500">no scope</span>';
+    return `<div class="text-xs py-0.5 truncate"${indent}>` +
+        `${glyph}<span class="text-gray-400 dark:text-gray-500">${esc(m.type)}</span>` +
+        ` · <span class="${r.depth === 0 ? 'font-semibold' : ''}">${esc(m.label)}</span>` +
+        ` · ${scope}` +
+        `</div>`;
+}
+
 function renderProvTree(t) {
     const bad = t.verdict === 'conflict';
     const border = bad ? 'border-red-300 dark:border-red-800' : 'border-amber-300 dark:border-amber-800';
     const badge = bad ? 'bg-red-50 dark:bg-red-900/40 text-red-700 dark:text-red-300' : 'bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300';
     const originArgs = (t.origins || []).map(o => `'${esc(o.uuid)}'`).join(',');
-    const members = (t.members || []).map(m =>
-        `<div class="flex items-center gap-2 text-xs py-0.5">` +
-        `<span class="text-gray-400 dark:text-gray-500 w-16 shrink-0">${esc(m.type)}</span>` +
-        `<span class="flex-1 truncate">${esc(m.label)}</span>` +
-        `<span class="shrink-0 ${m.scope ? '' : 'text-gray-400 dark:text-gray-500'} ${m.origin ? 'font-semibold' : ''}">${esc(m.scope || 'no scope')}${m.origin ? ' · origin' : ''}</span>` +
-        `</div>`).join('');
+    const rows = provRows(t);
+    const box = 'mt-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5';
+    let chain;
+    if (rows.length <= MEMBER_PREVIEW_N) {
+        chain = `<div class="${box}">${rows.map(provRowLine).join('')}</div>`;
+    } else {
+        const more = rows.length - MEMBER_PREVIEW_N;
+        chain = `<div class="${box}">
+            ${rows.slice(0, MEMBER_PREVIEW_N).map(provRowLine).join('')}
+            <div class="hidden">${rows.slice(MEMBER_PREVIEW_N).map(provRowLine).join('')}</div>
+            <button class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline" data-more-label="▾ +${more} more" onclick="event.stopPropagation(); toggleMembers(this)">▾ +${more} more</button>
+        </div>`;
+    }
     return `<div class="bg-white dark:bg-gray-900 shadow rounded-lg border ${border} p-3">` +
         `<div class="flex items-center justify-between gap-2 mb-1">` +
         `<span class="text-xs px-2 py-0.5 rounded ${badge}">${esc(t.verdict)} · ${esc((t.scopes || []).join(' vs '))}</span>` +
         `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="reclassifyOrigins([${originArgs}], this)">→ Triage (origin)</button>` +
         `</div>` +
         `<div class="text-xs text-gray-500 dark:text-gray-400 mb-1">${t.member_count} member(s)</div>` +
-        members + `</div>`;
+        chain + `</div>`;
 }
-
 async function reclassifyOrigins(originUuids, btn) {
     if (!originUuids || !originUuids.length) return;
     if (btn) btn.disabled = true;

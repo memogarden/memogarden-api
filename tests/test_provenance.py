@@ -124,6 +124,22 @@ def test_conflict_triage_member_flags_tree(client, auth_headers, core, triage_uu
     assert origin_types == ["File", "Message"]
     assert body["counts"]["origins_to_review"] == 2
 
+    # Derivation chain: origins at depth 0; every member carries its
+    # shortest-chain parent so the console can render the tree from the
+    # origin down (RFC-017 §5: latest fact/entity only — live members).
+    by_uuid = {m["uuid"]: m for m in tree["members"]}
+    assert by_uuid[tree["origins"][0]["uuid"]] is not None
+    depths = sorted(m["depth"] for m in tree["members"])
+    assert depths[0] == 0 and all(m["depth"] >= 0 for m in tree["members"])
+    for m in tree["members"]:
+        if m["origin"]:
+            assert m["parent"] is None and m["depth"] == 0
+        else:
+            assert m["parent"] in by_uuid  # parent is itself a member
+            assert m["depth"] >= 1
+    artifact = next(m for m in tree["members"] if m["type"] == "Artifact")
+    assert artifact["depth"] == 1  # hangs at its shortest chain (the File)
+
 
 def test_incomplete_undecided_member(client, auth_headers, core, triage_uuid):
     """One decided scope + a member with no scopes at all = incomplete."""
