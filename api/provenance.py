@@ -262,12 +262,16 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             counts["not_evaluable"] += 1
             continue
         # §4.4: pinned members hold their own scope by explicit ruling —
-        # they don't vote in the uniformity verdict.
-        decided = {c: effective_scope(c) for c in component
-                   if not members[c].get("pinned")}
-        decided = {c: s for c, s in decided.items() if s is not None}
-        distinct = set(decided.values())
-        if not decided:
+        # they don't VOTE in the conflict check, but a pin IS a resolution,
+        # so they count toward completeness (a pinned tree is not forever
+        # incomplete).
+        pinned = {c for c in component if members[c].get("pinned")}
+        voted = {c: effective_scope(c) for c in component
+                 if c not in pinned}
+        voted = {c: s for c, s in voted.items() if s is not None}
+        distinct = set(voted.values())
+        resolved = set(voted) | pinned
+        if not resolved:
             counts["not_evaluable"] += 1
             continue
         counts["evaluated"] += 1
@@ -276,7 +280,7 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             verdict = "conflict"
             counts["conflict"] += 1
             counts["origins_to_review"] += len(origins)
-        elif len(decided) == len(component):
+        elif len(resolved) == len(component):
             verdict = "uniform"
             counts["uniform"] += 1
         else:

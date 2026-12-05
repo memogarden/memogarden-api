@@ -1034,6 +1034,7 @@ function renderProvTree(t) {
     const badge = bad ? 'bg-red-50 dark:bg-red-900/40 text-red-700 dark:text-red-300' : 'bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300';
     const originArgs = (t.origins || []).map(o => `'${esc(o.uuid)}'`).join(',');
     const rows = provRows(t);
+    const pinnedN = (t.members || []).filter(m => m.pinned).length;
     const box = 'mt-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5';
     let chain;
     if (rows.length <= MEMBER_PREVIEW_N) {
@@ -1074,7 +1075,6 @@ function renderProvTree(t) {
         `<span class="text-xs px-2 py-0.5 rounded ${badge}">${esc(t.verdict)} · ${esc((t.scopes || []).join(' vs '))}</span>` +
         `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="reclassifyOrigins([${originArgs}], this)">→ Triage (origin)</button>` +
         `</div>` +
-        const pinnedN = (t.members || []).filter(m => m.pinned).length;
         `<div class="text-xs text-gray-500 dark:text-gray-400 mb-1">${t.member_count} member(s)${pinnedN ? ` · ${pinnedN} pinned (hold their own scope)` : ''}</div>` +
         chain +
         `<div class="flex gap-1 flex-wrap mt-2">${decisions}` +
@@ -1119,10 +1119,12 @@ document.addEventListener('console:overview', () => {
 async function togglePin(uuid, pinned, btn) {
     if (btn) btn.disabled = true;
     try {
-        await api('/api/v1/triage/provenance/pin', {
+        const res = await api('/api/v1/triage/provenance/pin', {
             method: 'POST',
             body: { uuid, pinned },
         });
+        const failures = (res && res.failures) || [];
+        if (failures.length) showError('Pin failed: ' + failures.map(f => `${f.uuid}: ${f.error}`).join('; '));
         await loadProvenance();
     } catch (error) {
         showError('Pin failed: ' + error.message);

@@ -341,7 +341,6 @@ def test_pinned_member_excluded_from_verdict_and_decide(client, auth_headers, co
     """§4.4: a pinned member holds its own scope — it doesn't vote in the
     uniformity verdict and the tree decision skips it."""
     finances = _scope(core, "Finances")
-    household = _scope(core, "Household")
     file_uuid = _fact(core, "File", {"filename": "bank.pdf"},
                       {"scopes": [finances], "pinned": False})
     doc_uuid = _fact(core, "Document", {"label": "bank.pdf.docling.json"},
@@ -359,6 +358,7 @@ def test_pinned_member_excluded_from_verdict_and_decide(client, auth_headers, co
                       json={"uuid": doc_uuid, "pinned": True})
     assert res.status_code == 200
     assert res.get_json()["failures"] == []
+    pin_result = res.get_json()["results"][0]
 
     body = client.get("/api/v1/triage/provenance?uniform_limit=1",
                       headers=auth_headers).get_json()
@@ -380,8 +380,11 @@ def test_pinned_member_excluded_from_verdict_and_decide(client, auth_headers, co
     # system#14: match by count + the File origin being stamped instead)
     assert len(skipped) == 1
     with get_soil() as soil:
-        pinned_fact = soil.get_fact(doc_uuid.removeprefix("soil_"))
-        assert pinned_fact.metadata["scopes"] == [triage_uuid]  # untouched
+        # assert the LIVE pinned version (the pin amend superseded doc_uuid)
+        pinned_fact = soil.get_fact(
+            pin_result["new_uuid"].removeprefix("soil_"))
+        assert pinned_fact.metadata["scopes"] == [triage_uuid]
+        assert pinned_fact.metadata["pinned"] is True
 
     # Unpin restores the vote → conflict again.
     res = client.post("/api/v1/triage/provenance/pin",
@@ -403,3 +406,46 @@ def test_pin_requires_jwt_and_known_item(client, auth_headers, auth_headers_apik
                       headers=auth_headers,
                       json={"uuid": "soil_does_not_exist", "pinned": True})
     assert res.status_code == 400
+
+
+def test_pin_entity_artifact_excluded_and_skipped(client, auth_headers, core, triage_uuid):
+    """data.pinned works on Core entities: an artifact pin excludes it from
+    the verdict and the decide verb skips it."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "acct.pdf"},
+                      {"scopes": [finances]})
+    doc_uuid = _fact(core, "Document", {"label": "acct.pdf.docling.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    art_uuid = _artifact(core, "acct.pdf", [triage_uuid], doc_uuid, file_uuid)
+
+    # conflict: artifact disagrees
+    body = client.get("/api/v1/triage/provenance?uniform_limit=1",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["conflict"] == 1
+
+    res = client.post("/api/v1/triage/provenance/pin",
+                      headers=auth_headers,
+                      json={"uuid": art_uuid, "pinned": True})
+    assert res.status_code == 200
+    assert res.get_json()["failures"] == []
+
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (art_uuid,)
+    ).fetchone()
+    assert json.loads(row["data"]).get("pinned") is True
+
+    body = client.get("/api/v1/triage/provenance?uniform_limit=1",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["conflict"] == 0  # pinned artifact holds its own
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": file_uuid, "scope": finances})
+    body = res.get_json()
+    skipped = [r for r in body["results"] if r.get("skipped") == "pinned"]
+    assert len(skipped) == 1  # the pinned artifact, untouched
+
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (art_uuid,)
+    ).fetchone()
+    assert json.loads(row["data"]).get("scopes") == [triage_uuid]

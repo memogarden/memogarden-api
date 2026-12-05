@@ -746,7 +746,8 @@ def provenance_decide():
     decision IS the tree decision (§4.4 precedence; pins are not built
     yet). The remediation dispatcher matches process artifacts on
     ``metadata.lane``, not scopes, so lane messages stamp like any other
-    member without leaving the lane.
+    member without leaving the lane. Pinned members are skipped (their
+    scope holds by explicit ruling, §4.4).
     """
     _authenticate_jwt()
 
@@ -844,7 +845,11 @@ def provenance_pin():
 
     body = request.get_json(silent=True) or {}
     target = body.get("uuid")
-    pinned = bool(body.get("pinned"))
+    pinned = body.get("pinned")
+    if not isinstance(pinned, bool):
+        raise ValidationError(
+            "pinned must be a boolean", {"pinned": pinned}
+        )
     if not target or not isinstance(target, str):
         raise ValidationError("uuid is required", {"uuid": target})
     actor = g.actor
@@ -855,6 +860,11 @@ def provenance_pin():
             live_uuid, _chain = resolve_live(soil, target)
             original = soil.get_fact(uid.strip_prefix(live_uuid))
         if original is not None:
+            already = bool((original.metadata or {}).get("pinned"))
+            if already == pinned:
+                results.append({"uuid": target, "pinned": pinned,
+                                "reason": "already in requested state"})
+                return jsonify({"results": results, "failures": failures})
             metadata = {**(original.metadata or {}), "pinned": pinned}
             amend = handle_amend(
                 AmendRequest(
@@ -877,6 +887,10 @@ def provenance_pin():
                 f"unknown item: {target!r}", {"uuid": target}
             )
         data = json.loads(row["data"]) if isinstance(row["data"], str) else (row["data"] or {})
+        if bool(data.get("pinned")) == pinned:
+            results.append({"uuid": target, "pinned": pinned,
+                            "reason": "already in requested state"})
+            return jsonify({"results": results, "failures": failures})
         handle_edit(
             EditRequest(
                 op="edit", target=target,
