@@ -217,6 +217,13 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "depth": depth_of.get(uuid_, 0),
         }
 
+    # children index built ONCE — per-component rebuilds made the resolve
+    # quadratic (7.7k components x 102k edges = minutes, live-only found).
+    children_of = defaultdict(list)
+    for child, parents in parent_of.items():
+        for par in parents:
+            children_of[par].append(child)
+
     trees = []
     counts = {
         "components": len(components),
@@ -243,10 +250,6 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         # Derivation chain: min hops from any origin, BFS downward from the
         # parentless members; best_parent records the parent that yields the
         # minimal depth (multi-parent members hang at their shortest chain).
-        children_of = defaultdict(list)
-        for child, parents in parent_of.items():
-            for par in parents:
-                children_of[par].append(child)
         depth_of: dict[str, int] = {}
         best_parent: dict[str, str | None] = {}
         queue: deque = deque((o, None, 0) for o in origins)
