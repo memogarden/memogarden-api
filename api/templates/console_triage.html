@@ -1115,8 +1115,12 @@ document.addEventListener('console:overview', () => {
 async function decideTree(originUuid, scopeUuid, btn, unscoped) {
     if (!originUuid) return;
     const t = (PROV && PROV.trees || []).find(t => (t.origins || []).some(o => o.uuid === originUuid));
+    // OVERVIEW scope rows carry data as object-or-JSON-string (same shape
+    // the facts buttons handle with `s.data ? s.data.label : s.label`)
+    const sc = (OVERVIEW ? OVERVIEW.scopes : []).find(s => s.uuid === scopeUuid);
     const scopeLabel = unscoped ? 'Public (unscoped)'
-        : ((OVERVIEW ? OVERVIEW.scopes : []).find(s => s.uuid === scopeUuid || (s.uuid || '').replace(/^core_/, '') === String(scopeUuid).replace(/^(core_)/, '') ) || {}).data?.label || 'scope';
+        : sc ? ((typeof sc.data === 'string' ? JSON.parse(sc.data).label : (sc.data || {}).label) || sc.label || 'scope')
+        : 'scope';
     const n = t ? t.member_count : '?';
     if (!confirm(`File this provenance tree (${n} members) to ${scopeLabel}? The decision covers every member shown.`)) return;
     if (btn) btn.disabled = true;
