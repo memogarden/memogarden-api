@@ -26,9 +26,10 @@ from utils import uid
 
 from .. import calendars
 from .. import provenance
+from ..handlers.core import handle_edit
 from ..handlers.soil import handle_amend
 from ..middleware.decorators import _authenticate_jwt
-from ..schemas.semantic import AmendRequest
+from ..schemas.semantic import AmendRequest, EditRequest
 from ..middleware.scope_access import enforcement_enabled
 from ..search_daemon import INDEXED_TYPES, TYPE_ALIASES, index_lag, index_watermark
 from ..search_daemon import rerank_scores as daemon_rerank
@@ -658,6 +659,11 @@ def provenance_audit():
             soil._get_connection(), core._conn, triage["uuid"]
         )
     trees = result["trees"]
+    # The decision model's recommendation for the origin — the tree card's
+    # scope buttons carry the same ✨ mark the facts queue does.
+    recs_by_uuid = _load_recs().get("recs", {})
+    for t in trees:
+        t["rec"] = recs_by_uuid.get(t["origins"][0]["uuid"]) if t["origins"] else None
     non_uniform = [t for t in trees if t["verdict"] != "uniform"]
     uniform = [t for t in trees if t["verdict"] == "uniform"]
     counts = dict(result["counts"])
@@ -727,6 +733,96 @@ def provenance_reclassify():
             except Exception as exc:  # noqa: BLE001 — per-origin isolation
                 failures.append({"uuid": ref, "error": str(exc)})
     return jsonify({"results": results, "failures": failures})
+
+
+@operator_bp.post("/triage/provenance/decide")
+def provenance_decide():
+    """RFC-017 §4.3 origin decision: file an entire provenance tree in place.
+
+    Body: ``{"origin_uuid": "...", "scope": "<uuid|alias|label>"}`` — or
+    ``{"origin_uuid": "...", "unscoped": true}`` to strip every member's
+    scopes (→ Public). The whole component stamps wholesale: facts amend
+    ``metadata.scopes``, artifacts edit ``data.scopes`` — the origin
+    decision IS the tree decision (§4.4 precedence; pins are not built
+    yet). The remediation dispatcher matches process artifacts on
+    ``metadata.lane``, not scopes, so lane messages stamp like any other
+    member without leaving the lane.
+    """
+    _authenticate_jwt()
+
+    body = request.get_json(silent=True) or {}
+    origin_ref = body.get("origin_uuid")
+    if not origin_ref or not isinstance(origin_ref, str):
+        raise ValidationError(
+            "origin_uuid is required", {"origin_uuid": origin_ref}
+        )
+    unscoped = bool(body.get("unscoped"))
+    scope_uuid = None
+    if not unscoped:
+        scope_ref = body.get("scope")
+        if not scope_ref:
+            raise ValidationError(
+                "scope is required unless unscoped is set",
+                {"scope": scope_ref},
+            )
+        scope_uuid = _resolve_scope(scope_ref)["uuid"]
+    actor = g.actor
+    new_scopes = [] if unscoped else [scope_uuid]
+
+    results, failures = [], []
+    with get_soil() as soil, get_core() as core:
+        try:
+            members = provenance.collect_tree(
+                soil._get_connection(), core._conn, origin_ref
+            )
+        except KeyError:
+            raise ValidationError(
+                f"unknown origin: {origin_ref!r}", {"origin_uuid": origin_ref}
+            ) from None
+
+    for m in members:
+        try:
+            if m["kind"] == "fact":
+                with get_soil() as soil:
+                    original = soil.get_fact(uid.strip_prefix(m["uuid"]))
+                if original is None:
+                    failures.append({"uuid": m["uuid"], "error": "fact not found"})
+                    continue
+                amend = handle_amend(
+                    AmendRequest(
+                        op="amend", target=m["uuid"], data=original.data,
+                        metadata={**(original.metadata or {}),
+                                  "scopes": new_scopes},
+                    ),
+                    actor,
+                )
+                results.append({"uuid": m["uuid"], "kind": "fact",
+                                "new_uuid": amend.get("uuid")})
+            else:
+                with get_core() as core:
+                    row = core._conn.execute(
+                        "SELECT data FROM entity WHERE uuid = ? "
+                        "AND superseded_by IS NULL",
+                        (uid.strip_prefix(m["uuid"]),),
+                    ).fetchone()
+                if row is None:
+                    failures.append({"uuid": m["uuid"], "error": "entity not found"})
+                    continue
+                data = json.loads(row["data"]) if isinstance(row["data"], str) else (row["data"] or {})
+                edit = handle_edit(
+                    EditRequest(
+                        op="edit", target=m["uuid"],
+                        set={**data, "scopes": new_scopes},
+                    ),
+                    actor,
+                )
+                results.append({"uuid": m["uuid"], "kind": "entity"})
+        except Exception as exc:  # noqa: BLE001 — per-member isolation
+            failures.append({"uuid": m["uuid"], "error": str(exc)})
+    return jsonify({
+        "origin": origin_ref, "scope": scope_uuid, "unscoped": unscoped,
+        "results": results, "failures": failures,
+    })
 
 
 @operator_bp.get("/triage/eval")

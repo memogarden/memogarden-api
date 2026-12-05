@@ -8,6 +8,8 @@ rides the same attributed amend path as console relabels, so existing
 scopes stay and Triage joins them until the operator re-files.
 """
 
+import json
+
 import pytest
 from system.soil import Fact, generate_soil_uuid, get_soil
 from system.soil.relation import SystemRelation
@@ -264,3 +266,72 @@ def test_action_bookkeeping_is_not_a_tree(client, auth_headers, core, triage_uui
     body = client.get("/api/v1/triage/provenance",
                       headers=auth_headers).get_json()
     assert body["counts"]["evaluated"] == 0
+
+
+def test_decide_files_whole_component_wholesale(client, auth_headers, core, triage_uuid):
+    """The origin decision stamps every member of the component — facts,
+    artifacts, and the grafted remediation Message included (its lane is
+    metadata.lane, untouched by a scope write). Existing scopes replace."""
+    finances = _scope(core, "Finances")
+    file_uuid = _fact(core, "File", {"filename": "bill.pdf"}, {"scopes": [finances, triage_uuid]})
+    doc_uuid = _fact(core, "Document", {"label": "bill.pdf.docling.json"},
+                     {"scopes": [triage_uuid], "derived_from": file_uuid})
+    _artifact(core, "bill.pdf", [triage_uuid], doc_uuid, file_uuid)
+    remediation = _fact(core, "Message",
+                        {"title": "Remediation request", "body": "{}"},
+                        {"scopes": [triage_uuid], "protocol": "remediation.request.v1",
+                         "lane": "triage"})
+    ocr_uuid = _fact(core, "Document", {"label": "bill.pdf.glm-ocr.json"},
+                     {"scopes": [finances], "derived_from": file_uuid})
+    _contain(None, ocr_uuid, remediation, kind="result_of")
+
+    res = client.post(
+        "/api/v1/triage/provenance/decide",
+        headers=auth_headers,
+        json={"origin_uuid": file_uuid, "scope": finances},
+    )
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert len(body["results"]) == 5  # the whole grafted component
+
+    with get_soil() as soil:
+        for r in body["results"]:
+            if r["kind"] != "fact":
+                continue  # the artifact is asserted below via core
+            fact = soil.get_fact((r.get("new_uuid") or r["uuid"]).removeprefix("soil_"))
+            assert fact.metadata["scopes"] == [finances]
+    # the artifact joined too
+    artifacts = core._conn.execute(
+        "SELECT data FROM entity WHERE type='Artifact' AND superseded_by IS NULL"
+    ).fetchall()
+    assert all(json.loads(a["data"]).get("scopes") == [finances] for a in artifacts)
+
+
+def test_decide_unscoped_and_validation(client, auth_headers, auth_headers_apikey, core, triage_uuid):
+    """→ Public strips scopes wholesale; JWT-only; missing scope → 400."""
+    file_uuid = _fact(core, "File", {"filename": "loose.pdf"}, {"scopes": [triage_uuid]})
+    doc_uuid = _fact(core, "Document", {"label": "loose.pdf.docling.json"},
+                     {"scopes": [triage_uuid], "derived_from": file_uuid})
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers_apikey,
+                      json={"origin_uuid": file_uuid, "scope": "Finances"})
+    assert res.status_code in (401, 403)
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers, json={"origin_uuid": file_uuid})
+    assert res.status_code == 400
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": file_uuid, "unscoped": True})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    with get_soil() as soil:
+        # amendments supersede — read each member's NEW version, not the
+        # pre-amend uuid (system#14 trap)
+        for r in body["results"]:
+            fact = soil.get_fact((r.get("new_uuid") or r["uuid"]).removeprefix("soil_"))
+            assert fact.metadata["scopes"] == []

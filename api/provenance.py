@@ -5,7 +5,7 @@ Document/Note facts plus Artifact entities — building provenance trees from
 the inheritance edges RFC-017 §4.1 ratifies:
 
 - soil ``contained_by`` (email attachments, feed responses, notes)
-- soil ``result_of`` (derivation; provider-run Action bookkeeping excluded)
+- soil ``result_of`` (derivation; provider-run processor bookkeeping)
 - fact ``metadata.derived_from`` (docling/glm-ocr documents → their file)
 - Artifact ``data.source.document_uuid`` / ``file_uuid`` pointers
 
@@ -34,8 +34,8 @@ logger = logging.getLogger(__name__)
 FACT_TYPES = ("Email", "Message", "File", "Document", "Note")
 # result_of is dominated by provider-run bookkeeping — never classification.
 NON_CLASSIFICATION_TYPES = ("Action", "ActionResult")
-# Triage aliases: the builtin scope uuid is deployment-specific, so the
-# caller passes it in and uniformity treats it as its own scope value.
+# Triage aliases: the builtin scope uuid is deployment-specific, so callers
+# pass it in and uniformity treats it as its own scope value.
 TRIAGE_MARK = "Triage"
 
 
@@ -45,26 +45,13 @@ def _loads(value):
     return value or {}
 
 
-def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
-    """Build provenance trees and verdict each one for scope uniformity.
+def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
+    """Load the live classification universe + inheritance edges (§4.1).
 
-    Args:
-        soil_conn: raw sqlite connection to Soil (read-only use).
-        core_conn: raw sqlite connection to Core (read-only use).
-        triage_uuid: plain uuid of the builtin Triage scope.
-
-    Returns:
-        {"counts": {...}, "trees": [...]} — trees sorted
-        conflict → incomplete → uniform, each as
-        {verdict, scopes, origins, members, member_count}.
+    Returns (members, parent_of): members keyed by prefixed uuid with
+    {kind, type, label, scopes}; parent_of maps child -> set(parent) within
+    the universe. Shared by the audit resolver and tree collection.
     """
-    scope_labels = {}
-    for row in core_conn.execute(
-        "SELECT uuid, data FROM entity WHERE type = 'Scope' "
-        "AND superseded_by IS NULL"
-    ):
-        scope_labels[row["uuid"]] = _loads(row["data"]).get("label") or row["uuid"]
-
     # ---- universe: live facts + live Artifacts ---------------------------
     # Labels and scopes extract in SQL — json_extract runs in C, and
     # pulling full `data` here would parse 40k email bodies in Python.
@@ -83,13 +70,13 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             WHERE _type IN (?, ?, ?, ?, ?) AND superseded_by IS NULL""",
         FACT_TYPES,
     ):
-        prefixed = uid.add_soil_prefix(row["uuid"])
+        prefixed = uid.add_soil_prefix(uid.strip_prefix(row["uuid"]))
         try:
             scopes = [s for s in (json.loads(row["scopes"] or "[]")) if s]
         except ValueError:
             scopes = []
         members[prefixed] = {
-            "kind": "fact",
+            "kind": "fact",  # type: ignore[assignment]
             "type": row["_type"],
             "label": (row["label"] or row["uuid"])[:70],
             "scopes": scopes,
@@ -133,7 +120,7 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         return resolved
 
     # ---- child -> parent edges within the universe ------------------------
-    parent_of: dict[str, set[str]] = defaultdict(set)
+    parent_of: defaultdict[str, set[str]] = defaultdict(set)
 
     def add_edge(child_prefixed: str, parent_prefixed: str):
         child = live(child_prefixed)
@@ -152,13 +139,16 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         "WHERE kind IN ('contained_by', 'result_of')"
     ):
         child, parent = row["source"], row["target"]
-        child_row = members.get(uid.add_soil_prefix(child))
+        child_row = members.get(uid.add_soil_prefix(uid.strip_prefix(child)))
         if child_row is None or child_row["type"] in NON_CLASSIFICATION_TYPES:
             continue
-        parent_row = members.get(uid.add_soil_prefix(parent))
+        parent_row = members.get(uid.add_soil_prefix(uid.strip_prefix(parent)))
         if parent_row is not None and parent_row["type"] in NON_CLASSIFICATION_TYPES:
             continue
-        add_edge(uid.add_soil_prefix(child), uid.add_soil_prefix(parent))
+        add_edge(
+            uid.add_soil_prefix(uid.strip_prefix(child)),
+            uid.add_soil_prefix(uid.strip_prefix(parent)),
+        )
 
     for child_prefixed, parent in derived_from.items():
         if parent:
@@ -168,7 +158,36 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         for key in ("document_uuid", "file_uuid"):
             pointer = source.get(key)
             if pointer:
-                add_edge(artifact_prefixed, uid.add_soil_prefix(uid.strip_prefix(pointer)))
+                add_edge(
+                    artifact_prefixed,
+                    uid.add_soil_prefix(uid.strip_prefix(pointer)),
+                )
+
+    return members, parent_of
+
+
+def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
+    """Build provenance trees and verdict each one for scope uniformity.
+
+    Args:
+        soil_conn: raw sqlite connection to Soil (read-only use).
+        core_conn: raw sqlite connection to Core (read-only use).
+        triage_uuid: plain uuid of the builtin Triage scope.
+
+    Returns:
+        {"counts": {...}, "trees": [...]} — trees sorted
+        conflict → incomplete → uniform, each as
+        {verdict, scopes, origins, members, member_count} with per-member
+        {uuid, kind, type, label, scope, scopes, origin, parent, depth}.
+    """
+    scope_labels = {}
+    for row in core_conn.execute(
+        "SELECT uuid, data FROM entity WHERE type = 'Scope' "
+        "AND superseded_by IS NULL"
+    ):
+        scope_labels[row["uuid"]] = _loads(row["data"]).get("label") or row["uuid"]
+
+    members, parent_of = _load_graph(soil_conn, core_conn)
 
     # ---- union-find over the edge graph ------------------------------------
     nodes = set(parent_of)
@@ -188,9 +207,16 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             if root_child != root_parent:
                 uf[root_parent] = root_child
 
-    components: dict[str, list[str]] = defaultdict(list)
+    components = defaultdict(list)
     for node in nodes:
         components[find(node)].append(node)
+
+    # children index built ONCE — per-component rebuilds made the resolve
+    # quadratic (7.7k components x 102k edges = minutes, live-only found).
+    children_of = defaultdict(list)
+    for child, parents in parent_of.items():
+        for par in parents:
+            children_of[par].append(child)
 
     # ---- verdicts -----------------------------------------------------------
     def effective_scope(member_uuid: str):
@@ -217,13 +243,6 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "depth": depth_of.get(uuid_, 0),
         }
 
-    # children index built ONCE — per-component rebuilds made the resolve
-    # quadratic (7.7k components x 102k edges = minutes, live-only found).
-    children_of = defaultdict(list)
-    for child, parents in parent_of.items():
-        for par in parents:
-            children_of[par].append(child)
-
     trees = []
     counts = {
         "components": len(components),
@@ -246,21 +265,6 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             continue
         counts["evaluated"] += 1
         origins = [c for c in component if c not in parent_of]
-
-        # Derivation chain: min hops from any origin, BFS downward from the
-        # parentless members; best_parent records the parent that yields the
-        # minimal depth (multi-parent members hang at their shortest chain).
-        depth_of: dict[str, int] = {}
-        best_parent: dict[str, str | None] = {}
-        queue: deque = deque((o, None, 0) for o in origins)
-        while queue:
-            node, par, hops = queue.popleft()
-            if node in depth_of and depth_of[node] <= hops:
-                continue
-            depth_of[node] = hops
-            best_parent[node] = par
-            for child in children_of.get(node, ()):
-                queue.append((child, node, hops + 1))
         if len(distinct) >= 2:
             verdict = "conflict"
             counts["conflict"] += 1
@@ -272,6 +276,22 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             verdict = "incomplete"
             counts["incomplete"] += 1
             counts["origins_to_review"] += len(origins)
+
+        # Derivation chain: min hops from any origin, BFS downward from the
+        # parentless members; best_parent records the parent that yields the
+        # minimal depth (multi-parent members hang at their shortest chain).
+        depth_of: dict[str, int] = {}
+        best_parent: dict[str, str | None] = {}
+        bfs = deque((o, None, 0) for o in origins)
+        while bfs:
+            node, par, hops = bfs.popleft()
+            if node in depth_of and depth_of[node] <= hops:
+                continue
+            depth_of[node] = hops
+            best_parent[node] = par
+            for child in children_of.get(node, ()):
+                bfs.append((child, node, hops + 1))
+
         trees.append({
             "verdict": verdict,
             "scopes": sorted(distinct),
@@ -290,3 +310,46 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
     ))
     counts["trees"] = len(trees)
     return {"counts": counts, "trees": trees}
+
+
+def collect_tree(soil_conn, core_conn, origin_ref: str) -> list[dict]:
+    """Collect the whole provenance component containing one origin (§4.3).
+
+    The decide verb files the tree the card shows — and multi-origin
+    components (remediation grafts) have several roots — so the walk runs
+    BOTH directions from the origin over the inheritance edges and returns
+    every live member of the component. The remediation dispatcher matches
+    process artifacts on metadata.lane, not scopes, so lane messages stamp
+    like any other member without leaving its lane. ~2s: shares the
+    full-corpus graph load with the audit (rung-1 caching is the later
+    optimization).
+    """
+    members, parent_of = _load_graph(soil_conn, core_conn)
+
+    origin = uid.add_soil_prefix(uid.strip_prefix(origin_ref))
+    if origin not in members:
+        raise KeyError(origin)
+
+    neighbors: defaultdict[str, set[str]] = defaultdict(set)
+    for child, parents in parent_of.items():
+        for par in parents:
+            neighbors[child].add(par)
+            neighbors[par].add(child)
+
+    found: list[dict] = []
+    seen: set[str] = set()
+    stack = [origin]
+    while stack:
+        node = stack.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        m = members[node]
+        found.append({
+            "uuid": node,
+            "kind": m["kind"],
+            "type": m["type"],
+            "label": m["label"],
+        })
+        stack.extend(neighbors.get(node, ()))
+    return found
