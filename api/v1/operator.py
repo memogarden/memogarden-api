@@ -714,6 +714,9 @@ def provenance_audit():
         "counts": counts,
         "trees": non_uniform + uniform[:uniform_limit],
         "queue": entity_queue + queue_page,
+        # kept separate so the console's Load more can compute the tree-page
+        # offset (entities are always returned whole, in front)
+        "entity_queue": entity_queue,
         "queue_has_more": queue_offset + queue_limit < len(tree_queue),
     })
 
