@@ -61,6 +61,7 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
         f"""SELECT uuid, _type,
                    json_extract(metadata, '$.scopes') AS scopes,
                    json_extract(metadata, '$.derived_from') AS derived_from,
+                   json_extract(metadata, '$.pinned') AS pinned,
                    COALESCE(json_extract(data, '$.title'),
                             json_extract(data, '$.filename'),
                             json_extract(data, '$.label'),
@@ -76,10 +77,11 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
         except ValueError:
             scopes = []
         members[prefixed] = {
-            "kind": "fact",  # type: ignore[assignment]
+            "kind": "fact",
             "type": row["_type"],
             "label": (row["label"] or row["uuid"])[:70],
             "scopes": scopes,
+            "pinned": bool(row["pinned"]),
         }
         if row["derived_from"]:
             derived_from[prefixed] = row["derived_from"]
@@ -94,6 +96,7 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
             "type": "Artifact",
             "label": (data.get("label") or row["uuid"])[:70],
             "scopes": [s for s in (data.get("scopes") or []) if s],
+            "pinned": bool(data.get("pinned")),
         }
         source = data.get("source")
         if isinstance(source, dict):
@@ -238,6 +241,7 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "label": member["label"],
             "scope": effective_scope(uuid_),
             "scopes": scopes,
+            "pinned": member.get("pinned", False),
             "origin": uuid_ not in parent_of,
             "parent": best_parent.get(uuid_),
             "depth": depth_of.get(uuid_, 0),
@@ -257,7 +261,10 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         if len(component) < 2:
             counts["not_evaluable"] += 1
             continue
-        decided = {c: effective_scope(c) for c in component}
+        # §4.4: pinned members hold their own scope by explicit ruling —
+        # they don't vote in the uniformity verdict.
+        decided = {c: effective_scope(c) for c in component
+                   if not members[c].get("pinned")}
         decided = {c: s for c, s in decided.items() if s is not None}
         distinct = set(decided.values())
         if not decided:
@@ -350,6 +357,7 @@ def collect_tree(soil_conn, core_conn, origin_ref: str) -> list[dict]:
             "kind": m["kind"],
             "type": m["type"],
             "label": m["label"],
+            "pinned": m.get("pinned", False),
         })
         stack.extend(neighbors.get(node, ()))
     return found

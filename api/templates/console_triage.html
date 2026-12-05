@@ -1018,10 +1018,13 @@ function provRowLine(r) {
     const scope = m.scope
         ? `<span class="${m.scope === 'Triage' ? 'text-gray-400 dark:text-gray-500' : ''}">${esc(m.scope)}</span>`
         : '<span class="text-gray-400 dark:text-gray-500">no scope</span>';
-    return `<div class="text-xs py-0.5 truncate"${indent}>` +
+    // §4.4 pin: a pinned member holds its own scope — excluded from the
+    // verdict and skipped by the tree decision.
+    const pin = `<button class="shrink-0 ml-1 text-xs ${m.pinned ? 'text-indigo-600 dark:text-indigo-400' : 'text-gray-300 dark:text-gray-600 hover:text-gray-500 dark:hover:text-gray-400'}" title="${m.pinned ? 'pinned — holds its own scope; click to unpin' : 'pin: this member keeps its scope even when the tree is filed'}" onclick="event.stopPropagation(); togglePin('${esc(m.uuid)}', ${m.pinned ? 'false' : 'true'}, this)">${m.pinned ? '🔒' : '🔓'}</button>`;
+    return `<div class="flex items-center gap-1 text-xs py-0.5"${indent}>` +
         `${glyph}<span class="text-gray-400 dark:text-gray-500">${esc(m.type)}</span>` +
-        ` · <span class="${r.depth === 0 ? 'font-semibold' : ''}">${esc(m.label)}</span>` +
-        ` · ${scope}` +
+        `<span class="truncate">· <span class="${r.depth === 0 ? 'font-semibold' : ''}">${esc(m.label)}</span> · ${scope}</span>` +
+        pin +
         `</div>`;
 }
 
@@ -1071,7 +1074,8 @@ function renderProvTree(t) {
         `<span class="text-xs px-2 py-0.5 rounded ${badge}">${esc(t.verdict)} · ${esc((t.scopes || []).join(' vs '))}</span>` +
         `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="reclassifyOrigins([${originArgs}], this)">→ Triage (origin)</button>` +
         `</div>` +
-        `<div class="text-xs text-gray-500 dark:text-gray-400 mb-1">${t.member_count} member(s)</div>` +
+        const pinnedN = (t.members || []).filter(m => m.pinned).length;
+        `<div class="text-xs text-gray-500 dark:text-gray-400 mb-1">${t.member_count} member(s)${pinnedN ? ` · ${pinnedN} pinned (hold their own scope)` : ''}</div>` +
         chain +
         `<div class="flex gap-1 flex-wrap mt-2">${decisions}` +
         `<button class="${btnBase} ${publicCls}" onclick="decideTree('${esc(originUuid)}',null,this,true)">→ Public</button>` +
@@ -1112,6 +1116,20 @@ document.addEventListener('console:overview', () => {
     if (provLoaded && PROV) renderProvenance();
 });
 
+async function togglePin(uuid, pinned, btn) {
+    if (btn) btn.disabled = true;
+    try {
+        await api('/api/v1/triage/provenance/pin', {
+            method: 'POST',
+            body: { uuid, pinned },
+        });
+        await loadProvenance();
+    } catch (error) {
+        showError('Pin failed: ' + error.message);
+        if (btn) btn.disabled = false;
+    }
+}
+
 async function decideTree(originUuid, scopeUuid, btn, unscoped) {
     if (!originUuid) return;
     const t = (PROV && PROV.trees || []).find(t => (t.origins || []).some(o => o.uuid === originUuid));
@@ -1122,7 +1140,9 @@ async function decideTree(originUuid, scopeUuid, btn, unscoped) {
         : sc ? ((typeof sc.data === 'string' ? JSON.parse(sc.data).label : (sc.data || {}).label) || sc.label || 'scope')
         : 'scope';
     const n = t ? t.member_count : '?';
-    if (!confirm(`File this provenance tree (${n} members) to ${scopeLabel}? The decision covers every member shown.`)) return;
+    const pinnedN = t ? (t.members || []).filter(m => m.pinned).length : 0;
+    const pinNote = pinnedN ? ` ${pinnedN} pinned member(s) keep their own scope.` : '';
+    if (!confirm(`File this provenance tree (${n} members) to ${scopeLabel}? The decision covers every member shown.${pinNote}`)) return;
     if (btn) btn.disabled = true;
     try {
         const body = unscoped ? { origin_uuid: originUuid, unscoped: true }

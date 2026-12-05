@@ -782,6 +782,11 @@ def provenance_decide():
 
     for m in members:
         try:
+            if m.get("pinned"):
+                # §4.4: a pinned member holds its own scope — the tree
+                # decision doesn't stamp it.
+                results.append({"uuid": m["uuid"], "skipped": "pinned"})
+                continue
             if m["kind"] == "fact":
                 with get_soil() as soil:
                     original = soil.get_fact(uid.strip_prefix(m["uuid"]))
@@ -823,6 +828,68 @@ def provenance_decide():
         "origin": origin_ref, "scope": scope_uuid, "unscoped": unscoped,
         "results": results, "failures": failures,
     })
+
+
+@operator_bp.post("/triage/provenance/pin")
+def provenance_pin():
+    """RFC-017 §4.4: pin/unpin a tree member's scope.
+
+    Body: ``{"uuid": "...", "pinned": true|false}``. The marker lives on
+    the item itself (``metadata.pinned`` / ``data.pinned``) — relations
+    stay dumb per the ratified model. Pinned members hold their own scope:
+    the decide verb skips them and the uniformity verdict doesn't count
+    them. Attributed via the same amend/edit paths as every other write.
+    """
+    _authenticate_jwt()
+
+    body = request.get_json(silent=True) or {}
+    target = body.get("uuid")
+    pinned = bool(body.get("pinned"))
+    if not target or not isinstance(target, str):
+        raise ValidationError("uuid is required", {"uuid": target})
+    actor = g.actor
+
+    results, failures = [], []
+    try:
+        with get_soil() as soil:
+            live_uuid, _chain = resolve_live(soil, target)
+            original = soil.get_fact(uid.strip_prefix(live_uuid))
+        if original is not None:
+            metadata = {**(original.metadata or {}), "pinned": pinned}
+            amend = handle_amend(
+                AmendRequest(
+                    op="amend", target=live_uuid, data=original.data,
+                    metadata=metadata,
+                ),
+                actor,
+            )
+            results.append({"uuid": target, "pinned": pinned,
+                            "new_uuid": amend.get("uuid")})
+            return jsonify({"results": results, "failures": failures})
+        with get_core() as core:
+            row = core._conn.execute(
+                "SELECT data FROM entity WHERE uuid = ? "
+                "AND superseded_by IS NULL",
+                (uid.strip_prefix(target),),
+            ).fetchone()
+        if row is None:
+            raise ValidationError(
+                f"unknown item: {target!r}", {"uuid": target}
+            )
+        data = json.loads(row["data"]) if isinstance(row["data"], str) else (row["data"] or {})
+        handle_edit(
+            EditRequest(
+                op="edit", target=target,
+                set={**data, "pinned": pinned},
+            ),
+            actor,
+        )
+        results.append({"uuid": target, "pinned": pinned})
+    except ValidationError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — single-member isolation
+        failures.append({"uuid": target, "error": str(exc)})
+    return jsonify({"results": results, "failures": failures})
 
 
 @operator_bp.get("/triage/eval")

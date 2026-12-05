@@ -335,3 +335,71 @@ def test_decide_unscoped_and_validation(client, auth_headers, auth_headers_apike
         for r in body["results"]:
             fact = soil.get_fact((r.get("new_uuid") or r["uuid"]).removeprefix("soil_"))
             assert fact.metadata["scopes"] == []
+
+
+def test_pinned_member_excluded_from_verdict_and_decide(client, auth_headers, core, triage_uuid):
+    """§4.4: a pinned member holds its own scope — it doesn't vote in the
+    uniformity verdict and the tree decision skips it."""
+    finances = _scope(core, "Finances")
+    household = _scope(core, "Household")
+    file_uuid = _fact(core, "File", {"filename": "bank.pdf"},
+                      {"scopes": [finances], "pinned": False})
+    doc_uuid = _fact(core, "Document", {"label": "bank.pdf.docling.json"},
+                     {"scopes": [triage_uuid], "derived_from": file_uuid})
+    _artifact(core, "bank.pdf", [finances], doc_uuid, file_uuid)
+
+    # Without a pin: docling doc in Triage under a Finances tree = conflict.
+    body = client.get("/api/v1/triage/provenance?uniform_limit=1",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["conflict"] == 1
+
+    # Pin the dissenting member (operator ruling) → the tree is uniform.
+    res = client.post("/api/v1/triage/provenance/pin",
+                      headers=auth_headers,
+                      json={"uuid": doc_uuid, "pinned": True})
+    assert res.status_code == 200
+    assert res.get_json()["failures"] == []
+
+    body = client.get("/api/v1/triage/provenance?uniform_limit=1",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["conflict"] == 0
+    tree = body["trees"][0]
+    # the pin amend superseded the doc — find it by its stable label
+    pinned_member = next(m for m in tree["members"]
+                         if m["label"] == "bank.pdf.docling.json")
+    assert pinned_member["pinned"] is True
+
+    # Decide skips the pinned member: it keeps Triage while the rest files.
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": file_uuid, "scope": finances})
+    body = res.get_json()
+    assert body["failures"] == []
+    skipped = [r for r in body["results"] if r.get("skipped") == "pinned"]
+    # exactly the pinned docling doc (its uuid moved with the pin amend —
+    # system#14: match by count + the File origin being stamped instead)
+    assert len(skipped) == 1
+    with get_soil() as soil:
+        pinned_fact = soil.get_fact(doc_uuid.removeprefix("soil_"))
+        assert pinned_fact.metadata["scopes"] == [triage_uuid]  # untouched
+
+    # Unpin restores the vote → conflict again.
+    res = client.post("/api/v1/triage/provenance/pin",
+                      headers=auth_headers,
+                      json={"uuid": doc_uuid, "pinned": False})
+    assert res.status_code == 200
+    body = client.get("/api/v1/triage/provenance?uniform_limit=1",
+                      headers=auth_headers).get_json()
+    assert body["counts"]["conflict"] == 1
+
+
+def test_pin_requires_jwt_and_known_item(client, auth_headers, auth_headers_apikey):
+    """JWT-only; unknown uuid is a validation error, not a silent no-op."""
+    res = client.post("/api/v1/triage/provenance/pin",
+                      headers=auth_headers_apikey,
+                      json={"uuid": "soil_x", "pinned": True})
+    assert res.status_code in (401, 403)
+    res = client.post("/api/v1/triage/provenance/pin",
+                      headers=auth_headers,
+                      json={"uuid": "soil_does_not_exist", "pinned": True})
+    assert res.status_code == 400
