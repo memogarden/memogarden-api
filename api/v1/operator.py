@@ -27,6 +27,7 @@ from utils import uid
 from .. import calendars
 from .. import provenance
 from ..handlers.core import handle_edit
+from ..handlers.decorators import write_verb_audit
 from ..handlers.soil import handle_amend
 from ..middleware.decorators import _authenticate_jwt
 from ..schemas.semantic import AmendRequest, EditRequest
@@ -633,7 +634,7 @@ def triage_queue():
 
 @operator_bp.get("/triage/provenance")
 def provenance_audit():
-    """Provenance-tree scope-uniformity audit (RFC-017 §4/§5).
+    """Provenance-tree scope-uniformity audit + unified queue (RFC-017 §4/§5).
 
     Resolves the live classification universe (Email/Message/File/Document/
     Note facts + Artifacts) into provenance trees and verdicts each:
@@ -642,6 +643,15 @@ def provenance_audit():
     scope but undecided members; ``uniform`` — leave alone. Conflicts and
     incompletes always return; uniform trees are capped at
     ``?uniform_limit=N`` (default 0 — the counts carry the total).
+
+    The unified queue (Phase 2) returns decision-ready undecided origins:
+    ``queue`` = Triage-stamped singles + uniform-Triage trees (newest
+    first), ``entity_queue`` entries are merged in front (chats/calendars/
+    tasks — no derivation, §4.5 decision-ready at ingest). ``?queue_limit=`
+    (default 100) + ``?queue_offset=`` page the tree part;
+    ``counts.queue`` is the full size and ``queue_has_more`` the cursor.
+    ``?kind=`` filters the queue to one chip (emails/files/chats/
+    calendars/tasks/authored); counts stay global.
     """
     _authenticate_jwt()
 
@@ -653,6 +663,22 @@ def provenance_audit():
             "uniform_limit must be an integer",
             {"uniform_limit": request.args.get("uniform_limit")},
         ) from None
+    try:
+        queue_limit = max(0, min(int(request.args.get("queue_limit", "100")), 500))
+        queue_offset = max(0, int(request.args.get("queue_offset", "0")))
+    except ValueError:
+        raise ValidationError(
+            "queue_limit/queue_offset must be integers",
+            {"queue_limit": request.args.get("queue_limit"),
+             "queue_offset": request.args.get("queue_offset")},
+        ) from None
+    kind = request.args.get("kind")
+    if kind and kind not in set(provenance.ORIGIN_KINDS.values()) | {"other"}:
+        raise ValidationError(
+            "unknown kind filter",
+            {"kind": kind,
+             "known": sorted(set(provenance.ORIGIN_KINDS.values()) | {"other"})},
+        )
 
     with get_soil() as soil, get_core() as core:
         result = provenance.resolve_provenance_trees(
@@ -664,11 +690,32 @@ def provenance_audit():
     recs_by_uuid = _load_recs().get("recs", {})
     for t in trees:
         t["rec"] = recs_by_uuid.get(t["origins"][0]["uuid"]) if t["origins"] else None
+
+    # Unified queue: entity origins first (largest blast radius), then
+    # decision-ready undecided tree cards newest first.
+    entity_queue = result.get("entity_queue", [])
+    tree_queue = result.get("queue", [])
+    for e in entity_queue:
+        e["rec"] = recs_by_uuid.get(e["uuid"])
+    for t in tree_queue:
+        t["rec"] = recs_by_uuid.get(t["origins"][0]["uuid"]) if t["origins"] else None
+    if kind:
+        entity_queue = [e for e in entity_queue if e["kind"] == kind]
+        tree_queue = [t for t in tree_queue if t["kind"] == kind]
+    queue_page = tree_queue[queue_offset:queue_offset + queue_limit]
+
     non_uniform = [t for t in trees if t["verdict"] != "uniform"]
     uniform = [t for t in trees if t["verdict"] == "uniform"]
     counts = dict(result["counts"])
     counts["uniform_shown"] = min(uniform_limit, len(uniform))
-    return jsonify({"counts": counts, "trees": non_uniform + uniform[:uniform_limit]})
+    counts["queue_total"] = len(entity_queue) + len(tree_queue)
+    counts["queue_shown"] = len(entity_queue) + len(queue_page)
+    return jsonify({
+        "counts": counts,
+        "trees": non_uniform + uniform[:uniform_limit],
+        "queue": entity_queue + queue_page,
+        "queue_has_more": queue_offset + queue_limit < len(tree_queue),
+    })
 
 
 @operator_bp.post("/triage/provenance/reclassify")
@@ -737,26 +784,68 @@ def provenance_reclassify():
 
 @operator_bp.post("/triage/provenance/decide")
 def provenance_decide():
-    """RFC-017 §4.3 origin decision: file an entire provenance tree in place.
+    """RFC-017 §4.3 origin decision: file whole provenance trees in place.
 
     Body: ``{"origin_uuid": "...", "scope": "<uuid|alias|label>"}`` — or
     ``{"origin_uuid": "...", "unscoped": true}`` to strip every member's
     scopes (→ Public). The whole component stamps wholesale: facts amend
     ``metadata.scopes``, artifacts edit ``data.scopes`` — the origin
-    decision IS the tree decision (§4.4 precedence; pins are not built
-    yet). The remediation dispatcher matches process artifacts on
-    ``metadata.lane``, not scopes, so lane messages stamp like any other
-    member without leaving the lane. Pinned members are skipped (their
-    scope holds by explicit ruling, §4.4).
+    decision IS the tree decision (§4.4 precedence). Pinned members are
+    skipped (their scope holds by explicit ruling, §4.4). The remediation
+    dispatcher matches process artifacts on ``metadata.lane``, not scopes,
+    so lane messages stamp like any other member without leaving the lane.
+
+    Bulk (the unified queue's select-many): pass ``origin_uuids`` (cap
+    200/call) instead of ``origin_uuid``. Routing per origin: fact origins
+    file their whole tree (collect_tree walks both directions —
+    multi-origin remediation grafts included); ConversationLog stamps
+    chat-level (the entity plus its ``wa_chat_jid`` messages and files —
+    the v1 name-as-jid link, so renamed-chat history keeps its old stamp);
+    Calendar and Task stamp the entity only (the RFC-014 ladder carries
+    events; member materialization stays the calendars tab's explicit
+    backfill dialog).
+
+    Atomicity: all fact amends share one BEGIN IMMEDIATE transaction and
+    all entity edits another — Soil and Core are separate stores, so the
+    seam is two coarse commits, not one per member. Members already
+    carrying the destination scopes are counted (``already``) and skipped,
+    so a retried call is cheap and the response honest. Per-member audit
+    is bypassed because ``with_audit`` writes from a second connection and
+    would contend with the open write transaction; the verb is attributed
+    once, post-commit, with one compact decision Action per origin (the
+    triage_eval decision log keys that shape).
     """
     _authenticate_jwt()
 
     body = request.get_json(silent=True) or {}
-    origin_ref = body.get("origin_uuid")
-    if not origin_ref or not isinstance(origin_ref, str):
+    single_ref = body.get("origin_uuid")
+    bulk_refs = body.get("origin_uuids")
+    if (single_ref is None) == (bulk_refs is None):
         raise ValidationError(
-            "origin_uuid is required", {"origin_uuid": origin_ref}
+            "pass exactly one of origin_uuid / origin_uuids",
+            {"origin_uuid": single_ref,
+             "origin_uuids": type(bulk_refs).__name__},
         )
+    bulk = single_ref is None
+    if bulk:
+        if (not isinstance(bulk_refs, list) or not bulk_refs
+                or not all(isinstance(r, str) and r for r in bulk_refs)):
+            raise ValidationError(
+                "origin_uuids must be a non-empty list of uuids",
+                {"origin_uuids": type(bulk_refs).__name__},
+            )
+        if len(bulk_refs) > 200:
+            raise ValidationError(
+                "origin_uuids capped at 200 per call",
+                {"count": len(bulk_refs)},
+            )
+        origin_refs = bulk_refs
+    else:
+        if not single_ref or not isinstance(single_ref, str):
+            raise ValidationError(
+                "origin_uuid is required", {"origin_uuid": single_ref}
+            )
+        origin_refs = [single_ref]
     unscoped = bool(body.get("unscoped"))
     scope_uuid = None
     if not unscoped:
@@ -769,64 +858,211 @@ def provenance_decide():
         scope_uuid = _resolve_scope(scope_ref)["uuid"]
     actor = g.actor
     new_scopes = [] if unscoped else [scope_uuid]
+    started = time.time()
 
-    results, failures = [], []
+    def _as_dict(value):
+        if isinstance(value, str):
+            try:
+                return json.loads(value)
+            except ValueError:
+                return {}
+        return value or {}
+
+    # ---- plan phase (read-only): resolve every origin's members ----------
+    # Read everything before any write so intra-call amends can't supersede
+    # a ref we haven't planned yet (no resolve_live dance), and so the
+    # write transactions stay pure write bursts.
+    origins_plan: list[dict] = []
+    failures: list[dict] = []
     with get_soil() as soil, get_core() as core:
-        try:
-            members = provenance.collect_tree(
-                soil._get_connection(), core._conn, origin_ref
-            )
-        except KeyError:
-            raise ValidationError(
-                f"unknown origin: {origin_ref!r}", {"origin_uuid": origin_ref}
-            ) from None
-
-    for m in members:
-        try:
-            if m.get("pinned"):
-                # §4.4: a pinned member holds its own scope — the tree
-                # decision doesn't stamp it.
-                results.append({"uuid": m["uuid"], "skipped": "pinned"})
+        soil_conn, core_conn = soil._get_connection(), core._conn
+        for ref in origin_refs:
+            entry = {"origin": ref, "kind": "tree", "stamped": 0,
+                     "already": 0, "skipped_pinned": 0,
+                     "fact_ops": [], "entity_ops": [], "skips": []}
+            entity_row = core_conn.execute(
+                "SELECT uuid, type, data FROM entity "
+                "WHERE uuid IN (?, ?) AND superseded_by IS NULL",
+                (uid.strip_prefix(ref), uid.add_core_prefix(uid.strip_prefix(ref))),
+            ).fetchone()
+            if (entity_row is not None
+                    and entity_row["type"] in provenance.ENTITY_ORIGIN_TYPES):
+                # Entity origin (Phase 2): chat-level / entity-only stamping.
+                data = _as_dict(entity_row["data"])
+                entry["kind"] = provenance.ORIGIN_KINDS.get(
+                    entity_row["type"], "other")
+                if [s for s in (data.get("scopes") or [])] == new_scopes:
+                    entry["already"] += 1
+                else:
+                    entry["entity_ops"].append({
+                        "uuid": uid.add_core_prefix(uid.strip_prefix(ref)),
+                        "data": data,
+                    })
+                if entity_row["type"] == "ConversationLog":
+                    chat_key = data.get("chat") or data.get("title")
+                    if chat_key:
+                        for mrow in soil_conn.execute(
+                            """SELECT uuid, data, metadata FROM item
+                               WHERE superseded_by IS NULL
+                                 AND _type IN (?, ?)
+                                 AND json_extract(metadata, '$.wa_chat_jid') = ?""",
+                            ("Message", "File", chat_key),
+                        ).fetchall():
+                            meta = _as_dict(mrow["metadata"])
+                            if meta.get("pinned"):
+                                entry["skips"].append({
+                                    "uuid": mrow["uuid"], "skipped": "pinned"})
+                                entry["skipped_pinned"] += 1
+                            elif [s for s in (meta.get("scopes") or [])] == new_scopes:
+                                entry["already"] += 1
+                            else:
+                                entry["fact_ops"].append({
+                                    "uuid": mrow["uuid"],
+                                    "data": _as_dict(mrow["data"]),
+                                    "metadata": meta,
+                                })
+                origins_plan.append(entry)
                 continue
-            if m["kind"] == "fact":
-                with get_soil() as soil:
-                    original = soil.get_fact(uid.strip_prefix(m["uuid"]))
-                if original is None:
-                    failures.append({"uuid": m["uuid"], "error": "fact not found"})
+            try:
+                members = provenance.collect_tree(soil_conn, core_conn, ref)
+            except KeyError:
+                failures.append({"origin": ref, "error": "unknown origin"})
+                continue
+            for m in members:
+                if m.get("pinned"):
+                    # §4.4: a pinned member holds its own scope — the tree
+                    # decision doesn't stamp it.
+                    entry["skips"].append({"uuid": m["uuid"], "skipped": "pinned"})
+                    entry["skipped_pinned"] += 1
                     continue
-                amend = handle_amend(
-                    AmendRequest(
-                        op="amend", target=m["uuid"], data=original.data,
-                        metadata={**(original.metadata or {}),
-                                  "scopes": new_scopes},
-                    ),
-                    actor,
-                )
-                results.append({"uuid": m["uuid"], "kind": "fact",
-                                "new_uuid": amend.get("uuid")})
-            else:
-                with get_core() as core:
-                    row = core._conn.execute(
+                if m["kind"] == "fact":
+                    row = soil_conn.execute(
+                        "SELECT data, metadata FROM item "
+                        "WHERE uuid = ? AND superseded_by IS NULL",
+                        # soil item.uuid stores the soil_ prefix — query
+                        # AS-GIVEN (a stripped lookup misses the row).
+                        (m["uuid"],),
+                    ).fetchone()
+                    if row is None:
+                        failures.append({"origin": ref, "uuid": m["uuid"],
+                                         "error": "fact not found"})
+                        continue
+                    meta = _as_dict(row["metadata"])
+                    if [s for s in (meta.get("scopes") or [])] == new_scopes:
+                        entry["already"] += 1
+                        continue
+                    entry["fact_ops"].append({
+                        "uuid": m["uuid"], "data": _as_dict(row["data"]),
+                        "metadata": meta,
+                    })
+                else:
+                    row = core_conn.execute(
                         "SELECT data FROM entity WHERE uuid = ? "
                         "AND superseded_by IS NULL",
                         (uid.strip_prefix(m["uuid"]),),
                     ).fetchone()
-                if row is None:
-                    failures.append({"uuid": m["uuid"], "error": "entity not found"})
-                    continue
-                data = json.loads(row["data"]) if isinstance(row["data"], str) else (row["data"] or {})
-                edit = handle_edit(
-                    EditRequest(
-                        op="edit", target=m["uuid"],
-                        set={**data, "scopes": new_scopes},
-                    ),
-                    actor,
-                )
-                results.append({"uuid": m["uuid"], "kind": "entity"})
-        except Exception as exc:  # noqa: BLE001 — per-member isolation
-            failures.append({"uuid": m["uuid"], "error": str(exc)})
+                    if row is None:
+                        failures.append({"origin": ref, "uuid": m["uuid"],
+                                         "error": "entity not found"})
+                        continue
+                    data = _as_dict(row["data"])
+                    if [s for s in (data.get("scopes") or [])] == new_scopes:
+                        entry["already"] += 1
+                        continue
+                    entry["entity_ops"].append({
+                        "uuid": m["uuid"], "data": data,
+                    })
+            origins_plan.append(entry)
+
+    # ---- write phase: two coarse commits (Soil facts, then Core entities)
+    fact_ops = [(e, op) for e in origins_plan for op in e["fact_ops"]]
+    entity_ops = [(e, op) for e in origins_plan for op in e["entity_ops"]]
+    if fact_ops:
+        with get_soil() as soil:
+            with soil.write_txn():
+                for entry, op in fact_ops:
+                    try:
+                        amend = handle_amend(
+                            AmendRequest(
+                                op="amend", target=op["uuid"], data=op["data"],
+                                metadata={**(op["metadata"] or {}),
+                                          "scopes": new_scopes},
+                                bypass_semantic_api=True,
+                            ),
+                            actor, soil=soil,
+                        )
+                        op["new_uuid"] = amend.get("uuid")
+                        entry["stamped"] += 1
+                    except Exception as exc:  # noqa: BLE001 — per-member isolation
+                        failures.append({"origin": entry["origin"],
+                                         "uuid": op["uuid"], "error": str(exc)})
+    if entity_ops:
+        with get_core() as core:
+            with core.write_txn():
+                for entry, op in entity_ops:
+                    try:
+                        handle_edit(
+                            EditRequest(
+                                op="edit", target=op["uuid"],
+                                set={**op["data"], "scopes": new_scopes},
+                                bypass_semantic_api=True,
+                            ),
+                            actor, core=core,
+                        )
+                        op["done"] = True
+                        entry["stamped"] += 1
+                    except Exception as exc:  # noqa: BLE001 — per-member isolation
+                        failures.append({"origin": entry["origin"],
+                                         "uuid": op["uuid"], "error": str(exc)})
+
+    # ---- attribution: one verb Action + ActionResult post-commit ---------
+    decided = [e for e in origins_plan if e["stamped"]]
+    summary = {
+        "origins": len(origins_plan),
+        "stamped": sum(e["stamped"] for e in origins_plan),
+        "already": sum(e["already"] for e in origins_plan),
+        "skipped_pinned": sum(e["skipped_pinned"] for e in origins_plan),
+        "failures": len(failures),
+    }
+    write_verb_audit(
+        "decide",
+        {
+            "origin_uuid": None if bulk else single_ref,
+            "origin_uuids": origin_refs if bulk else None,
+            "scope": scope_uuid, "unscoped": unscoped, "bulk": bulk,
+        },
+        summary,
+        started,
+        actor,
+        decision_actions=[
+            {"target": e["origin"], "scopes": new_scopes}
+            for e in decided
+        ],
+    )
+
+    if bulk:
+        results = [{
+            "origin": e["origin"], "kind": e["kind"], "stamped": e["stamped"],
+            "already": e["already"], "skipped_pinned": e["skipped_pinned"],
+        } for e in origins_plan]
+        return jsonify({
+            "scope": scope_uuid, "unscoped": unscoped, "summary": summary,
+            "results": results, "failures": failures,
+        })
+    # Single-origin response: per-member results, the shape the tree card
+    # confirm has always rendered.
+    entry = origins_plan[0] if origins_plan else {
+        "fact_ops": [], "entity_ops": [], "skips": []}
+    results = list(entry["skips"])
+    for op in entry["fact_ops"]:
+        if op.get("new_uuid"):
+            results.append({"uuid": op["uuid"], "kind": "fact",
+                            "new_uuid": op["new_uuid"]})
+    for op in entry["entity_ops"]:
+        if op.get("done"):
+            results.append({"uuid": op["uuid"], "kind": "entity"})
     return jsonify({
-        "origin": origin_ref, "scope": scope_uuid, "unscoped": unscoped,
+        "origin": single_ref, "scope": scope_uuid, "unscoped": unscoped,
         "results": results, "failures": failures,
     })
 
@@ -910,8 +1146,10 @@ def provenance_pin():
 def triage_eval():
     """Decision-model agreement tracker (console eval strip).
 
-    The operator's decisions are already recorded as operator amend Actions;
-    this endpoint joins the most recent decision per item (after the
+    The operator's decisions are recorded as operator Actions — per-item
+    amends and, since RFC-017, one compact ``decide`` Action per origin
+    (tree-granularity decisions; ``params.target`` is the origin uuid).
+    This endpoint joins the most recent decision per item (after the
     recommendations sidecar was generated) with the stored recommendation.
     Escalated items (no recommendation) and soft leans are excluded by
     construction; the eval set is the first `n` (default 100) distinct
@@ -955,7 +1193,7 @@ def triage_eval():
                INDEXED BY idx_item_realized
                WHERE _type = 'Action' AND superseded_by IS NULL
                  AND json_extract(data, '$.actor_type') = 'operator'
-                 AND json_extract(data, '$.operation') = 'amend'
+                 AND json_extract(data, '$.operation') IN ('amend', 'decide')
                  AND realized_at >= ?
                ORDER BY realized_at ASC""",
             (since,),

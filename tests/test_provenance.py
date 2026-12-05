@@ -293,7 +293,10 @@ def test_decide_files_whole_component_wholesale(client, auth_headers, core, tria
     assert res.status_code == 200
     body = res.get_json()
     assert body["failures"] == []
-    assert len(body["results"]) == 5  # the whole grafted component
+    # Phase 2: members already carrying the destination are counted (not in
+    # `results`) and skipped without churn — the glm-ocr doc is already
+    # [finances], so 4 stamps cover the other members of the component.
+    assert len(body["results"]) == 4
 
     with get_soil() as soil:
         for r in body["results"]:
@@ -301,6 +304,9 @@ def test_decide_files_whole_component_wholesale(client, auth_headers, core, tria
                 continue  # the artifact is asserted below via core
             fact = soil.get_fact((r.get("new_uuid") or r["uuid"]).removeprefix("soil_"))
             assert fact.metadata["scopes"] == [finances]
+        # the already-at-target doc: untouched, keeps its scopes
+        ocr_fact = soil.get_fact(ocr_uuid)
+        assert ocr_fact.metadata["scopes"] == [finances]
     # the artifact joined too
     artifacts = core._conn.execute(
         "SELECT data FROM entity WHERE type='Artifact' AND superseded_by IS NULL"
@@ -449,3 +455,237 @@ def test_pin_entity_artifact_excluded_and_skipped(client, auth_headers, core, tr
         "SELECT data FROM entity WHERE uuid = ?", (art_uuid,)
     ).fetchone()
     assert json.loads(row["data"]).get("scopes") == [triage_uuid]
+
+
+# ============================================================================
+# RFC-017 Phase 2: unified queue, §4.5 gate, entity origins, bulk decide
+# ============================================================================
+
+
+def _entity(core, entity_type: str, data: dict) -> str:
+    uuid = core.entity.create(entity_type=entity_type, data=data)
+    core._conn.commit()  # endpoints open their own connection
+    return uuid
+
+
+def test_queue_lists_triage_singles_and_uniform_trees(client, auth_headers, core, triage_uuid):
+    """The unified queue = decision-ready undecided origins: Triage-stamped
+    singles and uniform-Triage trees. `[]` is a decision (its content is
+    nothing) and decided uniform trees stay decided — neither queues."""
+    finances = _scope(core, "Finances")
+    single = _fact(core, "Email", {"subject": "lone triage mail"},
+                   {"scopes": [triage_uuid]})
+    _fact(core, "Email", {"subject": "decided mail"}, {"scopes": []})
+    tree_email = _fact(core, "Email", {"subject": "tree mail"},
+                       {"scopes": [triage_uuid]})
+    _fact(core, "File", {"filename": "tree.pdf"},
+          {"scopes": [triage_uuid], "derived_from": tree_email})
+    decided_tree = _fact(core, "Email", {"subject": "filed mail"},
+                         {"scopes": [triage_uuid]})
+    _artifact(core, "filed.pdf", [triage_uuid], None, decided_tree)
+    # file the last tree so it is uniform-DECIDED (operator decide verb)
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": decided_tree, "scope": finances})
+    assert res.status_code == 200
+    assert res.get_json()["failures"] == []
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    q = body["queue"]
+    q_origins = {(e["origins"][0]["uuid"] if e.get("origins") else e["uuid"])
+                 for e in q}
+    assert q_origins == {single, tree_email}
+    singles = [e for e in q if e["member_count"] == 1]
+    assert singles and singles[0]["kind"] == "emails"
+    assert singles[0]["undecided"] is True and singles[0]["deriving"] is False
+    tree_cards = [e for e in q if e["member_count"] == 2]
+    assert tree_cards and tree_cards[0]["verdict"] == "uniform"
+    assert body["counts"]["queue"] == 2
+    assert body["counts"]["queue_by_kind"]["emails"] == 2
+
+
+def test_deriving_gate_blocks_queue_and_manual_parks_ready(client, auth_headers, core, triage_uuid):
+    """§4.5: a non-parked Document without its Artifact successor is
+    derivation in flight — counted `deriving`, not queued. engine=manual is
+    the parked state whose review stage routes INTO the queue."""
+    _scope(core, "Finances")
+    f1 = _fact(core, "File", {"filename": "pending.pdf"}, {"scopes": [triage_uuid]})
+    _fact(core, "Document", {"label": "pending.pdf.docling.json"},
+          {"scopes": [triage_uuid], "derived_from": f1, "engine": "docling"})
+    f2 = _fact(core, "File", {"filename": "parked.pdf"}, {"scopes": [triage_uuid]})
+    _fact(core, "Document", {"label": "parked.pdf.manual.json"},
+          {"scopes": [triage_uuid], "derived_from": f2, "engine": "manual"})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    assert body["counts"]["deriving"] == 1
+    labels = {e["origins"][0]["label"] for e in body["queue"]}
+    assert "parked.pdf" in labels and "pending.pdf" not in labels
+
+
+def test_queue_pagination_and_kind_filter(client, auth_headers, core, triage_uuid):
+    """queue_limit/queue_offset page the tree cards (?queue_has_more);
+    ?kind= filters the queue while counts stay global; unknown kind 400s."""
+    for i in range(3):
+        _fact(core, "Email", {"subject": f"mail {i}"}, {"scopes": [triage_uuid]})
+    note = _fact(core, "Note", {"title": "a note"}, {"scopes": [triage_uuid]})
+
+    body = client.get("/api/v1/triage/provenance?queue_limit=2",
+                      headers=auth_headers).get_json()
+    assert len(body["queue"]) == 2
+    assert body["queue_has_more"] is True
+    assert body["counts"]["queue"] == 4
+
+    body2 = client.get("/api/v1/triage/provenance?queue_limit=2&queue_offset=2",
+                       headers=auth_headers).get_json()
+    assert len(body2["queue"]) == 2
+    assert body2["queue_has_more"] is False
+
+    body3 = client.get("/api/v1/triage/provenance?kind=authored",
+                       headers=auth_headers).get_json()
+    assert [e["origins"][0]["uuid"] for e in body3["queue"]] == [note]
+    assert body3["counts"]["queue"] == 4  # counts stay global
+
+    res = client.get("/api/v1/triage/provenance?kind=bogus",
+                     headers=auth_headers)
+    assert res.status_code == 400
+
+
+def test_bulk_decide_files_trees_and_entities(client, auth_headers, core, triage_uuid):
+    """origin_uuids decides many origins in one call — fact trees via
+    collect_tree, Task/Calendar entities entity-only; response carries
+    per-origin summaries; both-paths and cap validation errors."""
+    finances = _scope(core, "Finances")
+    f = _fact(core, "File", {"filename": "bulk.pdf"}, {"scopes": [triage_uuid]})
+    _artifact(core, "bulk.pdf", [triage_uuid], None, f)
+    task = _entity(core, "Task", {"title": "bulk task", "kind": "task",
+                                  "status": "confirmed",
+                                  "scopes": [triage_uuid]})
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuids": [f, task], "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert body["summary"]["stamped"] == 3   # File + Artifact + Task
+    by_origin = {r["origin"]: r for r in body["results"]}
+    assert by_origin[f]["stamped"] == 2      # File + Artifact
+    assert by_origin[task]["stamped"] == 1   # the task entity itself
+    assert by_origin[task]["kind"] == "tasks"
+
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (task,)).fetchone()
+    assert json.loads(row["data"]).get("scopes") == [finances]
+    art = core._conn.execute(
+        "SELECT data FROM entity WHERE type='Artifact' AND superseded_by IS NULL"
+    ).fetchone()
+    assert json.loads(art["data"]).get("scopes") == [finances]
+
+    # exactly one of origin_uuid / origin_uuids; cap at 200
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": f, "origin_uuids": [f]})
+    assert res.status_code == 400
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuids": ["x"] * 201, "scope": finances})
+    assert res.status_code == 400
+    # JWT-only (agent API key refuses)
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers={"X-API-Key": "k", "Content-Type": "application/json"},
+                      json={"origin_uuids": [f], "scope": finances})
+    assert res.status_code in (401, 403)
+
+
+def test_chat_decide_cascades_chat_level(client, auth_headers, core, triage_uuid):
+    """ConversationLog decide stamps chat-level: the entity plus its
+    wa_chat_jid messages (pinned ones hold). The queue lists the chat as
+    an entity origin card with its member count."""
+    finances = _scope(core, "Finances")
+    chat = "Test Chat"
+    log = _entity(core, "ConversationLog",
+                  {"title": chat, "chat": chat, "chat_type": "group",
+                   "scopes": [triage_uuid]})
+    m1 = _fact(core, "Message", {"body": "one"},
+               {"scopes": [triage_uuid], "wa_chat_jid": chat})
+    _fact(core, "Message", {"body": "two"},
+          {"scopes": [triage_uuid], "wa_chat_jid": chat})
+    _fact(core, "Message", {"body": "elsewhere"},
+          {"scopes": [triage_uuid], "wa_chat_jid": "Other"})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    cards = [e for e in body["queue"] if e.get("entity")]
+    assert len(cards) == 1
+    assert cards[0]["kind"] == "chats"
+    assert cards[0]["member_count"] == 2
+    assert cards[0]["uuid"].endswith(log)
+
+    # pin m1 — it holds its scope through the chat decision
+    res = client.post("/api/v1/triage/provenance/pin", headers=auth_headers,
+                      json={"uuid": m1, "pinned": True})
+    assert res.status_code == 200
+    pin_new = res.get_json()["results"][0]["new_uuid"]
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": log, "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    skipped = [r for r in body["results"] if r.get("skipped") == "pinned"]
+    assert len(skipped) == 1
+    assert sum(1 for r in body["results"] if r.get("kind") == "entity") == 1
+
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (log,)).fetchone()
+    assert json.loads(row["data"]).get("scopes") == [finances]
+    with get_soil() as soil:
+        m2 = soil.get_fact([r for r in body["results"]
+                            if r.get("kind") == "fact"][0]["new_uuid"])
+        assert m2.metadata["scopes"] == [finances]
+        held = soil.get_fact(pin_new)
+        assert held.metadata["scopes"] == [triage_uuid]
+        assert held.metadata["pinned"] is True
+
+
+def test_calendar_decide_stamps_entity_only(client, auth_headers, core, triage_uuid):
+    """Calendar decide stamps the entity; member events ride the RFC-014
+    ladder at read time — materialization stays the explicit backfill."""
+    finances = _scope(core, "Finances")
+    cal = _entity(core, "Calendar", {"title": "Test Cal",
+                                     "scopes": [triage_uuid]})
+    event = _entity(core, "Event", {"title": "Ev", "starts_at": "2026-01-01",
+                                    "scopes": [triage_uuid]})
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": cal, "scope": finances})
+    assert res.status_code == 200
+    assert res.get_json()["failures"] == []
+    cal_row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (cal,)).fetchone()
+    assert json.loads(cal_row["data"]).get("scopes") == [finances]
+    ev_row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (event,)).fetchone()
+    assert json.loads(ev_row["data"]).get("scopes") == [triage_uuid]
+
+
+def test_decide_logs_tree_granularity_action(client, auth_headers, core, triage_uuid):
+    """The decide verb attributes one compact Action per origin
+    (params.target = origin, params.metadata.scopes = decision) so the
+    eval decision log keys tree-granularity decisions."""
+    finances = _scope(core, "Finances")
+    f = _fact(core, "File", {"filename": "logged.pdf"}, {"scopes": [triage_uuid]})
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": f, "scope": finances})
+    assert res.status_code == 200
+    assert res.get_json()["failures"] == []
+    with get_soil() as soil:
+        rows = soil._get_connection().execute(
+            """SELECT data FROM item WHERE _type = 'Action'
+               AND superseded_by IS NULL
+               AND json_extract(data, '$.operation') = 'decide'"""
+        ).fetchall()
+    targets = [(json.loads(r["data"]).get("params") or {}).get("target")
+               for r in rows]
+    assert f in targets

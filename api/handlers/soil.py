@@ -16,6 +16,7 @@ Publishes SSE events for fact operations:
 import json
 import logging
 import re
+from contextlib import nullcontext
 
 from system.exceptions import PermissionDenied, ValidationError
 from system.soil import Fact, amend_fact, generate_soil_uuid, get_soil
@@ -248,7 +249,7 @@ def handle_add(request: AddRequest, actor: str) -> dict:
 
 
 @with_audit
-def handle_amend(request: AmendRequest, actor: str) -> dict:
+def handle_amend(request: AmendRequest, actor: str, *, soil=None) -> dict:
     """Handle amend verb - amend a fact by creating a superseding fact.
 
     Creates a new Fact with the corrected data and creates a `supersedes`
@@ -259,11 +260,19 @@ def handle_amend(request: AmendRequest, actor: str) -> dict:
     Args:
         request: Validated AmendRequest
         actor: Authenticated user/agent UUID
+        soil: open Soil store. Bulk verbs (e.g. the RFC-017 origin-scope
+            decide) pass the session they hold so every write commits
+            together — one session, one commit. Omitted (the default), a
+            fresh session is opened and committed here.
 
     Returns:
         dict with amended fact data
     """
-    with get_soil() as soil:
+    # Attribution (with_audit) writes its Action facts in a separate
+    # immediate-commit context regardless — the audit trail is best-effort
+    # and never rides the caller's state transaction.
+    soil_ctx = nullcontext(soil) if soil is not None else get_soil()
+    with soil_ctx as soil:
         # Strip prefix to get raw UUID
         target_id = uid.strip_prefix(request.target)
 

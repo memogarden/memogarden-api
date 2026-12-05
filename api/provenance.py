@@ -19,6 +19,14 @@ scope-bearing member must carry the same effective scope — Triage included,
 so a decided tree with a member still in Triage is a conflict. Members with
 no scopes at all don't vote but make an otherwise-uniform tree
 ``incomplete``. Conflicted/incomplete origins go back to Triage for review.
+
+The unified queue (RFC-017 Phase 2): decision-ready origins that are still
+undecided — uniform-Triage trees plus Triage-stamped singles — join
+entity origins (ConversationLog/Calendar/Task, no derivation, §4.5
+decision-ready at ingest). Undecided ≡ the Triage stamp (operator ruling:
+``[]`` is a decision whose content is nothing; scopeless is pre-policy
+legacy). The §4.5 gate blocks queue entry while a non-parked Document
+lacks its Artifact successor (derivation in flight).
 """
 
 import json
@@ -37,6 +45,24 @@ NON_CLASSIFICATION_TYPES = ("Action", "ActionResult")
 # Triage aliases: the builtin scope uuid is deployment-specific, so callers
 # pass it in and uniformity treats it as its own scope value.
 TRIAGE_MARK = "Triage"
+
+# Kind chips for the unified queue (RFC-017 Phase 2): view-only grouping of
+# origins. Chats/calendars/tasks are core-entity origins (no derivation —
+# decision-ready at ingest, §4.5); Notes and authored Artifacts are the
+# authored surfaces.
+ORIGIN_KINDS = {
+    "Email": "emails",
+    "File": "files",
+    "Document": "files",
+    "Message": "chats",
+    "Note": "authored",
+    "Artifact": "authored",
+    "ConversationLog": "chats",
+    "Calendar": "calendars",
+    "Task": "tasks",
+}
+# Core entity types that act as origins in the unified queue.
+ENTITY_ORIGIN_TYPES = ("ConversationLog", "Calendar", "Task")
 
 
 def _loads(value):
@@ -58,10 +84,11 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
     members: dict[str, dict] = {}
     derived_from: dict[str, str] = {}
     for row in soil_conn.execute(
-        f"""SELECT uuid, _type,
+        f"""SELECT uuid, _type, canonical_at, realized_at,
                    json_extract(metadata, '$.scopes') AS scopes,
                    json_extract(metadata, '$.derived_from') AS derived_from,
                    json_extract(metadata, '$.pinned') AS pinned,
+                   json_extract(metadata, '$.engine') AS engine,
                    COALESCE(json_extract(data, '$.title'),
                             json_extract(data, '$.filename'),
                             json_extract(data, '$.label'),
@@ -82,12 +109,16 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
             "label": (row["label"] or row["uuid"])[:70],
             "scopes": scopes,
             "pinned": bool(row["pinned"]),
+            # §4.5 gate: engine=manual marks a parked derivation (ready);
+            # any other engine on an unfinished chain is derivation in flight.
+            "engine": row["engine"],
+            "canonical_at": row["canonical_at"] or row["realized_at"],
         }
         if row["derived_from"]:
             derived_from[prefixed] = row["derived_from"]
     artifact_source: dict[str, dict] = {}
     for row in core_conn.execute(
-        "SELECT uuid, data FROM entity WHERE type = 'Artifact' "
+        "SELECT uuid, created_at, data FROM entity WHERE type = 'Artifact' "
         "AND superseded_by IS NULL"
     ):
         data = _loads(row["data"])
@@ -97,6 +128,8 @@ def _load_graph(soil_conn, core_conn) -> tuple[dict, defaultdict]:
             "label": (data.get("label") or row["uuid"])[:70],
             "scopes": [s for s in (data.get("scopes") or []) if s],
             "pinned": bool(data.get("pinned")),
+            "engine": None,
+            "canonical_at": row["created_at"],
         }
         source = data.get("source")
         if isinstance(source, dict):
@@ -178,10 +211,15 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         triage_uuid: plain uuid of the builtin Triage scope.
 
     Returns:
-        {"counts": {...}, "trees": [...]} — trees sorted
-        conflict → incomplete → uniform, each as
-        {verdict, scopes, origins, members, member_count} with per-member
+        {"counts": {...}, "trees": [...], "queue": [...], "entity_queue":
+        [...]} — trees sorted conflict → incomplete → uniform (undecided
+        uniform trees are routed to the queue instead), each as
+        {verdict, scopes, origins, members, member_count, kind, undecided,
+        deriving} with per-member
         {uuid, kind, type, label, scope, scopes, origin, parent, depth}.
+        The queue holds decision-ready undecided origins: 1-member singles
+        and uniform-Triage trees (newest first); entity_queue holds
+        Triage-stamped ConversationLog/Calendar/Task cards.
     """
     scope_labels = {}
     for row in core_conn.execute(
@@ -248,6 +286,7 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         }
 
     trees = []
+    queue_trees: list[dict] = []
     counts = {
         "components": len(components),
         "evaluated": 0,
@@ -256,7 +295,38 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         "incomplete": 0,
         "not_evaluable": 0,
         "origins_to_review": 0,
+        "queue": 0,
+        "deriving": 0,
+        "queue_by_kind": defaultdict(int),
     }
+
+    def is_deriving(component: set | list) -> bool:
+        """§4.5 decision-ready gate: derivation settled?
+
+        A non-parked Document fact without a live Artifact successor is
+        derivation in flight — its tree may still grow, so it is not
+        decision-ready yet. engine=manual is the parked state (the manual
+        review stage routes INTO the queue, §4.5); succeeded chains have
+        their Artifact. Spans don't gate (not scope-bearing, not members).
+        """
+        for c in component:
+            m = members[c]
+            if m["type"] != "Document" or m.get("engine") == "manual":
+                continue
+            if not any(members[x]["type"] == "Artifact"
+                       for x in children_of.get(c, ())):
+                return True
+        return False
+
+    def queue_by_kind(origin_type: str, n: int = 1):
+        kind = ORIGIN_KINDS.get(origin_type, "other")
+        counts["queue_by_kind"][kind] += n
+        return kind
+
+    # member_view closes over these; singles route before the BFS fills them.
+    depth_of: dict[str, int] = {}
+    best_parent: dict[str, str | None] = {}
+
     for component in components.values():
         if len(component) < 2:
             counts["not_evaluable"] += 1
@@ -291,8 +361,8 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         # Derivation chain: min hops from any origin, BFS downward from the
         # parentless members; best_parent records the parent that yields the
         # minimal depth (multi-parent members hang at their shortest chain).
-        depth_of: dict[str, int] = {}
-        best_parent: dict[str, str | None] = {}
+        depth_of = {}
+        best_parent = {}
         bfs = deque((o, None, 0) for o in origins)
         while bfs:
             node, par, hops = bfs.popleft()
@@ -303,7 +373,7 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             for child in children_of.get(node, ()):
                 bfs.append((child, node, hops + 1))
 
-        trees.append({
+        tree = {
             "verdict": verdict,
             "scopes": sorted(distinct),
             "origins": [member_view(o) for o in origins],
@@ -312,6 +382,104 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
                 key=lambda m: (not m["origin"], m["type"], m["label"]),
             ),
             "member_count": len(component),
+            "kind": ORIGIN_KINDS.get(members[origins[0]]["type"], "other")
+            if origins else "other",
+        }
+        # Undecided = no member carries a real (non-Triage) scope anywhere.
+        # A pinned member holding a real scope counts — the pin IS its own
+        # ruling. Only uniform trees can be undecided (conflicts have ≥2
+        # distinct scopes by construction; incompletes have unstamped
+        # members the decide verb would settle wholesale anyway — they stay
+        # in the review list).
+        undecided = not any(
+            s != triage_uuid
+            for c in component
+            for s in members[c]["scopes"]
+        )
+        tree["undecided"] = undecided
+        tree["deriving"] = is_deriving(component) if undecided else False
+        if undecided and verdict == "uniform":
+            if tree["deriving"]:
+                # §4.5 gate: derivation unsettled — counted, not queued.
+                counts["deriving"] += 1
+            else:
+                counts["queue"] += 1
+                counts["queue_by_kind"][tree["kind"]] += 1
+                queue_trees.append(tree)
+            continue
+        trees.append(tree)
+
+    # ---- singles pass: zero-edge members never form components ------------
+    # A fact with no inheritance edges is its own tree of one. Triage-
+    # stamped singles (undecided ≡ the Triage stamp: operator ruling —
+    # `[]` is a decision, scopeless is pre-policy legacy) route into the
+    # unified queue as 1-member cards; everything else stays uncounted, as
+    # before the queue existed. (Components are built over EDGED nodes, so
+    # this pass is where the old Facts-tab queue becomes tree-shaped.)
+    for uuid_, m in members.items():
+        if uuid_ in nodes:
+            continue
+        if effective_scope(uuid_) != TRIAGE_MARK:
+            continue
+        if is_deriving([uuid_]):
+            counts["deriving"] += 1
+            continue
+        kind = queue_by_kind(m["type"])
+        counts["queue"] += 1
+        queue_trees.append({
+            "verdict": "not_evaluable",
+            "kind": kind,
+            "scopes": [],
+            "origins": [member_view(uuid_)],
+            "members": [member_view(uuid_)],
+            "member_count": 1,
+            "undecided": True,
+            "deriving": False,
+            "canonical_at": m.get("canonical_at"),
+        })
+
+    # ---- entity origins (chats/calendars/tasks, RFC-017 Phase 2) ---------
+    # Not part of the fact universe (no derivation — decision-ready at
+    # ingest, §4.5); undecided ≡ the Triage stamp, same predicate as the
+    # facts tab. Chats report their member count via the v1 name-as-jid
+    # link (metadata.wa_chat_jid) so the decide confirm can size the
+    # chat-level cascade.
+    entity_queue: list[dict] = []
+    for row in core_conn.execute(
+        f"""SELECT uuid, type, created_at, data FROM entity
+            WHERE superseded_by IS NULL AND type IN (?, ?, ?)
+            AND EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je
+                        WHERE je.value = ?)""",
+        (*ENTITY_ORIGIN_TYPES, triage_uuid),
+    ):
+        data = _loads(row["data"])
+        label = (data.get("title") or data.get("name") or row["uuid"])[:70]
+        member_count = 0
+        if row["type"] == "ConversationLog":
+            chat_key = data.get("chat") or data.get("title")
+            if chat_key:
+                member_count = soil_conn.execute(
+                    """SELECT COUNT(*) AS n FROM item
+                       WHERE superseded_by IS NULL AND _type IN (?, ?)
+                       AND json_extract(metadata, '$.wa_chat_jid') = ?""",
+                    ("Message", "File", chat_key),
+                ).fetchone()["n"]
+        kind = queue_by_kind(row["type"])
+        counts["queue"] += 1
+        entity_queue.append({
+            "entity": True,
+            "verdict": "undecided",
+            "kind": kind,
+            "uuid": uid.add_core_prefix(row["uuid"]),
+            "type": row["type"],
+            "label": label,
+            "scopes": [TRIAGE_MARK],
+            "member_count": member_count,
+            "undecided": True,
+            "deriving": False,
+            "canonical_at": row["created_at"],
+            "origins": [],
+            "members": [],
         })
 
     order = {"conflict": 0, "incomplete": 1, "uniform": 2}
@@ -319,8 +487,19 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         order[t["verdict"]],
         (t["origins"] or [{"label": ""}])[0]["label"],
     ))
+    # Queue: entities first (largest blast radius), then tree cards newest
+    # first — fresh arrivals on top, matching the triage queue idiom.
+    entity_queue.sort(key=lambda e: (e["kind"], -(e.get("member_count") or 0)))
+    queue_trees.sort(
+        key=lambda t: t.get("canonical_at") or "", reverse=True)
+    counts["queue_by_kind"] = dict(counts["queue_by_kind"])
     counts["trees"] = len(trees)
-    return {"counts": counts, "trees": trees}
+    return {
+        "counts": counts,
+        "trees": trees,
+        "queue": queue_trees,
+        "entity_queue": entity_queue,
+    }
 
 
 def collect_tree(soil_conn, core_conn, origin_ref: str) -> list[dict]:

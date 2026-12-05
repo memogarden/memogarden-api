@@ -113,7 +113,9 @@ def with_audit(handler_func):
         Wrapped handler function with audit logging
     """
     @wraps(handler_func)
-    def wrapper(request, actor):
+    def wrapper(request, actor, **kwargs):
+        # kwargs forwarded: bulk verbs pass an open store (handle_amend(soil=)
+        # / handle_edit(core=)) so their writes ride one transaction.
         # Check if audit logging is bypassed (to prevent recursion)
         # Use getattr to safely check request model
         request_model = request if hasattr(request, 'model_dump') else None
@@ -121,7 +123,7 @@ def with_audit(handler_func):
 
         if bypass_audit:
             # Audit disabled for this request - call handler directly
-            return handler_func(request, actor)
+            return handler_func(request, actor, **kwargs)
 
         action_uuid = None
         operation = None
@@ -165,7 +167,7 @@ def with_audit(handler_func):
 
         try:
             # Call the actual handler
-            result = handler_func(request, actor)
+            result = handler_func(request, actor, **kwargs)
 
             # Create ActionResult fact (success) - separate context
             duration_ms = int((time.time() - start_time) * 1000)
@@ -285,6 +287,114 @@ def with_audit(handler_func):
             raise
 
     return wrapper
+
+
+def write_verb_audit(operation: str, params: dict, result, started: float,
+                     actor: str, error: Exception | None = None, *,
+                     decision_actions: list | None = None) -> str | None:
+    """Post-commit attribution for verbs that hold an open write txn (RFC-010).
+
+    ``with_audit`` writes its Action facts from a SECOND connection so other
+    agents see "in progress" — which contends with an open write
+    transaction (WAL: single writer), so a verb that holds one transaction
+    across many member writes (the RFC-017 bulk origin-scope decide) sets
+    ``bypass_semantic_api`` on its member writes and attributes the whole
+    call ONCE, here, after the commit. Same fact shapes as the wrapper.
+
+    ``decision_actions``: optional compact per-target records,
+    ``{"target": uuid, "scopes": [...]}`` — each becomes one Action with
+    ``params.target``-shaped params (the triage_eval decision-log query
+    keys on exactly that shape), so decisions land in the eval log at
+    their natural granularity without per-member amend noise.
+
+    Returns the Action uuid, or None when attribution itself failed (the
+    caller's real outcome matters more — log and carry on).
+    """
+    try:
+        action_uuid = generate_soil_uuid()
+        now = isodatetime.now()
+        action_item = Fact(
+            uuid=action_uuid,
+            _type="Action",
+            realized_at=now,
+            canonical_at=now,
+            data={
+                "actor": actor,
+                "actor_type": _current_actor_type(),
+                "operation": operation,
+                "params": params,
+                "context": None,
+                "request_id": uid.generate_uuid(),
+                "parent_action": None,
+            },
+        )
+        duration_ms = int((time.time() - started) * 1000)
+        actionresult_uuid = generate_soil_uuid()
+        actionresult_item = Fact(
+            uuid=actionresult_uuid,
+            _type="ActionResult",
+            realized_at=isodatetime.now(),
+            canonical_at=isodatetime.now(),
+            data={
+                "result": result if _is_json_serializable(result) else None,
+                "error": {
+                    "code": _get_error_code(error),
+                    "message": str(error),
+                    "details": _extract_error_details(error),
+                } if error else None,
+                "result_summary": _generate_result_summary(
+                    operation, result, success=not error, error=error),
+                "duration_ms": duration_ms,
+                "status": "error" if error else "success",
+            },
+        )
+
+        def _write(soil):
+            soil.create_fact(action_item)
+            for da in decision_actions or []:
+                soil.create_fact(Fact(
+                    uuid=generate_soil_uuid(),
+                    _type="Action",
+                    realized_at=now,
+                    canonical_at=now,
+                    data={
+                        "actor": actor,
+                        "actor_type": _current_actor_type(),
+                        "operation": operation,
+                        "params": {
+                            "target": da["target"],
+                            "metadata": {"scopes": da["scopes"]},
+                        },
+                        "context": None,
+                        "request_id": action_item.data["request_id"],
+                        "parent_action": action_uuid,
+                    },
+                ))
+            soil.create_fact(actionresult_item)
+            relation = SystemRelation(
+                uuid=generate_soil_uuid(),
+                kind="result_of",
+                source=actionresult_uuid,
+                source_type="item",
+                target=action_uuid,
+                target_type="item",
+                created_at=current_day(),
+                evidence={
+                    "source": "system_inferred",
+                    "method": "audit_logging",
+                },
+            )
+            soil.create_relation(relation)
+
+        _write_audit_with_retry(_write)
+        return action_uuid
+    except Exception:  # noqa: BLE001 — attribution is best-effort
+        import logging
+        logging.getLogger(__name__).exception(
+            "write_verb_audit failed for operation=%s (attribution lost)",
+            operation,
+        )
+        return None
 
 
 # ============================================================================

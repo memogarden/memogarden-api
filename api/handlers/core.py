@@ -21,6 +21,7 @@ import base64
 import json
 import logging
 import sqlite3
+from contextlib import nullcontext
 
 from system.core import get_core
 from system.exceptions import PermissionDenied, ResourceNotFound, ValidationError
@@ -287,7 +288,7 @@ def handle_get(request: GetRequest, actor: str) -> dict:
 
 
 @with_audit
-def handle_edit(request: EditRequest, actor: str) -> dict:
+def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
     """Handle edit verb - edit entity with set/unset semantics.
 
     Session 1: For baseline types, edits update the entity.data JSON field.
@@ -301,13 +302,21 @@ def handle_edit(request: EditRequest, actor: str) -> dict:
     Args:
         request: Validated EditRequest
         actor: Authenticated user/agent UUID
+        core: open Core store. Bulk verbs (e.g. the RFC-017 origin-scope
+            decide) pass the session they hold so every edit commits
+            together — one session, one commit. Omitted (the default), a
+            fresh session is opened and committed here.
 
     Returns:
         dict with updated entity data
     """
     entity_id = uid.strip_prefix(request.target)
 
-    with get_core() as core:
+    # Attribution (with_audit) writes its Action facts in a separate
+    # immediate-commit context regardless — the audit trail is best-effort
+    # and never rides the caller's state transaction.
+    core_ctx = nullcontext(core) if core is not None else get_core()
+    with core_ctx as core:
         with core.write_txn():
             # RFC-010 INV-1: identity guard BEFORE lookup — Agent uuids are
             # stored core_-prefixed, so the stripped lookup below would 404
