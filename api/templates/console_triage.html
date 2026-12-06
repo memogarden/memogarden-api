@@ -1053,11 +1053,18 @@ function renderProvenance() {
         (PROV_NOTE ? `<div class="mt-1 text-gray-500 dark:text-gray-400">${esc(PROV_NOTE)}</div>` : '');
     renderProvKinds();
     // Queue first (the working surface), conflicts/incompletes after.
+    // Selection survives the re-render (in-place rule): re-check by uuid.
+    const checkedUuids = new Set(Array.from(
+        document.querySelectorAll('#provPanel input[type="checkbox"]:checked'))
+        .map(cb => cb.dataset.uuid));
     const conflicts = (PROV.trees || []).filter(t => t.verdict !== 'uniform');
     const queue = PROV.queue || [];
     const cards = queue.map(t => t.entity ? renderProvEntityCard(t) : renderProvTree(t, true)).join('')
         + conflicts.map(t => renderProvTree(t, false)).join('');
-    document.getElementById('provList').innerHTML = cards
+    document.getElementById('provList').innerHTML = cards;
+    document.querySelectorAll('#provPanel input[type="checkbox"]').forEach(cb => {
+        if (checkedUuids.has(cb.dataset.uuid)) cb.checked = true;
+    });
         ? cards
         : '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-4 text-sm text-green-700 dark:text-green-400">Queue empty — every decision-ready origin is filed. Conflicts and incompletes would appear here.</div>';
     const more = document.getElementById('provLoadMore');
@@ -1360,6 +1367,10 @@ document.getElementById('provReclassifyAll').addEventListener('click', function(
     if (!origins.length) { showError('Nothing to reclassify'); return; }
     if (!confirm(`Send ${origins.length} tree origin(s) back to Triage for review?\nExisting scopes stay until you re-file each tree.`)) return;
     reclassifyOrigins(origins, this);
+});
+
+document.getElementById('provLoadMore').addEventListener('click', function() {
+    loadMoreProvenance(this);
 });
 
 function setTab(name) {
