@@ -1377,8 +1377,12 @@ function setTab(name) {
     if (name === 'provenance' && !provLoaded) { loadProvenance(); }  // sets provLoaded after the ?kind= deep-link read
     updateSelectAll();
     // the tab survives force-refresh via ?tab= — a bare /console/triage
-    // always opens Facts (operator: no last-visited cookie semantics)
-    history.replaceState(null, '', name === 'facts' ? '/console/triage' : `/console/triage?tab=${name}`);
+    // always opens Facts (operator: no last-visited cookie semantics).
+    // A provenance kind chip in the URL is state too — keep it so refresh
+    // re-lands on the same filtered queue.
+    history.replaceState(null, '', name === 'facts' ? '/console/triage'
+        : name === 'provenance' && PROV_KIND ? `/console/triage?tab=provenance&kind=${PROV_KIND}`
+        : `/console/triage?tab=${name}`);
 }
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', function() {
     setTab(this.dataset.tab);
