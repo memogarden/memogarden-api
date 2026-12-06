@@ -689,3 +689,85 @@ def test_decide_logs_tree_granularity_action(client, auth_headers, core, triage_
     targets = [(json.loads(r["data"]).get("params") or {}).get("target")
                for r in rows]
     assert f in targets
+
+
+def test_deriving_gate_blocks_single_document(client, auth_headers, core, triage_uuid):
+    """§4.5 on the singles pass: a zero-edge Triage Document still deriving
+    (engine != manual, no Artifact successor) counts `deriving`, not queue;
+    a parked (engine=manual) single routes in."""
+    _scope(core, "Finances")
+    _fact(core, "Document", {"label": "solo.docling.json"},
+          {"scopes": [triage_uuid], "engine": "docling"})
+    parked = _fact(core, "Document", {"label": "solo.manual.json"},
+                   {"scopes": [triage_uuid], "engine": "manual"})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    assert body["counts"]["deriving"] == 1
+    labels = {e["origins"][0]["label"] for e in body["queue"]}
+    assert "solo.manual.json" in labels and "solo.docling.json" not in labels
+    # queue cards carry canonical_at so the newest-first sort is real
+    assert all(e.get("canonical_at") for e in body["queue"])
+
+
+def test_bulk_duplicate_refs_dedupe(client, auth_headers, core, triage_uuid):
+    """A member reachable from two selected origins (here: the same ref
+    listed twice) is claimed once — no spurious superseded-guard failure,
+    stamped sums stay honest (review P1-1)."""
+    finances = _scope(core, "Finances")
+    f = _fact(core, "File", {"filename": "dupe.pdf"}, {"scopes": [triage_uuid]})
+    _artifact(core, "dupe.pdf", [triage_uuid], None, f)
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuids": [f, f], "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert body["summary"]["stamped"] == 2   # File + Artifact, once
+    # the first ref claims both stamps; the duplicate claims none
+    assert [r["stamped"] for r in body["results"]] == [2, 0]
+
+
+def test_entity_with_real_scope_not_queued(client, auth_headers, core, triage_uuid):
+    """The undecided predicate is symmetric: an entity carrying a real
+    scope alongside Triage is decided, exactly like the facts side."""
+    _entity(core, "Task", {"title": "mixed task", "kind": "task",
+                           "status": "confirmed",
+                           "scopes": [triage_uuid, "c66d7bc4-3c7c-4b3e-8988-33ea890273bb"]})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    assert [e for e in body["queue"] if e.get("entity")] == []
+
+
+def test_single_unknown_origin_is_400(client, auth_headers, core, triage_uuid):
+    """Single decide on a non-member ref stays a validation error (the
+    bulk path reports it as a per-origin failure instead)."""
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": "soil_00000000-0000-4000-8000-000000000000",
+                            "unscoped": True})
+    assert res.status_code == 400
+
+
+def test_pinned_entity_origin_skipped(client, auth_headers, core, triage_uuid):
+    """§4.4 on entity origins: a pinned chat holds its own scope — the
+    decide skips the whole origin (entity + cascade), stamps nothing."""
+    finances = _scope(core, "Finances")
+    chat = "Pinned Chat"
+    log = _entity(core, "ConversationLog",
+                  {"title": chat, "chat": chat, "chat_type": "group",
+                   "scopes": [triage_uuid], "pinned": True})
+    _fact(core, "Message", {"body": "held"},
+          {"scopes": [triage_uuid], "wa_chat_jid": chat})
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": log, "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert body["summary"]["stamped"] == 0
+    assert body["summary"]["skipped_pinned"] == 1
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (log,)).fetchone()
+    assert json.loads(row["data"]).get("scopes") == [triage_uuid]

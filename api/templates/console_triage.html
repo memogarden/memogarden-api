@@ -1313,6 +1313,10 @@ async function provBulkDecide(btn, unscoped) {
     const checked = Array.from(document.querySelectorAll('#provPanel input[type="checkbox"]:checked'));
     if (!checked.length) { showError('Select at least one origin'); return; }
     const origins = checked.map(cb => cb.dataset.uuid).filter(Boolean);
+    if (origins.length > 200) {
+        showError(`Bulk decide is capped at 200 origins per call — ${origins.length} selected. Deselect some or file in batches.`);
+        return;
+    }
     const sc = unscoped ? null : (OVERVIEW ? OVERVIEW.scopes : []).find(s => s.uuid === destScopeUuid());
     const scopeLabel = unscoped ? 'Public (unscoped)'
         : sc ? ((typeof sc.data === 'string' ? JSON.parse(sc.data).label : (sc.data || {}).label) || sc.label || 'scope')
@@ -1339,6 +1343,10 @@ async function provBulkDecide(btn, unscoped) {
         if (failures.length) note += ` · ${failures.length} failed`;
         PROV_NOTE = note;
         renderProvenance();
+        // the bulk bar is sticky chrome OUTSIDE the re-rendered list — the
+        // success path must re-arm it too, or the next selection hits a
+        // dead Apply until F5
+        btn.disabled = false;
     } catch (error) {
         showError('Bulk decide failed: ' + error.message);
         btn.disabled = false;

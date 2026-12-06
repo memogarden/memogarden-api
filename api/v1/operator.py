@@ -812,11 +812,15 @@ def provenance_decide():
     all entity edits another — Soil and Core are separate stores, so the
     seam is two coarse commits, not one per member. Members already
     carrying the destination scopes are counted (``already``) and skipped,
-    so a retried call is cheap and the response honest. Per-member audit
-    is bypassed because ``with_audit`` writes from a second connection and
-    would contend with the open write transaction; the verb is attributed
-    once, post-commit, with one compact decision Action per origin (the
-    triage_eval decision log keys that shape).
+    so a retried call is cheap and the response honest; a member reachable
+    from two selected origins is claimed by the first and skipped by the
+    rest (no double amend, no spurious failure). The plan phase resolves
+    every origin against ONE graph load, so bulk cost is a single ~2.5s
+    resolve plus the writes. Per-member audit is bypassed because
+    ``with_audit`` writes from a second connection and would contend with
+    the open write transaction; the verb is attributed once, post-commit,
+    with one compact decision Action per origin (the triage_eval decision
+    log keys that shape).
     """
     _authenticate_jwt()
 
@@ -874,31 +878,64 @@ def provenance_decide():
     # ---- plan phase (read-only): resolve every origin's members ----------
     # Read everything before any write so intra-call amends can't supersede
     # a ref we haven't planned yet (no resolve_live dance), and so the
-    # write transactions stay pure write bursts.
+    # write transactions stay pure write bursts. NOTE: planned data/metadata
+    # snapshots are written wholesale (set={**data, scopes}) — a concurrent
+    # writer between plan and write would be overwritten; acceptable on a
+    # single-operator surface, and decide is idempotent on retry.
     origins_plan: list[dict] = []
     failures: list[dict] = []
+    # Cross-origin dedupe (review P1-1): one bulk can reach the same live
+    # member from two origins (a chat entity card + a tree containing one
+    # of its messages, a queue card + a conflict card, a duplicated ref).
+    # The first origin claims the member; later ones skip it silently —
+    # the stamp lands under the claimant, so the stamped sums stay honest
+    # and the strict superseded guard never sees a double amend.
+    seen_members: set[str] = set()
     with get_soil() as soil, get_core() as core:
         soil_conn, core_conn = soil._get_connection(), core._conn
+        # Classify first (entity origins via core point lookups), then ONE
+        # full-corpus graph load for ALL fact origins — collect_tree per
+        # origin is ~2s each and a 100-origin bulk blew the 30s worker
+        # timeout (code-review P0, 2026-12-07).
+        entity_rows: dict[str, object] = {}
+        fact_refs: list[str] = []
         for ref in origin_refs:
-            entry = {"origin": ref, "kind": "tree", "stamped": 0,
-                     "already": 0, "skipped_pinned": 0,
-                     "fact_ops": [], "entity_ops": [], "skips": []}
-            entity_row = core_conn.execute(
+            row = core_conn.execute(
                 "SELECT uuid, type, data FROM entity "
                 "WHERE uuid IN (?, ?) AND superseded_by IS NULL",
                 (uid.strip_prefix(ref), uid.add_core_prefix(uid.strip_prefix(ref))),
             ).fetchone()
-            if (entity_row is not None
-                    and entity_row["type"] in provenance.ENTITY_ORIGIN_TYPES):
+            if row is not None and row["type"] in provenance.ENTITY_ORIGIN_TYPES:
+                entity_rows[ref] = row
+            else:
+                fact_refs.append(ref)
+        tree_members = (provenance.collect_trees(soil_conn, core_conn, fact_refs)
+                        if fact_refs else {})
+        for ref in origin_refs:
+            entry = {"origin": ref, "kind": "tree", "stamped": 0,
+                     "already": 0, "skipped_pinned": 0,
+                     "fact_ops": [], "entity_ops": [], "skips": []}
+            if ref in entity_rows:
                 # Entity origin (Phase 2): chat-level / entity-only stamping.
+                entity_row = entity_rows[ref]
                 data = _as_dict(entity_row["data"])
                 entry["kind"] = provenance.ORIGIN_KINDS.get(
                     entity_row["type"], "other")
+                canonical = uid.add_core_prefix(uid.strip_prefix(ref))
+                if data.get("pinned"):
+                    # §4.4 on the origin itself: a pinned entity holds its
+                    # own scope — the decision would stamp it, so the whole
+                    # origin (entity + cascade) is skipped.
+                    entry["skips"].append({"uuid": canonical, "skipped": "pinned"})
+                    entry["skipped_pinned"] += 1
+                    origins_plan.append(entry)
+                    continue
                 if [s for s in (data.get("scopes") or [])] == new_scopes:
                     entry["already"] += 1
-                else:
+                elif canonical not in seen_members:
+                    seen_members.add(canonical)
                     entry["entity_ops"].append({
-                        "uuid": uid.add_core_prefix(uid.strip_prefix(ref)),
+                        "uuid": canonical,
                         "data": data,
                     })
                 if entity_row["type"] == "ConversationLog":
@@ -916,9 +953,12 @@ def provenance_decide():
                                 entry["skips"].append({
                                     "uuid": mrow["uuid"], "skipped": "pinned"})
                                 entry["skipped_pinned"] += 1
+                            elif mrow["uuid"] in seen_members:
+                                continue  # claimed by another origin
                             elif [s for s in (meta.get("scopes") or [])] == new_scopes:
                                 entry["already"] += 1
                             else:
+                                seen_members.add(mrow["uuid"])
                                 entry["fact_ops"].append({
                                     "uuid": mrow["uuid"],
                                     "data": _as_dict(mrow["data"]),
@@ -926,9 +966,12 @@ def provenance_decide():
                                 })
                 origins_plan.append(entry)
                 continue
-            try:
-                members = provenance.collect_tree(soil_conn, core_conn, ref)
-            except KeyError:
+            members = tree_members.get(ref)
+            if members is None:
+                if not bulk:
+                    raise ValidationError(
+                        f"unknown origin: {ref!r}", {"origin_uuid": ref}
+                    ) from None
                 failures.append({"origin": ref, "error": "unknown origin"})
                 continue
             for m in members:
@@ -954,6 +997,9 @@ def provenance_decide():
                     if [s for s in (meta.get("scopes") or [])] == new_scopes:
                         entry["already"] += 1
                         continue
+                    if m["uuid"] in seen_members:
+                        continue  # claimed by another origin
+                    seen_members.add(m["uuid"])
                     entry["fact_ops"].append({
                         "uuid": m["uuid"], "data": _as_dict(row["data"]),
                         "metadata": meta,
@@ -972,6 +1018,9 @@ def provenance_decide():
                     if [s for s in (data.get("scopes") or [])] == new_scopes:
                         entry["already"] += 1
                         continue
+                    if m["uuid"] in seen_members:
+                        continue  # claimed by another origin
+                    seen_members.add(m["uuid"])
                     entry["entity_ops"].append({
                         "uuid": m["uuid"], "data": data,
                     })
@@ -1053,7 +1102,8 @@ def provenance_decide():
             "results": results, "failures": failures,
         })
     # Single-origin response: per-member results, the shape the tree card
-    # confirm has always rendered.
+    # confirm has always rendered. `summary` is additive (Phase 2): it
+    # surfaces already/skipped-pinned counts so retries stay honest.
     entry = origins_plan[0] if origins_plan else {
         "fact_ops": [], "entity_ops": [], "skips": []}
     results = list(entry["skips"])
@@ -1066,6 +1116,7 @@ def provenance_decide():
             results.append({"uuid": op["uuid"], "kind": "entity"})
     return jsonify({
         "origin": single_ref, "scope": scope_uuid, "unscoped": unscoped,
+        "summary": summary,
         "results": results, "failures": failures,
     })
 

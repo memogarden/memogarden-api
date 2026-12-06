@@ -384,6 +384,13 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "member_count": len(component),
             "kind": ORIGIN_KINDS.get(members[origins[0]]["type"], "other")
             if origins else "other",
+            # queue ordering: newest member activity first (singles carry
+            # their own; component trees would otherwise tie at "" and
+            # fall into arbitrary union-find order)
+            "canonical_at": max(
+                (members[c].get("canonical_at") or "" for c in component),
+                default="",
+            ),
         }
         # Undecided = no member carries a real (non-Triage) scope anywhere.
         # A pinned member holding a real scope counts — the pin IS its own
@@ -449,8 +456,10 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         f"""SELECT uuid, type, created_at, data FROM entity
             WHERE superseded_by IS NULL AND type IN (?, ?, ?)
             AND EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je
-                        WHERE je.value = ?)""",
-        (*ENTITY_ORIGIN_TYPES, triage_uuid),
+                        WHERE je.value = ?)
+            AND NOT EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je2
+                            WHERE je2.value <> ?)""",
+        (*ENTITY_ORIGIN_TYPES, triage_uuid, triage_uuid),
     ):
         data = _loads(row["data"])
         label = (data.get("title") or data.get("name") or row["uuid"])[:70]
@@ -510,9 +519,9 @@ def collect_tree(soil_conn, core_conn, origin_ref: str) -> list[dict]:
     BOTH directions from the origin over the inheritance edges and returns
     every live member of the component. The remediation dispatcher matches
     process artifacts on metadata.lane, not scopes, so lane messages stamp
-    like any other member without leaving its lane. ~2s: shares the
+    like any other member without leaving the lane. ~2s: shares the
     full-corpus graph load with the audit (rung-1 caching is the later
-    optimization).
+    optimization). Batch callers: use collect_trees instead.
     """
     members, parent_of = _load_graph(soil_conn, core_conn)
 
@@ -544,3 +553,47 @@ def collect_tree(soil_conn, core_conn, origin_ref: str) -> list[dict]:
         })
         stack.extend(neighbors.get(node, ()))
     return found
+
+
+def collect_trees(soil_conn, core_conn, refs: list[str]) -> dict[str, list[dict] | None]:
+    """Collect whole components for many origins in ONE graph load.
+
+    The decide verb's plan phase must not call collect_tree per origin —
+    each is a ~2s full-corpus walk, so a 100-origin bulk blew the 30s
+    worker timeout (code-review P0, 2026-12-07). One _load_graph, then a
+    per-ref component walk over the shared edges; a ref outside the
+    universe maps to None (the caller reports the failure) instead of
+    raising, so one stale ref can't kill the batch.
+    """
+    members, parent_of = _load_graph(soil_conn, core_conn)
+    neighbors: defaultdict[str, set[str]] = defaultdict(set)
+    for child, parents in parent_of.items():
+        for par in parents:
+            neighbors[child].add(par)
+            neighbors[par].add(child)
+
+    out: dict[str, list[dict] | None] = {}
+    for ref in refs:
+        origin = uid.add_soil_prefix(uid.strip_prefix(ref))
+        if origin not in members:
+            out[ref] = None
+            continue
+        found: list[dict] = []
+        seen: set[str] = set()
+        stack = [origin]
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            m = members[node]
+            found.append({
+                "uuid": node,
+                "kind": m["kind"],
+                "type": m["type"],
+                "label": m["label"],
+                "pinned": m.get("pinned", False),
+            })
+            stack.extend(neighbors.get(node, ()))
+        out[ref] = found
+    return out
