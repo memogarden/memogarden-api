@@ -996,7 +996,9 @@ async function loadMoreProvenance(btn) {
         const params = new URLSearchParams({ queue_limit: String(PROV_PAGE), queue_offset: String(nextOffset) });
         if (PROV_KIND) params.set('kind', PROV_KIND);
         const res = await api('/api/v1/triage/provenance?' + params.toString());
-        PROV.queue.push(...(res.queue || []));
+        // the server prepends the whole entity list to every page — only
+        // the new tree cards belong in the accumulated client list
+        PROV.queue.push(...(res.queue || []).filter(e => !e.entity));
         PROV.queue_has_more = res.queue_has_more;
         PROV.counts = res.counts;
         renderProvenance();
