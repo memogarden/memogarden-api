@@ -244,3 +244,88 @@ class TestSpansEndpointSurface:
         # hook's doing; strip it by asking for a set that was never touched:
         body = client.get(f"/api/v1/artifacts/{uuid}/spans", headers=auth_headers).get_json()
         assert body["status"] in ("pending", "none")  # both are honest answers
+
+
+class TestSweep:
+    """The §15.7 step-4 catch-up sweep (issue #24): backfills 'none' (the
+    drain-created gap — in-process producers bypass the /mg hook) and
+    retries 'pending' (a failed sync), reusing sync_spans verbatim."""
+
+    @staticmethod
+    def _set_status(uuid, state):
+        """Force one artifact's span status for seeding ('none' = row gone)."""
+        from system.core import get_core
+
+        plain = uuid.removeprefix("core_")
+        with get_core() as core:
+            if state == "none":
+                core._conn.execute(
+                    "DELETE FROM artifact_span_status WHERE artifact_uuid = ?", (plain,))
+            else:
+                core._conn.execute(
+                    "UPDATE artifact_span_status SET status = ? WHERE artifact_uuid = ?",
+                    (state, plain))
+            core._conn.commit()
+
+    @staticmethod
+    def _status(uuid):
+        from system.core import get_core
+
+        version = artifact_spans.content_version_of(CONTENT)
+        with get_core() as core:
+            return artifact_spans.status_for(core._conn, uuid, version)
+
+    def test_sweep_backfills_none_and_pending(self, client, auth_headers, monkeypatch):
+        _patch_ok_handler(monkeypatch)
+        uuids = [_create_artifact(client, auth_headers).get_json()["result"]["uuid"]
+                 for _ in range(3)]
+        # seed the three states the sweep exists for:
+        self._set_status(uuids[0], "ok")       # healthy — must be skipped
+        self._set_status(uuids[1], "pending")  # parked sync — must be retried
+        self._set_status(uuids[2], "none")     # drain-created gap — must be backfilled
+
+        counts = artifact_spans.run_sweep()
+
+        assert counts["scanned"] == 3
+        assert counts["skipped"] == 1
+        assert counts["ok"] == 2
+        assert counts["pending"] == 0
+        assert counts["processed"] == 2
+        assert [self._status(u) for u in uuids] == ["ok", "ok", "ok"]
+
+    def test_sweep_handler_down_leaves_pending(self, client, auth_headers, monkeypatch):
+        def dead(artifact_uuid, content, doc_class=None):
+            raise ConnectionRefusedError("handler socket absent")
+
+        monkeypatch.setattr(artifact_spans, "_call_handler", dead)
+        uuids = [_create_artifact(client, auth_headers).get_json()["result"]["uuid"]
+                 for _ in range(2)]
+
+        counts = artifact_spans.run_sweep()
+
+        assert counts["pending"] == 2
+        assert counts["ok"] == 0
+        assert counts["processed"] == 2
+        assert [self._status(u) for u in uuids] == ["pending", "pending"]
+
+    def test_sweep_limit_processes_at_most_n(self, client, auth_headers, monkeypatch):
+        _patch_ok_handler(monkeypatch)
+        # seed two 'none' rows the sweep must want to process
+        for _ in range(2):
+            uuid = _create_artifact(client, auth_headers).get_json()["result"]["uuid"]
+            self._set_status(uuid, "none")
+
+        counts = artifact_spans.run_sweep(limit=1)
+
+        assert counts["processed"] == 1
+        assert counts["ok"] == 1
+
+    def test_sweep_budget_zero_processes_nothing(self, client, auth_headers, monkeypatch):
+        _patch_ok_handler(monkeypatch)
+        uuid = _create_artifact(client, auth_headers).get_json()["result"]["uuid"]
+        self._set_status(uuid, "none")
+
+        counts = artifact_spans.run_sweep(budget_s=0)
+
+        assert counts["processed"] == 0
+        assert self._status(uuid) == "none"  # untouched — next tick resumes

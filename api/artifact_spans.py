@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import socket
+import time
 
 from system.core import get_core
 from utils import isodatetime
@@ -254,3 +255,59 @@ def spans_for(conn, artifact_uuid: str, content_version: str) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def run_sweep(limit: int = 0, budget_s: float = 300.0, log=None) -> dict:
+    """§15.7 step-4 catch-up: backfill span sets for live artifacts whose
+    current content version has no 'ok' set — never-chunked ('none') or
+    parked ('pending'). In-process producers (the docling drain) bypass the
+    /mg hook, and a failed sync has no retry: this sweep is both.
+
+    Reuses sync_spans verbatim, so it inherits its idempotency (INSERT OR
+    REPLACE keyed on content version, content-addressed fragments) — ticks
+    overlap safely with the /mg hook and restarts resume. Synchronous by
+    design: the /mg write path never depends on the sweep, so the tick may
+    take its time within `budget_s`. Returns a counts dict, never raises.
+    """
+    say = log if log is not None else (lambda msg: logger.info("%s", msg))
+    started = time.monotonic()
+    counts = {
+        "scanned": 0,
+        "ok": 0,
+        "pending": 0,
+        "skipped": 0,
+        "no_content": 0,
+        "processed": 0,
+        "elapsed_s": 0.0,
+    }
+    with get_core() as core:
+        rows = core._conn.execute(
+            "SELECT uuid, data FROM entity WHERE type = 'Artifact' AND superseded_by IS NULL "
+            "ORDER BY created_at ASC"
+        ).fetchall()
+    counts["scanned"] = len(rows)
+    for row in rows:
+        if limit and counts["processed"] >= limit:
+            break
+        uuid = row["uuid"]
+        data = json.loads(row["data"]) if row["data"] else {}
+        content = data.get("content") or ""
+        if not content:
+            counts["no_content"] += 1
+            continue
+        version = content_version_of(content)
+        with get_core() as core:
+            status = status_for(core._conn, uuid, version)
+        if status == "ok":
+            counts["skipped"] += 1
+            continue
+        if time.monotonic() - started >= budget_s:
+            say(f"budget exhausted after {counts['processed']} processed; resuming next tick")
+            break
+        result = sync_spans(uuid, content, doc_class=data.get("doc_class"))
+        counts["processed"] += 1
+        counts[result] += 1
+        if counts["processed"] % 25 == 0:
+            say(f"  … processed {counts['processed']} (ok={counts['ok']} pending={counts['pending']})")
+    counts["elapsed_s"] = round(time.monotonic() - started, 3)
+    return counts

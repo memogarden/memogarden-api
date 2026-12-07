@@ -1,0 +1,12 @@
+[Unit]
+Description=MemoGarden span sweep — backfill §15 span sets for artifacts missing them
+
+[Service]
+Type=oneshot
+Environment=MEMOGARDEN_DATA_DIR=%h/.local/share/memogarden
+# The backlog (drain-created artifacts since 2026-11-28) backfills on the
+# first tick; later ticks exit fast. SPAN_SWEEP_BUDGET_S bounds each tick —
+# an exhausted budget resumes next tick (run_sweep is idempotent).
+ExecStart=%h/memogarden/memogarden-api/.venv/bin/python %h/memogarden/memogarden-api/scripts/sweep_spans.py
+TimeoutStartSec=10m
+Nice=10

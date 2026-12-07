@@ -1,0 +1,11 @@
+[Unit]
+Description=MemoGarden span sweep timer — tick minutely
+
+[Timer]
+OnCalendar=minutely
+RandomizedDelaySec=10
+Persistent=true
+Unit=memogarden-span-sweep.service
+
+[Install]
+WantedBy=timers.target
