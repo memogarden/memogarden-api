@@ -801,12 +801,15 @@ def provenance_decide():
     Bulk (the unified queue's select-many): pass ``origin_uuids`` (cap
     200/call) instead of ``origin_uuid``. Routing per origin: fact origins
     file their whole tree (collect_tree walks both directions —
-    multi-origin remediation grafts included); ConversationLog stamps
-    chat-level (the entity plus its ``wa_chat_jid`` messages and files —
-    the v1 name-as-jid link, so renamed-chat history keeps its old stamp);
-    Calendar and Task stamp the entity only (the RFC-014 ladder carries
-    events; member materialization stays the calendars tab's explicit
-    backfill dialog).
+    multi-origin remediation grafts included); Event facts with
+    ``data.kind='task'`` (tada task origins — deliberately outside
+    FACT_TYPES, so collect_trees maps them to None) stamp the single fact
+    via the amend path; ConversationLog stamps chat-level (the entity plus
+    its ``wa_chat_jid`` messages and files — the v1 name-as-jid link, so
+    renamed-chat history keeps its old stamp); Calendar, Task, and
+    Recurrence stamp the entity only (the RFC-014 ladder carries events;
+    member materialization stays the calendars tab's explicit backfill
+    dialog).
 
     Atomicity: all fact amends share one BEGIN IMMEDIATE transaction and
     all entity edits another — Soil and Core are separate stores, so the
@@ -968,6 +971,61 @@ def provenance_decide():
                 continue
             members = tree_members.get(ref)
             if members is None:
+                # Outside the graph universe. Tada tasks land as Event
+                # facts with data.kind='task' — deliberately not in
+                # FACT_TYPES (gcal Events stay calendar-governed), so
+                # collect_trees maps their refs to None and their queue
+                # cards resolve here to a FACT-AMEND of the single fact:
+                # resolve_live → read → amend metadata.scopes, mirroring
+                # the reclassify endpoint's per-ref handling and the
+                # per-member amend semantics below (same write txn, same
+                # attributed decision Action with params.target = the
+                # origin ref as sent). A core_-prefixed ref that is not
+                # an ENTITY_ORIGIN_TYPES entity (an Artifact, a gcal
+                # Event) also lands here — normalized to a soil_ uuid
+                # that matches no item, so it fails cleanly as an
+                # unknown origin below. Per-ref isolation: resolve_live
+                # raises on a supersedes cycle, and one bad ref must not
+                # kill the batch (same contract as collect_trees) —
+                # report and move on, like reclassify does.
+                try:
+                    live_uuid, _chain = resolve_live(soil, ref)
+                    row = soil_conn.execute(
+                        "SELECT _type, data, metadata FROM item "
+                        "WHERE uuid = ? AND superseded_by IS NULL",
+                        (live_uuid,),
+                    ).fetchone()
+                except Exception as exc:  # noqa: BLE001 — per-ref isolation
+                    if not bulk:
+                        raise ValidationError(
+                            f"unknown origin: {ref!r} ({exc})",
+                            {"origin_uuid": ref},
+                        ) from None
+                    failures.append({"origin": ref, "error": str(exc)})
+                    continue
+                if (row is not None and row["_type"] == "Event"
+                        and (_as_dict(row["data"]) or {}).get("kind") == "task"):
+                    meta = _as_dict(row["metadata"])
+                    entry["kind"] = provenance.ORIGIN_KINDS.get("Event", "other")
+                    if meta.get("pinned"):
+                        # §4.4: a pinned fact holds its own scope — the
+                        # decision doesn't stamp it.
+                        entry["skips"].append(
+                            {"uuid": live_uuid, "skipped": "pinned"})
+                        entry["skipped_pinned"] += 1
+                    elif live_uuid in seen_members:
+                        pass  # claimed by another origin in this batch
+                    elif [s for s in (meta.get("scopes") or [])] == new_scopes:
+                        entry["already"] += 1
+                    else:
+                        seen_members.add(live_uuid)
+                        entry["fact_ops"].append({
+                            "uuid": live_uuid,
+                            "data": _as_dict(row["data"]),
+                            "metadata": meta,
+                        })
+                    origins_plan.append(entry)
+                    continue
                 if not bulk:
                     raise ValidationError(
                         f"unknown origin: {ref!r}", {"origin_uuid": ref}

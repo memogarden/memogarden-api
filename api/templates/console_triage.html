@@ -34,26 +34,19 @@
 
 <div class="flex justify-between items-center gap-2 mb-3 flex-wrap">
 <ul id="tabs" class="tabs-scroll flex gap-2 text-sm overflow-x-auto whitespace-nowrap">
-    <li><button data-tab="facts" class="tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium">Facts (<span id="cntFacts">…</span>)</button></li>
-    <li><button data-tab="entities" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Entities (<span id="cntEntities">…</span>)</button></li>
+    <!-- RFC-017 P2 item-5: the Facts/Entities/Chats tabs are retired —
+         the Provenance unified queue owns their filing function (the
+         resolver queues tada task-Events and Recurrence entities too).
+         Legacy ?tab=facts|entities|chats deep links redirect to
+         provenance in the deep-link restore at the end of block 2. -->
     <li><button data-tab="calendars" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Calendars (<span id="cntCalendars">…</span>)</button></li>
-    <li><button data-tab="chats" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Chats (<span id="cntChats">…</span>)</button></li>
     <li><button data-tab="documents" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Documents <span id="cntDocs" class="text-xs text-gray-400"></span></button></li>
     <li><button data-tab="provenance" class="tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400">Provenance <span id="cntProv" class="text-xs text-gray-400"></span></button></li>
 </ul>
-<div class="flex gap-1 text-xs" role="group" aria-label="queue sort">
-    <button id="sortExplore" onclick="setSort('explore')"
-        title="farthest-from-decided first: each decision populates the emptiest region of the item space">Explore</button>
-    <button id="sortRecent" onclick="setSort('recent')"
-        title="newest first (canonical time)">Recent</button>
-</div>
 </div>
 
 <div id="evalStrip" class="hidden mb-3 px-3 py-2 bg-white dark:bg-gray-900 shadow rounded-lg text-xs text-gray-600 dark:text-gray-400"></div>
-<div id="factsList" class="space-y-2"></div>
-<div id="entitiesList" class="space-y-2 hidden"></div>
 <div id="calendarsList" class="space-y-2 hidden"></div>
-<div id="chatsList" class="space-y-2 hidden"></div>
 
 <div id="provPanel" class="hidden">
     <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
@@ -151,64 +144,59 @@
 
 {% block console_scripts %}
 <script>
-let TRIAGE = { scope: null, facts: [], entities: [], total_facts: 0, total_entities: 0, containment: {}, series: {} };
-let CHATS = [];
-let TOTAL_CHATS = 0;
+// RFC-017 P2 item-5 (2026-12-07): the Facts/Entities/Chats tabs are
+// retired — the Provenance unified queue owns their filing function (the
+// resolver queues tada task-Events and Recurrence entities; the decide
+// verb stamps Event-task facts and stamps Recurrence entity-only). What
+// remains here: the Calendar slice (container scoping + member backfill),
+// the provenance unified queue, and the documents identification review.
 // Calendar slice (2026-12-04): dedicated tab — the container scoping
 // surface, one decision (with member backfill) per calendar.
 let CALENDARS = [];
 let TOTAL_CALENDARS = 0;
 let OVERVIEW = null;
-let dismissed = new Set();
-let activeTab = 'facts';
+let activeTab = 'provenance';
 // RFC-017 provenance audit (2026-12-05): trees + scope-uniformity verdicts,
 // lazy-loaded on first tab open (the resolve is a ~2-3s full-corpus walk).
 // Phase 2 unified queue: PROV.queue carries decision-ready undecided
-// origins (Triage singles + uniform-Triage trees + entity cards); the kind
-// chips filter it view-side and persist as ?kind= in the URL.
+// origins (Triage singles + uniform-Triage trees + task-Event cards +
+// entity cards); the kind chips filter it view-side and persist as ?kind=
+// in the URL.
 let PROV = null;
 let provLoaded = false;
 let PROV_NOTE = null;  // last decide/reclassify outcome, shown until next audit load
 let PROV_KIND = '';    // '' = all kinds
 const PROV_PAGE = 100; // queue page size (server cap 500)
-let CHILD_PARENT = {};
-let CHILDREN_BY_PARENT = {};
-// Out-of-triage parent stubs (2026-11-21): children whose live parent is
-// already FILED or UNSCOPED render as ONE sibling card captioned by the
-// stub — one decision covers the litter. The stub parent itself is never
-// rewritten; "→ with parent" moves the children to its destination.
-let STUB_GROUPS = [];
-let SIBLING_GROUP_OF = {};
-// api#94: recurring-series blast radius. Scope edits on a series member
-// cascade server-side to ALL instances; SERIES (from the triage response)
-// surfaces {key: {count, first, last}} and SERIES_KEY_BY_UUID maps each
-// in-window entity to its series so cards badge and filings sweep together.
-let SERIES = {};
-let SERIES_KEY_BY_UUID = {};
 
 function activeCheckboxListSelector() {
-    // Per-tab list — pre-2026-12-04 the entities tab fell through to the
-    // hidden #factsList, so a bulk Apply there filed facts the operator
-    // could not see.
-    if (activeTab === 'chats') return '#chatsList';
+    // Per-tab list. Provenance cards carry select-many checkboxes (bulk
+    // decide); #provPanel scopes them so select-all/bulk-apply never fall
+    // through to another tab's list (the 2026-12-04 incident class).
     if (activeTab === 'calendars') return '#calendarsList';
-    if (activeTab === 'entities') return '#entitiesList';
-    // Phase 2: provenance cards carry select-many checkboxes (bulk decide);
-    // #provPanel scopes them so select-all/bulk-apply never fall through to
-    // the hidden #factsList (the 2026-12-04 incident class).
     if (activeTab === 'provenance') return '#provPanel';
-    return '#factsList';
+    // documents: identification review has no filing checkboxes — null so
+    // select-all/bulk paths no-op instead of touching a hidden list.
+    return null;
+}
+
+// The checked boxes of the active tab's list — [] where the tab has none.
+function checkedBoxes() {
+    const sel = activeCheckboxListSelector();
+    return sel ? Array.from(document.querySelectorAll(`${sel} input[type="checkbox"]:checked`)) : [];
 }
 
 document.getElementById('selAll').addEventListener('change', function() {
-    document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]`).forEach(cb => {
+    const sel = activeCheckboxListSelector();
+    if (!sel) return;
+    document.querySelectorAll(`${sel} input[type="checkbox"]`).forEach(cb => {
         cb.checked = this.checked; cb.disabled = this.checked ? cb.disabled : cb.disabled;
     });
     updateCount();
 });
 
 function updateCount() {
-    const n = document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`).length;
+    const sel = activeCheckboxListSelector();
+    const n = sel ? document.querySelectorAll(`${sel} input[type="checkbox"]:checked`).length : 0;
     document.getElementById('selCount').textContent = String(n);
     return n;
 }
@@ -224,133 +212,6 @@ function renderScopeOptions() {
         .filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted')
         .map(s => `<option value="${esc(s.uuid)}|${esc(s.label || '')}">${esc(s.label || s.uuid)}</option>`)
         .join('');
-}
-
-function renderTriage() {
-    if (!TRIAGE || !TRIAGE.scope) {
-        renderChats();
-        updateSelectAll();
-        return;
-    }
-    const scopeLabel = TRIAGE.scope && TRIAGE.scope.data ? TRIAGE.scope.data.label : 'triage';
-    document.getElementById('scopeContext').textContent =
-        `scope: ${scopeLabel} · ${TRIAGE.total_facts} facts · ${TRIAGE.total_entities} entities in queue`;
-    document.getElementById('cntFacts').textContent = String(TRIAGE.facts.length);
-    document.getElementById('cntEntities').textContent = String(TRIAGE.entities.length);
-
-    // Families (RFC-015 §3.3): containment.child_parent maps child uuid ->
-    // in-window parent uuid (endpoint pulls in triage-labeled parents from
-    // older pages, so "in-window" means "still undecided"). Children render
-    // as members under their parent; filings on the parent cascade.
-    CHILD_PARENT = (TRIAGE.containment && TRIAGE.containment.child_parent) || {};
-    CHILDREN_BY_PARENT = {};
-    for (const [child, parent] of Object.entries(CHILD_PARENT)) {
-        (CHILDREN_BY_PARENT[parent] = CHILDREN_BY_PARENT[parent] || []).push(child);
-    }
-    SERIES = TRIAGE.series || {};
-    SERIES_KEY_BY_UUID = {};
-    for (const e of TRIAGE.entities) {
-        const k = (e.data || {}).recurring_event_id || (e.data || {}).ical_uid;
-        if (k && SERIES[k]) SERIES_KEY_BY_UUID[e.uuid] = k;
-    }
-    computeStubGroups();
-
-    const facts = document.getElementById('factsList');
-    const topFacts = TRIAGE.facts.filter(f => !CHILD_PARENT[f.uuid]);
-    if (!topFacts.length) {
-        facts.innerHTML = '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-8 text-center text-gray-400 dark:text-gray-500">Nothing left in this window — reload for the next slice.</div>';
-    } else {
-        facts.innerHTML = topFacts.map(f => {
-            const g = SIBLING_GROUP_OF[f.uuid];
-            if (g) return g.rendered ? '' : stubGroupCard(g);
-            const d = f.data || {};
-            const title = friendlyTitle(f);
-            const account = (f.metadata || {}).account || d.account || '';
-            let src = (f.metadata || {}).source || (f.metadata || {}).provider || '';
-            const proto = (f.metadata || {}).protocol || '';
-            if (proto) src = proto.replace(/\.v\d+$/, '');  // remediation.request.v1 → remediation.request
-            const kept = dismissed.has(f.uuid);
-            const kids = (CHILDREN_BY_PARENT[f.uuid] || []).map(findItem).filter(Boolean);
-            // Decision-model recommendation (2026-11-22): no badge — the
-            // recommended OPTION carries the indicator instead. ★ indigo =
-            // hard rec (pass → → Public, scope → that scope's button, which
-            // stays the normal apply button); ☆ muted = soft lean
-            // (display-only hint). Confidence + rule live in the tooltip.
-            const rec = f.rec;
-            const mark = (() => {
-                if (!rec) return null;
-                const pct = typeof rec.confidence === 'number'
-                    ? ` ${Math.round(100 * rec.confidence)}%` : '';
-                return {
-                    sym: '✨',
-                    soft: !!rec.soft,
-                    tip: `${rec.soft ? 'low-confidence lean' : 'decision-model recommendation'}: ${rec.pred}${pct}${rec.runner ? ' · ' + rec.runner : ''}`,
-                };
-            })();
-            // which scope button gets the mark (null → → Public gets it)
-            const markScopeUuid = rec && rec.pred !== 'unclassified'
-                ? recScopeUuid(rec.pred) : null;
-            return `
-            <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
-                <input type="checkbox" data-uuid="${esc(f.uuid)}" data-kind="fact" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
-                <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(f.uuid)}')" title="Tap to view full item">
-                    <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
-                    <div class="text-xs text-gray-500 dark:text-gray-400">${esc(f.type)} · ${esc(src)} ${account ? '· account: ' + esc(account) : ''} · ${fmtTime(f.canonical_at || f.realized_at)} · <a href="/item/${esc(f.uuid)}" target="_blank" rel="noopener" onclick="event.stopPropagation()" class="underline decoration-dotted hover:text-gray-700 dark:hover:text-gray-300" title="open item inspector in new tab">${shortUuid(f.uuid)}</a>${(TRIAGE.sort === 'explore' && f.rec && typeof f.rec.nn_dist === 'number') ? ` · <span title="cosine distance to the nearest decided item — high = nothing like it labeled yet">d=${f.rec.nn_dist.toFixed(2)}</span>` : ''}${f.pulled_in ? ' · <span title="parent still in triage — pulled in from an older page so the family decides together">↩ pulled in</span>' : ''}</div>
-                    ${familyBlock(kids)}
-                </div>
-                <div class="flex gap-1 flex-wrap w-full sm:w-auto">
-                    ${OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted').map(s => {
-                        const isMark = mark && markScopeUuid === s.uuid;
-                        if (!isMark) return `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(f.uuid)}','fact',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`;
-                        const cls = mark.soft
-                            ? 'px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800'
-                            : 'px-2 py-1 text-xs border border-indigo-400 dark:border-indigo-600 rounded font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/40';
-                        return `<button class="${cls}" title="${esc(mark.tip)}" onclick="relabel('${esc(f.uuid)}','fact',['${esc(s.uuid)}'])">${mark.sym} → ${esc(s.label)}</button>`;
-                    }).join('')}
-                    <button class="px-2 py-1 text-xs border rounded ${mark && rec.pred === 'unclassified' ? (mark.soft ? 'border-amber-300 dark:border-amber-700 text-amber-700/60 dark:text-amber-300/60 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40' : 'border-indigo-400 dark:border-indigo-600 font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-900/40') : 'border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-900/40'}" title="${mark && rec.pred === 'unclassified' ? esc(mark.tip) + ' — ' : ''}remove all scopes from this item AND its members — they become unscoped (globally visible to any principal)" onclick="makePublic('${esc(f.uuid)}','fact')">${mark && rec.pred === 'unclassified' ? mark.sym + ' ' : ''}→ Public</button>
-                    <button class="px-2 py-1 text-xs border border-gray-200 dark:border-gray-700 rounded text-gray-400 dark:text-gray-500" title="defer visually — the item stays in triage and returns on reload" onclick="dismissRow('${esc(f.uuid)}')">keep</button>
-                </div>
-            </div>`;
-        }).join('');
-    }
-
-    const ents = document.getElementById('entitiesList');
-    const topEntities = TRIAGE.entities.filter(e => !CHILD_PARENT[e.uuid]);
-    if (!topEntities.length) {
-        ents.innerHTML = '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-8 text-center text-gray-400 dark:text-gray-500">No scoped entities.</div>';
-    } else {
-        ents.innerHTML = topEntities.map(e => {
-            const g = SIBLING_GROUP_OF[e.uuid];
-            if (g) return g.rendered ? '' : stubGroupCard(g);
-            const d = e.data || {};
-            const title = d.title || d.label || e.uuid;
-            const account = d.account || '';
-            const kids = (CHILDREN_BY_PARENT[e.uuid] || []).map(findItem).filter(Boolean);
-            const sk = SERIES_KEY_BY_UUID[e.uuid];
-            const sinfo = sk ? SERIES[sk] : null;
-            const seriesBadge = sinfo
-                ? ` · <span class="text-indigo-600 dark:text-indigo-300 font-medium" title="recurring series — a scope decision on this card sweeps all ${sinfo.count} instances (${esc((sinfo.first || '').slice(0, 7))} → ${esc((sinfo.last || '').slice(0, 7))}); new occurrences inherit it at ingestion">series ×${sinfo.count}</span>`
-                : '';
-            return `
-            <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
-                <input type="checkbox" data-uuid="${esc(e.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
-                <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(e.uuid)}')" title="Tap to view full item">
-                    <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
-                    <div class="text-xs text-gray-500 dark:text-gray-400">${esc(e.type)} ${account ? '· account: ' + esc(account) : ''} · ${fmtTime(e.canonical_at || e.updated_at)} · ${shortUuid(e.uuid)}${seriesBadge}${e.pulled_in ? ' · <span title="parent still in triage — pulled in from an older page so the family decides together">↩ pulled in</span>' : ''}</div>
-                    ${familyBlock(kids)}
-                </div>
-                <div class="flex gap-1 flex-wrap w-full sm:w-auto">
-                    ${OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted').map(s =>
-                        `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(e.uuid)}','entity',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`
-                    ).join('')}
-                    <button class="px-2 py-1 text-xs border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40" title="remove all scopes from this item AND its members — they become unscoped (globally visible to any principal)" onclick="makePublic('${esc(e.uuid)}','entity')">→ Public</button>
-                </div>
-            </div>`;
-        }).join('');
-    }
-    renderChats();
-    renderCalendars();
-    updateSelectAll();
 }
 
 // Calendar slice (2026-12-04): the container tab — one card per calendar
@@ -386,41 +247,11 @@ function renderCalendars() {
     }).join('');
 }
 
-function renderChats() {
-    document.getElementById('cntChats').textContent = String(TOTAL_CHATS);
-    const el = document.getElementById('chatsList');
-    if (!CHATS.length) {
-        el.innerHTML = '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-8 text-center text-gray-400 dark:text-gray-500">No chats in triage.</div>';
-        return;
-    }
-    const scopeBtns = OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted');
-    el.innerHTML = CHATS.map(c => {
-        const d = c.data || {};
-        const title = d.title || d.chat || c.uuid;
-        const src = d.source || 'chat';
-        const ctype = d.chat_type || '';
-        return `
-        <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2">
-            <input type="checkbox" data-uuid="${esc(c.uuid)}" data-kind="entity" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
-            <div class="flex-1 min-w-0 group cursor-pointer" onclick="openItemModal('${esc(c.uuid)}')" title="Tap to view chat details">
-                <div class="text-sm font-medium text-gray-900 dark:text-gray-100 truncate group-hover:underline">${esc(title)}</div>
-                <div class="text-xs text-gray-500 dark:text-gray-400">ConversationLog · ${esc(src)}${ctype ? ' · ' + esc(ctype) : ''} · ${fmtTime(c.updated_at || c.created_at)} · ${shortUuid(c.uuid)}</div>
-            </div>
-            <div class="flex gap-1 flex-wrap w-full sm:w-auto">
-                ${scopeBtns.map(s =>
-                    `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(c.uuid)}','entity',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`
-                ).join('')}
-                <button class="px-2 py-1 text-xs border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40" title="remove all scopes from this chat — it becomes unscoped (globally visible)" onclick="makePublic('${esc(c.uuid)}','entity')">→ Public</button>
-            </div>
-        </div>`;
-    }).join('');
-}
-
 function findItem(uuid) {
-    return TRIAGE.facts.find(x => x.uuid === uuid)
-        || TRIAGE.entities.find(x => x.uuid === uuid)
-        || CHATS.find(x => x.uuid === uuid)
-        || CALENDARS.find(x => x.uuid === uuid);
+    // Facts/entities/chats tabs are retired — the only in-window items
+    // left are calendar entities (the unified queue renders its own
+    // cards from PROV, not from this lookup).
+    return CALENDARS.find(x => x.uuid === uuid);
 }
 
 // Map a recommendation pred to a scope button target: scope label -> uuid;
@@ -450,77 +281,10 @@ async function loadEvalStrip() {
     }
 }
 
-function itemKind(uuid) {
-    return TRIAGE.facts.some(x => x.uuid === uuid) ? 'fact' : 'entity';
-}
-
-// Group children whose live parent is out of triage entirely (filed or
-// unscoped — the endpoint pulls still-in-triage parents in, so any stub
-// left here is a DECIDED parent). Siblings of one parent share a card;
-// filings cascade across the litter via familyOf, and "→ with parent"
-// moves the children to the parent's destination without touching it.
-// Strip the generated rendering suffix from document labels
-// (statement.pdf.glm-ocr.json → statement.pdf).
-function cleanDocLabel(l) {
-    return String(l || '').replace(/\.(docling|glm-ocr)\.json$/i, '');
-}
-
-// Human-readable card title: prefer real names/titles, then document
-// labels stripped of their generated rendering suffix, then a Message
-// sender+snippet — the raw uuid only as the last resort. Telemetry-ish
-// members (SessionEvent/PageVisit) carry no title fields, so their
-// discriminators (event kind, url) fall in just before the uuid.
-function friendlyTitle(item) {
-    const d = item.data || {};
-    const base = d.subject || d.title || d.filename || cleanDocLabel(d.label) || d.description || d.summary || d.event || d.url;
-    if (base) return base;
-    if (d.body) {
-        const snippet = String(d.body).replace(/\s+/g, ' ').trim().slice(0, 80);
-        if (snippet) return (d.sender ? d.sender + ': ' : '') + snippet;
-    }
-    return item.uuid;
-}
-
-function computeStubGroups() {
-    STUB_GROUPS = [];
-    SIBLING_GROUP_OF = {};
-    const byStub = {};
-    for (const item of [...TRIAGE.facts, ...TRIAGE.entities]) {
-        const stub = TRIAGE.containment && TRIAGE.containment.parent_stubs
-            ? TRIAGE.containment.parent_stubs[item.uuid] : null;
-        if (!stub || CHILD_PARENT[item.uuid]) continue;
-        (byStub[stub.uuid] = byStub[stub.uuid] || { stub, members: [] }).members.push(item);
-    }
-    for (const group of Object.values(byStub)) {
-        group.rendered = false;
-        STUB_GROUPS.push(group);
-        for (const m of group.members) SIBLING_GROUP_OF[m.uuid] = group;
-    }
-}
-
-// Member line rendered under a parent card or inside a sibling group —
-// tappable: members are items with full content of their own.
-function memberLine(item) {
-    const title = friendlyTitle(item);
-    return `<div class="text-xs text-gray-500 dark:text-gray-400 truncate cursor-pointer hover:text-gray-700 dark:hover:text-gray-300 hover:underline" title="${esc(item.uuid)} — tap to view" onclick="event.stopPropagation(); openItemModal('${esc(item.uuid)}')">↳ ${esc(item.type || 'item')} · ${esc(title)} · ${fmtTime(item.canonical_at || item.realized_at || item.updated_at)}</div>`;
-}
-
-// Member list under a parent card: past 5, collapse the tail behind a
-// toggle (200-member session litters rendered every line — useless noise).
+// Member list rows past 5 collapse behind a toggle — same idiom the
+// provenance tree cards use (the facts/entities family lists this once
+// served are retired with their tabs).
 const MEMBER_PREVIEW_N = 5;
-function familyBlock(kids) {
-    if (!kids.length) return '';
-    const box = 'mt-1 ml-1 pl-2 border-l border-gray-200 dark:border-gray-700 space-y-0.5';
-    if (kids.length <= MEMBER_PREVIEW_N) {
-        return `<div class="${box}">${kids.map(memberLine).join('')}</div>`;
-    }
-    const more = kids.length - MEMBER_PREVIEW_N;
-    return `<div class="${box}">
-        ${kids.slice(0, MEMBER_PREVIEW_N).map(memberLine).join('')}
-        <div class="hidden">${kids.slice(MEMBER_PREVIEW_N).map(memberLine).join('')}</div>
-        <button class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline" data-more-label="▾ +${more} more" onclick="event.stopPropagation(); toggleMembers(this)">▾ +${more} more</button>
-    </div>`;
-}
 
 function toggleMembers(btn) {
     const rest = btn.previousElementSibling;
@@ -528,217 +292,47 @@ function toggleMembers(btn) {
     btn.textContent = hidden ? btn.dataset.moreLabel : '▴ show less';
 }
 
-// uuids -> labels via the scopes overview (prefix-stripped compare, since
-// facts/entities store bare uuids while the overview carries prefixes).
-function scopeLabels(uuids) {
-    return (uuids || []).map(u => {
-        const bare = String(u).replace(/^(soil_|core_)/, '');
-        const s = (OVERVIEW ? OVERVIEW.scopes : []).find(s =>
-            (s.uuid || '').replace(/^(soil_|core_)/, '') === bare);
-        return s ? ((s.data ? s.data.label : s.label) || shortUuid(u)) : shortUuid(u);
-    }).join(', ');
-}
-
-function stubStatus(stub) {
-    if (!stub.scopes || !stub.scopes.length) return 'unscoped (→ Public matches it)';
-    const bare = u => String(u || '').replace(/^(soil_|core_)/, '');
-    const triageBare = bare(TRIAGE.scope && TRIAGE.scope.uuid);
-    if (stub.scopes.some(s => bare(s) === triageBare)) return 'still in triage — older page';
-    return 'filed → ' + scopeLabels(stub.scopes);
-}
-
-// What the in-window members say about their parent, as one line: the
-// time span they cover, the mix of what happened (SessionEvent kinds,
-// visited hosts) — the part that makes a 200-event session card
-// decidable without opening a single member.
-function memberSummary(members) {
-    // Span renders on the UTC clock (toISOString), while member lines print
-    // the raw stored string — good enough for a summary line's shape.
-    const ts = members
-        .map(m => Date.parse(m.canonical_at || m.realized_at || m.updated_at))
-        .filter(t => !isNaN(t));
-    let span = '';
-    if (ts.length) {
-        const a = fmtTime(new Date(Math.min(...ts)).toISOString());
-        const b = fmtTime(new Date(Math.max(...ts)).toISOString());
-        span = a === b ? a : `${a} → ${b}`;
-    }
-    const kinds = {};
-    const hosts = new Set();
-    for (const m of members) {
-        const d = m.data || {};
-        if (d.event) kinds[d.event] = (kinds[d.event] || 0) + 1;
-        if (d.url) hosts.add(String(d.url).replace(/^https?:\/\//, '').split('/')[0]);
-    }
-    const kindStr = Object.entries(kinds).sort((x, y) => y[1] - x[1])
-        .slice(0, 4).map(([k, c]) => `${k} ×${c}`).join(' · ');
-    const hostStr = [...hosts].filter(Boolean).slice(0, 3).join(', ');
-    return [span, kindStr, hostStr].filter(Boolean).join('  ·  ');
-}
-
-// One card per decided-parent stub: caption + tappable member lines +
-// the full filing action set, cascading across the litter.
-function stubGroupCard(group) {
-    group.rendered = true;
-    const stub = group.stub;
-    const members = group.members;
-    const first = members[0];
-    const kind = itemKind(first.uuid);
-    const kept = members.every(m => dismissed.has(m.uuid));
-    const n = members.length;
-    const summary = memberSummary(members);
-    const parentName = cleanDocLabel(stub.title) || stub.uuid;
-    return `
-    <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 flex flex-wrap items-start gap-x-3 gap-y-2 ${kept ? 'opacity-40' : ''}">
-        <input type="checkbox" data-uuid="${esc(first.uuid)}" data-kind="${esc(kind)}" class="mt-1 rounded triage-cb" onchange="updateSelectAll()">
-        <div class="flex-1 min-w-0">
-            <div class="text-sm font-medium text-gray-700 dark:text-gray-300 truncate" title="these items live inside an item that already left triage — file them to match it, or anywhere else">↳ part of ${esc(stub.type)} · ${esc(parentName)}${stub.machine ? ` · <span class="text-gray-400 dark:text-gray-500">${esc(stub.machine)}</span>` : ''}</div>
-            <div class="text-xs text-gray-500 dark:text-gray-400">${n} member${n === 1 ? '' : 's'} in triage · parent ${esc(stubStatus(stub))}</div>
-            ${summary ? `<div class="text-xs text-gray-400 dark:text-gray-500 truncate" title="${esc(summary)} — what the in-triage members cover: kinds/hosts for telemetry-ish members">${esc(summary)}</div>` : ''}
-            ${familyBlock(members)}
-        </div>
-        <div class="flex gap-1 flex-wrap w-full sm:w-auto">
-            ${OVERVIEW.scopes.filter(s => (s.data ? s.data.label : s.label) !== 'Triage / Untrusted').map(s =>
-                `<button class="px-2 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded hover:bg-gray-100 dark:hover:bg-gray-800" onclick="relabel('${esc(first.uuid)}','${esc(kind)}',['${esc(s.uuid)}'])">→ ${esc(s.label)}</button>`
-            ).join('')}
-            <button class="px-2 py-1 text-xs border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 rounded hover:bg-amber-50 dark:hover:bg-amber-900/40" title="remove all scopes from these members — they become unscoped (globally visible to any principal)" onclick="makePublic('${esc(first.uuid)}','${esc(kind)}')">→ Public</button>
-            ${(stub.scopes || []).length ? `<button class="px-2 py-1 text-xs border border-green-300 dark:border-green-700 text-green-700 dark:text-green-300 rounded hover:bg-green-50 dark:hover:bg-green-900/40" title="file these members to where their parent already went — the parent itself is not touched" onclick="relabel('${esc(first.uuid)}','${esc(kind)}',[${stub.scopes.map(s => `'${esc(s)}'`).join(',')}])">→ with parent (${esc(scopeLabels(stub.scopes))})</button>` : ''}
-            <button class="px-2 py-1 text-xs border border-gray-200 dark:border-gray-700 rounded text-gray-400 dark:text-gray-500" title="defer visually — the members stay in triage and return on reload" onclick="dismissRow('${esc(first.uuid)}')">keep</button>
-        </div>
-    </div>`;
-}
-
-// In-place state update after a successful filing: the family has LEFT the
-// scope, so drop all its members from the window, decrement totals (only for
-// members actually present), re-render — never a page reload (that reset the
-// tab, scroll, and kept rows).
-function familyOf(uuid) {
-    if (CHILDREN_BY_PARENT[uuid]) return [uuid].concat(CHILDREN_BY_PARENT[uuid]);
-    // Sibling litter of a decided parent: the STUB parent is never rewritten
-    // (its decision already landed) — only the children move together.
-    if (SIBLING_GROUP_OF[uuid]) return SIBLING_GROUP_OF[uuid].members.map(m => m.uuid);
-    // api#94: series members file together (the server cascades the edit to
-    // the whole series) — in-window siblings join the sweep so the queue
-    // cleans up and confirm counts match the blast radius.
-    const sk = SERIES_KEY_BY_UUID[uuid];
-    if (sk) {
-        const sibs = TRIAGE.entities
-            .filter(e => e.uuid !== uuid && SERIES_KEY_BY_UUID[e.uuid] === sk)
-            .map(e => e.uuid);
-        return [uuid].concat(sibs);
-    }
-    return [uuid];
-}
-
-// api#94: series members are swept SERVER-side by the single edit — the
-// client loop must not re-edit each window sibling (each redundant edit
-// re-triggers the full cascade and hash-bumps every instance). Falls back
-// to the client family loop only when the member also has containment
-// children (Events don't, but stay safe for future types).
-function sweepTargets(targetUuid) {
-    const family = familyOf(targetUuid);
-    if (SERIES_KEY_BY_UUID[targetUuid] && !CHILDREN_BY_PARENT[targetUuid]) {
-        return { targets: [targetUuid], swept: family };
-    }
-    return { targets: family, swept: family };
-}
-
+// In-place state update after a successful filing: the calendar has LEFT
+// the scope, so drop it from the window, decrement the total, re-render —
+// never a page reload (that reset the tab, scroll, and kept rows).
 function removeFromQueue(targetUuid) {
-    for (const u of familyOf(targetUuid)) {
-        const kind = itemKind(u);
-        const list = kind === 'fact' ? TRIAGE.facts : TRIAGE.entities;
-        const idx = list.findIndex(x => x.uuid === u);
-        if (idx >= 0) {
-            list.splice(idx, 1);
-            if (kind === 'fact') TRIAGE.total_facts = Math.max(0, TRIAGE.total_facts - 1);
-            else TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
-        }
-        const cidx = CHATS.findIndex(x => x.uuid === u);
-        if (cidx >= 0) {
-            CHATS.splice(cidx, 1);
-            TOTAL_CHATS = Math.max(0, TOTAL_CHATS - 1);
-            if (idx < 0) TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
-        }
-        const calidx = CALENDARS.findIndex(x => x.uuid === u);
-        if (calidx >= 0) {
-            CALENDARS.splice(calidx, 1);
-            TOTAL_CALENDARS = Math.max(0, TOTAL_CALENDARS - 1);
-            if (idx < 0) TRIAGE.total_entities = Math.max(0, TRIAGE.total_entities - 1);
-        }
-    }
-    renderTriage();
-    updateBadge();
-}
-
-function updateBadge() {
-    const el = document.getElementById('badgeTriage');
-    if (!el) return;
-    const n = (TRIAGE.total_facts || 0) + (TRIAGE.total_entities || 0);
-    if (n > 0) {
-        el.textContent = n > 999 ? '999+' : String(n);
-        el.classList.remove('hidden');
-    } else {
-        el.classList.add('hidden');
+    const idx = CALENDARS.findIndex(x => x.uuid === targetUuid);
+    if (idx >= 0) {
+        CALENDARS.splice(idx, 1);
+        TOTAL_CALENDARS = Math.max(0, TOTAL_CALENDARS - 1);
+        renderCalendars();
     }
 }
 
 function updateSelectAll() {
     const sel = activeCheckboxListSelector();
+    const all = document.getElementById('selAll');
+    if (!sel) {
+        if (all) all.checked = false;
+        document.getElementById('selCount').textContent = '0';
+        return;
+    }
     const boxes = document.querySelectorAll(`${sel} input[type="checkbox"]`);
     const checked = document.querySelectorAll(`${sel} input[type="checkbox"]:checked`);
-    const all = document.getElementById('selAll');
     if (all) all.checked = boxes.length > 0 && checked.length === boxes.length;
     document.getElementById('selCount').textContent = String(checked.length);
 }
 
-function dismissRow(uuid) {
-    // Visual defer only — nothing is sent; the family stays in triage and
-    // returns on reload. The parent card dims with its members inside.
-    dismissed.add(uuid);
-    for (const u of familyOf(uuid)) dismissed.add(u);
-    renderTriage();
-}
-
-// → Public: remove ALL scopes (facts: metadata.scopes=[], entities:
-// data.scopes=[]) — the item becomes unscoped, i.e. the global space every
-// authenticated principal can see (RFC-011 SG-1). Exposure-widening: under
-// enforcement this requires a grant on triage (D2 symmetric removal gate);
-// the operator is sovereign. Family cascade: members are filed with the
-// parent (the Note filed apart from its Task would orphan in triage).
-// Returns the /mg result so callers can capture an amended fact's new
-// uuid (D8 pointer migration).
+// → Public: remove ALL scopes (entities: data.scopes=[]) — the item
+// becomes unscoped, i.e. the global space every authenticated principal
+// can see (RFC-011 SG-1). Exposure-widening: under enforcement this
+// requires a grant on triage (D2 symmetric removal gate); the operator is
+// sovereign. The retired facts tab's /mg amend path is gone — the
+// provenance queue's decide verb files facts; this per-item path remains
+// only for the calendars tab.
 async function applyPublicOne(uuid, cascadeMembers) {
-    const kind = itemKind(uuid);
-    let result;
-    if (kind === 'fact') {
-        const item = TRIAGE.facts.find(f => f.uuid === uuid);
-        result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: [] } });
-    } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid) || CALENDARS.find(c => c.uuid === uuid);
-        const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) };
-        if (cascadeMembers) body.cascade_members = true;
-        result = await mg(body);
-    }
+    const item = CALENDARS.find(c => c.uuid === uuid);
+    if (!item) throw new Error('item no longer in the queue');
+    const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: [] }) };
+    if (cascadeMembers) body.cascade_members = true;
+    const result = await mg(body);
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
     return result;
-}
-
-// D8: triage re-scoping is CHAIN-GRANULAR (operator confirmation
-// 2026-11-30) — the derived chain follows the decision wholesale
-// (members already in the destination are no-ops). Per-item scope
-// overrides happen out-of-band (/mg), never through triage.
-async function cascadeChainFor(targetUuid, scopeUuids, docUuidMap) {
-    const chain = await fetchChain(targetUuid).catch(() => null);
-    if (!chain) return { applied: [], unchanged: [] };
-    return await cascadeChainScopes(chain, scopeUuids, {
-        excludeUuid: targetUuid,
-        docUuidMap: docUuidMap || {},
-    });
-}
-
-function isChatEntity(uuid) {
-    const item = findItem(uuid);
-    return !!(item && item.type === 'ConversationLog');
 }
 
 // Calendar slice (2026-12-04): Calendar entities carry a member cascade —
@@ -760,19 +354,6 @@ async function calendarMemberCount(uuid) {
 
 async function makePublic(targetUuid, kind) {
     clearError();
-    const family = familyOf(targetUuid);
-    // api#94: a series member's decision sweeps the whole series server-
-    // side — surface the blast radius before committing.
-    const sk = SERIES_KEY_BY_UUID[targetUuid];
-    const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
-    // D8: the derived chain follows — show it before any write.
-    // ConversationLog entities never carry derived Docling/Artifact chains.
-    const chain = isChatEntity(targetUuid) ? null : await fetchChain(targetUuid).catch(() => null);
-    const chainMembers = chain ? chainChangingMembers(chain, [], targetUuid) : [];
-    if ((total > 1 || chainMembers.length) && !confirm(
-        `Make public${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
-        (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
-        `\nContinue?`)) return;
     // Calendar slice (2026-12-04): a calendar's decision may backfill its
     // events — offer the member sweep (default-checked: OK = backfill).
     let cascadeMembers = false;
@@ -788,20 +369,9 @@ async function makePublic(targetUuid, kind) {
             }
         }
     }
-    const { targets, swept } = sweepTargets(targetUuid);
     try {
-        const docUuidMap = {};
-        for (const u of targets) {
-            const res = await applyPublicOne(u, cascadeMembers && u === targetUuid);
-            if (res && res.result && res.result.uuid && res.result.uuid !== u) {
-                docUuidMap[u] = res.result.uuid; // amended fact moved uuid
-            }
-        }
-        if (chain && chainMembers.length) {
-            await cascadeChainFor(targetUuid, [], docUuidMap);
-        }
-        removeFromQueue(swept[0]);
-        if (chainMembers.length) location.reload();
+        await applyPublicOne(targetUuid, cascadeMembers);
+        removeFromQueue(targetUuid);
     } catch (error) {
         showError('Make public failed: ' + error.message);
     }
@@ -811,77 +381,40 @@ document.getElementById('makePublicBulk').addEventListener('click', async functi
     // Provenance select-many routes to the bulk decide verb (origin-scope
     // wholesale stamping) instead of the per-item /mg unscoped writes.
     if (activeTab === 'provenance') { await provBulkDecide(this, true); return; }
-    const checked = Array.from(document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`));
+    // The only other tab with filing checkboxes is calendars — per-calendar
+    // /mg edit, no member cascade from the bulk bar (the per-card button
+    // owns the backfill dialog).
+    const checked = checkedBoxes();
     if (!checked.length) { showError('Select at least one item'); return; }
-    const families = checked.map(cb => familyOf(cb.dataset.uuid));
-    const total = families.reduce((n, fam) => n + fam.length, 0);
-    // D8: one aggregated chain preview across all checked families.
-    const chainPairs = [];
-    for (const fam of families) {
-        if (isChatEntity(fam[0])) continue;
-        const c = await fetchChain(fam[0]).catch(() => null);
-        if (c) chainPairs.push([fam[0], c]);
-    }
-    const chainCount = chainPairs.reduce(
-        (n, [uuid, c]) => n + chainChangingMembers(c, [], uuid).length, 0);
-    if (!confirm(`Make ${total} item(s) (${families.length} rows incl. members) public? They become visible to every principal (unscoped).` +
-        (chainCount ? `\nDerived chains follow: ${chainCount} member(s) across ${chainPairs.length} chain(s).` : ''))) return;
+    if (!confirm(`Make ${checked.length} item(s) public? They become visible to every principal (unscoped).`)) return;
     this.disabled = true;
     let failures = 0;
-    for (const fam of families) {
+    for (const cb of checked) {
         try {
-            const docUuidMap = {};
-            for (const u of fam) {
-                const res = await applyPublicOne(u);
-                if (res && res.result && res.result.uuid && res.result.uuid !== u) {
-                    docUuidMap[u] = res.result.uuid;
-                }
-            }
-            if (!isChatEntity(fam[0]) && chainCount) {
-                await cascadeChainFor(fam[0], [], docUuidMap);
-            }
-            removeFromQueue(fam[0]);
+            await applyPublicOne(cb.dataset.uuid);
+            removeFromQueue(cb.dataset.uuid);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
-    if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
-    else if (chainCount) location.reload();
+    if (failures) showError(`${failures} of ${checked.length} rows failed — see audit`);
 });
 
-// Amend overlays metadata wholesale — send the full desired scope list.
-// SG-9: the amended fact carries exactly the destination labels.
-// Returns the /mg result so callers can capture an amended fact's new
-// uuid (D8 pointer migration).
+// Edit overlays data wholesale — send the full desired scope list.
+// SG-9: the edited entity carries exactly the destination labels.
+// (The retired facts tab's /mg amend path is gone — the provenance
+// queue's decide verb files facts; this path remains for calendars.)
 async function applyRelabelOne(uuid, scopeUuids, cascadeMembers) {
-    const kind = itemKind(uuid);
-    let result;
-    if (kind === 'fact') {
-        const item = TRIAGE.facts.find(f => f.uuid === uuid);
-        result = await mg({ op: 'amend', target: uuid, data: item.data, metadata: { scopes: scopeUuids } });
-    } else {
-        const item = TRIAGE.entities.find(e => e.uuid === uuid) || CHATS.find(c => c.uuid === uuid) || CALENDARS.find(c => c.uuid === uuid);
-        const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) };
-        if (cascadeMembers) body.cascade_members = true;
-        result = await mg(body);
-    }
+    const item = CALENDARS.find(c => c.uuid === uuid);
+    if (!item) throw new Error('item no longer in the queue');
+    const body = { op: 'edit', target: uuid, set: Object.assign({}, item.data, { scopes: scopeUuids }) };
+    if (cascadeMembers) body.cascade_members = true;
+    const result = await mg(body);
     if (result && result.ok === false) throw new Error(result.error ? result.error.message : 'write failed');
     return result;
 }
 
 async function relabel(targetUuid, kind, scopeUuids) {
     clearError();
-    const family = familyOf(targetUuid);
-    // api#94: a series member's decision sweeps the whole series server-
-    // side — surface the blast radius before committing.
-    const sk = SERIES_KEY_BY_UUID[targetUuid];
-    const total = sk && SERIES[sk] ? SERIES[sk].count : family.length;
-    // D8: the derived chain follows — show it before any write.
-    const chain = isChatEntity(targetUuid) ? null : await fetchChain(targetUuid).catch(() => null);
-    const chainMembers = chain ? chainChangingMembers(chain, scopeUuids, targetUuid) : [];
-    if ((total > 1 || chainMembers.length) && !confirm(
-        `File to scope${total > 1 ? ` — recurring series: this sweeps ${total} instances (${family.length} in this window), and future occurrences inherit it` : ''}.` +
-        (chainMembers.length ? `\nEntire chain follows: ${chainMembers.map(chainMemberLine).join(', ')}` : '') +
-        `\nContinue?`)) return;
     // Calendar slice (2026-12-04): a calendar's decision may backfill its
     // events — offer the member sweep (default-checked: OK = backfill).
     let cascadeMembers = false;
@@ -897,20 +430,9 @@ async function relabel(targetUuid, kind, scopeUuids) {
             }
         }
     }
-    const { targets, swept } = sweepTargets(targetUuid);
     try {
-        const docUuidMap = {};
-        for (const u of targets) {
-            const res = await applyRelabelOne(u, scopeUuids, cascadeMembers && u === targetUuid);
-            if (res && res.result && res.result.uuid && res.result.uuid !== u) {
-                docUuidMap[u] = res.result.uuid; // amended fact moved uuid
-            }
-        }
-        if (chain && chainMembers.length) {
-            await cascadeChainFor(targetUuid, scopeUuids, docUuidMap);
-        }
-        removeFromQueue(swept[0]);
-        if (chainMembers.length) location.reload();
+        await applyRelabelOne(targetUuid, scopeUuids, cascadeMembers);
+        removeFromQueue(targetUuid);
     } catch (error) {
         showError('Relabel failed: ' + error.message);
     }
@@ -920,45 +442,22 @@ document.getElementById('applyRelabel').addEventListener('click', async function
     // Provenance select-many routes to the bulk decide verb — Apply IS the
     // origin decision (wholesale per tree), not a per-item relabel.
     if (activeTab === 'provenance') { await provBulkDecide(this, false); return; }
+    // The only other tab with filing checkboxes is calendars — per-calendar
+    // /mg edit to the selected destination scope.
     const dest = destScopeUuid();
     if (!dest) { showError('Pick a destination scope'); return; }
-    const checked = Array.from(document.querySelectorAll(`${activeCheckboxListSelector()} input[type="checkbox"]:checked`));
+    const checked = checkedBoxes();
     if (!checked.length) { showError('Select at least one item'); return; }
-    const families = checked.map(cb => familyOf(cb.dataset.uuid));
-    const total = families.reduce((n, fam) => n + fam.length, 0);
-    const chainPairs = [];
-    for (const fam of families) {
-        if (isChatEntity(fam[0])) continue;
-        const c = await fetchChain(fam[0]).catch(() => null);
-        if (c) chainPairs.push([fam[0], c]);
-    }
-    const chainCount = chainPairs.reduce(
-        (n, [uuid, c]) => n + chainChangingMembers(c, [dest], uuid).length, 0);
     this.disabled = true;
-    if ((total > 1 || chainCount) && !confirm(`File ${total} item(s) (${families.length} rows incl. members) to the selected scope?` +
-        (chainCount ? `\nDerived chains follow: ${chainCount} member(s) across ${chainPairs.length} chain(s).` : ''))) {
-        this.disabled = false;
-        return;
-    }
     let failures = 0;
-    for (const fam of families) {
+    for (const cb of checked) {
         try {
-            const docUuidMap = {};
-            for (const u of fam) {
-                const res = await applyRelabelOne(u, [dest]);
-                if (res && res.result && res.result.uuid && res.result.uuid !== u) {
-                    docUuidMap[u] = res.result.uuid;
-                }
-            }
-            if (!isChatEntity(fam[0]) && chainCount) {
-                await cascadeChainFor(fam[0], [dest], docUuidMap);
-            }
-            removeFromQueue(fam[0]);
+            await applyRelabelOne(cb.dataset.uuid, [dest]);
+            removeFromQueue(cb.dataset.uuid);
         } catch (error) { failures += 1; }
     }
     this.disabled = false;
-    if (failures) showError(`${failures} of ${families.length} rows failed — see audit`);
-    else if (chainCount) location.reload();
+    if (failures) showError(`${failures} of ${checked.length} rows failed — see audit`);
 });
 
 // ---- Provenance: unified queue + audit (RFC-017 §5, Phase 2) ----
@@ -1291,13 +790,23 @@ async function decideOrigin(originUuid, scopeUuid, btn, unscoped) {
         : sc ? ((typeof sc.data === 'string' ? JSON.parse(sc.data).label : (sc.data || {}).label) || sc.label || 'scope')
         : 'scope';
     const isEntity = !!(t && t.entity);
+    // tada task-Event card: a 1-fact "tree" whose member_count is 0 (the
+    // Event is not a graph member) — phrase the confirm like an entity
+    // card instead of a member-count tree.
+    const isTaskEvent = !!(t && !isEntity && t.origins && t.origins[0]
+        && t.origins[0].type === 'Event');
     const n = t ? (t.member_count ?? 1) : '?';
     const what = isEntity
         ? (t.type === 'ConversationLog' ? `chat “${t.label}” (entity + ${n} messages)` : `${t.kind} “${t.label}”`)
-        : `provenance tree (${n} members)`;
+        : isTaskEvent
+            ? `task “${(t.origins[0] && t.origins[0].label) || originUuid}”`
+            : `provenance tree (${n} members)`;
     const pinnedN = t && !isEntity ? (t.members || []).filter(m => m.pinned).length : 0;
     const pinNote = pinnedN ? ` ${pinnedN} pinned member(s) keep their own scope.` : '';
-    if (!confirm(`File this ${what} to ${scopeLabel}? The decision covers every member shown.${pinNote}`)) return;
+    const covers = isTaskEvent
+        ? 'The decision stamps the task fact itself.'
+        : 'The decision covers every member shown.';
+    if (!confirm(`File this ${what} to ${scopeLabel}? ${covers}${pinNote}`)) return;
     if (btn) btn.disabled = true;
     try {
         const body = unscoped ? { origin_uuid: originUuid, unscoped: true }
@@ -1380,30 +889,30 @@ function setTab(name) {
     document.querySelectorAll('.tab').forEach(b => b.className = 'tab px-3 py-1 rounded-lg text-gray-600 dark:text-gray-400');
     const btn = document.querySelector(`.tab[data-tab="${name}"]`);
     if (btn) btn.className = 'tab px-3 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 font-medium';
-    document.getElementById('factsList').classList.toggle('hidden', name !== 'facts');
-    document.getElementById('entitiesList').classList.toggle('hidden', name !== 'entities');
     document.getElementById('calendarsList').classList.toggle('hidden', name !== 'calendars');
-    document.getElementById('chatsList').classList.toggle('hidden', name !== 'chats');
     document.getElementById('provPanel').classList.toggle('hidden', name !== 'provenance');
     document.getElementById('docsPanel').classList.toggle('hidden', name !== 'documents');
     if (name === 'documents' && !docsLoaded) { docsLoaded = true; runDocSearch(true); }
     if (name === 'provenance' && !provLoaded) { loadProvenance(); }  // sets provLoaded after the ?kind= deep-link read
     updateSelectAll();
     // the tab survives force-refresh via ?tab= — a bare /console/triage
-    // always opens Facts (operator: no last-visited cookie semantics).
+    // opens Provenance, the unified queue that now owns filing (facts/
+    // entities/chats tabs are retired; RFC-017 P2 item-5).
     // A provenance kind chip in the URL is state too — keep it so refresh
     // re-lands on the same filtered queue.
-    history.replaceState(null, '', name === 'facts' ? '/console/triage'
-        : name === 'provenance' && PROV_KIND ? `/console/triage?tab=provenance&kind=${PROV_KIND}`
+    history.replaceState(null, '', name === 'provenance' && PROV_KIND
+        ? `/console/triage?tab=provenance&kind=${PROV_KIND}`
         : `/console/triage?tab=${name}`);
 }
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', function() {
     setTab(this.dataset.tab);
 }));
-// deep-link: ?tab=documents (or entities) opens that tab directly — the
-// restore CALL runs at the end of the documents-review script block, because
-// setTab('documents') needs runDocSearch + docsLoaded which parse later
-// (calling it here threw and silently aborted the rest of this block)
+// deep-link: ?tab=documents (or calendars/provenance) opens that tab
+// directly — the restore CALL runs at the end of the documents-review
+// script block, because setTab('documents') needs runDocSearch + docsLoaded
+// which parse later (calling it here threw and silently aborted the rest of
+// this block). initialTab is the RAW ?tab= value; the legacy mapping to the
+// surviving tabs happens at the restore site.
 const initialTab = new URLSearchParams(location.search).get('tab');
 
 // ---- Item detail modal ----
@@ -1432,7 +941,7 @@ function looksLikeHtml(text) {
 function openItemModal(uuid) {
     const item = findItem(uuid);
     if (!item) return;  // stale reference (row already filed + re-rendered)
-    const kind = itemKind(uuid);
+    const kind = 'entity';  // the only in-window items left are calendar entities
     const d = item.data || {};
     const meta = item.metadata || {};
     const title = d.subject || d.title || d.filename || d.description || d.summary || item.uuid;
@@ -1570,67 +1079,22 @@ async function loadRelabelLog() {
     }
 }
 
-// Queue sort (operator proposal 2026-11-24): 'explore' surfaces the items
-// farthest from every decided anchor first — greedy coverage of the item
-// space — so each decision adds the most new information. Preference
-// persists across sessions; the API reports what it actually applied
-// ('recent' when the sidecar predates the nn_dist signal).
-let SORT = localStorage.getItem('triageSort') || 'explore';
-
-function setSort(s) {
-    SORT = s;
-    localStorage.setItem('triageSort', s);
-    loadQueue();
-}
-
-function renderSortToggle(applied) {
-    for (const s of ['explore', 'recent']) {
-        const b = document.getElementById('sort' + s[0].toUpperCase() + s.slice(1));
-        const on = applied === s;
-        b.className = 'px-2 py-1 rounded-lg ' + (on
-            ? 'bg-gray-200 dark:bg-gray-700 font-medium text-gray-900 dark:text-gray-100'
-            : 'text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-gray-800');
-    }
-    const exp = document.getElementById('sortExplore');
-    const unavailable = SORT === 'explore' && applied !== 'explore';
-    exp.disabled = unavailable;
-    exp.title = unavailable
-        ? 'the recommendations sidecar carries no distance signal — run recommend.py to regenerate it'
-        : 'farthest-from-decided first: each decision populates the emptiest region of the item space';
-}
-
+// The retired Facts tab's ?sort=explore client wiring went with it — the
+// exploration sort needs the triage-model sidecar keyed on fact decisions,
+// and the facts window no longer exists. The unified queue orders itself
+// newest-first server-side.
 async function loadQueue() {
+    // Calendar slice (2026-12-04): the lightweight entity_type query — the
+    // container tab paints without waiting for a full Soil scan (the old
+    // facts/entities scan is retired with those tabs).
     try {
-        // Prioritize the lightweight ConversationLog query when the user is on
-        // ?tab=chats so chats paint immediately (~20ms) instead of queueing behind
-        // the ~2s sort=explore Soil scan on the single gunicorn worker.
-        const loadChats = api(`/api/v1/triage?entity_type=ConversationLog&limit=500`).then(chatsRes => {
-            CHATS = (chatsRes && chatsRes.entities) || [];
-            TOTAL_CHATS = (chatsRes && typeof chatsRes.total_entities === 'number') ? chatsRes.total_entities : CHATS.length;
-            renderChats();
-            updateSelectAll();
-        });
-        // Calendar slice (2026-12-04): same lightweight entity_type query
-        // as chats — the container tab paints without waiting for the
-        // full Soil scan.
-        const loadCalendars = api(`/api/v1/triage?entity_type=Calendar&limit=500`).then(calRes => {
-            CALENDARS = (calRes && calRes.entities) || [];
-            TOTAL_CALENDARS = (calRes && typeof calRes.total_entities === 'number') ? calRes.total_entities : CALENDARS.length;
-            renderCalendars();
-            updateSelectAll();
-        });
-        if (activeTab === 'chats') {
-            await loadChats;
-        }
-        if (activeTab === 'calendars') {
-            await loadCalendars;
-        }
-        const triageRes = await api(`/api/v1/triage?limit=200&sort=${SORT}`);
-        await loadChats;
-        await loadCalendars;
-        TRIAGE = triageRes;
-        renderTriage();
-        renderSortToggle(TRIAGE.sort || 'recent');
+        const calRes = await api(`/api/v1/triage?entity_type=Calendar&limit=500`);
+        CALENDARS = (calRes && calRes.entities) || [];
+        TOTAL_CALENDARS = (calRes && typeof calRes.total_entities === 'number') ? calRes.total_entities : CALENDARS.length;
+        document.getElementById('scopeContext').textContent =
+            `scope: Triage · ${TOTAL_CALENDARS} calendars in queue`;
+        renderCalendars();
+        updateSelectAll();
     } catch (error) {
         showError('Failed to load triage queue: ' + error.message);
     }
@@ -1880,8 +1344,21 @@ document.getElementById('staleFilter').addEventListener('change', () => runDocSe
 document.getElementById('docMoreBtn').addEventListener('click', () => runDocSearch(false));
 
 // deep-link restore (see the initialTab read in the first script block):
-// everything setTab('documents') touches is defined by here
-if (['entities', 'calendars', 'chats', 'documents', 'provenance'].includes(initialTab)) setTab(initialTab);
+// everything setTab('documents') touches is defined by here.
+// RFC-017 P2 item-5: facts/entities/chats tabs are retired — their deep
+// links redirect to the provenance unified queue, and setTab's
+// history.replaceState rewrites the address bar to ?tab=provenance so a
+// refresh never resurrects the dead tab name. Bare /console/triage now
+// opens provenance too (it owns filing); calendars/documents pass through.
+const LEGACY_TABS = { facts: 'provenance', entities: 'provenance', chats: 'provenance' };
+const initialTabResolved = initialTab ? (LEGACY_TABS[initialTab] || initialTab) : 'provenance';
+if (['calendars', 'documents', 'provenance'].includes(initialTabResolved)) {
+    setTab(initialTabResolved);
+} else {
+    // a bogus ?tab= (stale bookmark spelling, retired-tab typo) must not
+    // leave every panel hidden — fall back to the unified queue
+    setTab('provenance');
+}
 </script>
 
 {% endblock %}

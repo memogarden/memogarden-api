@@ -771,3 +771,128 @@ def test_pinned_entity_origin_skipped(client, auth_headers, core, triage_uuid):
     row = core._conn.execute(
         "SELECT data FROM entity WHERE uuid = ?", (log,)).fetchone()
     assert json.loads(row["data"]).get("scopes") == [triage_uuid]
+
+
+# ============================================================================
+# RFC-017 P2 item-5 (2026-12-07): tada task-Event queue cards + Recurrence
+# entity origins. The Facts/Entities/Chats tabs retire — these populations
+# (invisible to the FACT_TYPES universe) must stay decidable through the
+# unified queue alone.
+# ============================================================================
+
+
+def test_task_event_fact_queues_as_task_card(client, auth_headers, core, triage_uuid):
+    """Tada tasks land as Event facts with data.kind='task' (memogarden#13's
+    shape) — §4.2 Task origins, decision-ready at ingest. The queue carries
+    them as task-kind cards with member_count 0 (Events are not graph
+    members — they cannot edge into the FACT_TYPES universe)."""
+    event = _fact(core, "Event",
+                  {"title": "Pick up SPX package for HC", "kind": "task",
+                   "source_id": "tada-123", "status": "needsAction"},
+                  {"scopes": [triage_uuid]})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    cards = [e for e in body["queue"] if e["kind"] == "tasks" and not e.get("entity")]
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["origins"][0]["uuid"] == event
+    assert card["origins"][0]["type"] == "Event"
+    assert card["origins"][0]["label"] == "Pick up SPX package for HC"
+    assert card["member_count"] == 0
+    assert card["undecided"] is True and card["deriving"] is False
+    assert card["verdict"] == "not_evaluable"
+    assert card["canonical_at"]
+    assert body["counts"]["queue_by_kind"]["tasks"] == 1
+
+
+def test_gcal_events_and_decided_task_events_not_queued(client, auth_headers, core, triage_uuid):
+    """Only task-Events queue: a gcal-shaped Event (no data.kind='task')
+    stays calendar-governed (RFC-014 ladder + backfill dialog) and never
+    queues; a task-Event also carrying a non-Triage scope is decided —
+    the uniform-triage predicate excludes it, exactly like entities."""
+    _fact(core, "Event", {"title": "Dentist", "starts_at": "2026-12-10"},
+          {"scopes": [triage_uuid]})  # gcal shape: no kind='task'
+    _fact(core, "Event", {"title": "already swept", "kind": "task"},
+          {"scopes": [triage_uuid, "c66d7bc4-3c7c-4b3e-8988-33ea890273bb"]})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    assert [e for e in body["queue"] if e["kind"] == "tasks"] == []
+    assert body["counts"]["queue"] == 0
+
+
+def test_recurrence_entity_queues_and_decides_entity_only(client, auth_headers, core, triage_uuid):
+    """A triage-stamped Recurrence entity (a tada task's recurrence rule)
+    queues as a task-kind entity card; the decide stamps the ENTITY only —
+    no soil fact amend rides along (entity-only path)."""
+    finances = _scope(core, "Finances")
+    rec = _entity(core, "Recurrence",
+                  {"title": "Yuzu deworming", "rrule": "FREQ=MONTHLY",
+                   "scopes": [triage_uuid]})
+
+    body = client.get("/api/v1/triage/provenance", headers=auth_headers).get_json()
+    cards = [e for e in body["queue"] if e.get("entity") and e["kind"] == "tasks"]
+    assert len(cards) == 1
+    assert cards[0]["uuid"].endswith(rec)
+    assert cards[0]["type"] == "Recurrence"
+
+    with get_soil() as soil:
+        superseded_before = soil._get_connection().execute(
+            "SELECT COUNT(*) AS n FROM item WHERE superseded_by IS NOT NULL"
+        ).fetchone()["n"]
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": rec, "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert body["summary"]["stamped"] == 1
+    # entity-only: exactly one stamp and it is the entity — no fact ops
+    assert [r["kind"] for r in body["results"]] == ["entity"]
+
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (rec,)).fetchone()
+    assert json.loads(row["data"]).get("scopes") == [finances]
+    with get_soil() as soil:
+        superseded_after = soil._get_connection().execute(
+            "SELECT COUNT(*) AS n FROM item WHERE superseded_by IS NOT NULL"
+        ).fetchone()["n"]
+    # no soil writes: an amend would supersede a row; the entity-only path
+    # leaves Soil's fact history untouched
+    assert superseded_after == superseded_before
+
+
+def test_decide_on_task_event_origin_stamps_the_fact(client, auth_headers, core, triage_uuid):
+    """The decide verb's Event-task route: an Event fact outside FACT_TYPES
+    maps to None in collect_trees, so the verb amends the single fact
+    directly (resolve_live → read → amend metadata.scopes) and attributes
+    one decide Action with params.target = the origin uuid as sent."""
+    finances = _scope(core, "Finances")
+    event = _fact(core, "Event",
+                  {"title": "Pick up SPX package for HC", "kind": "task"},
+                  {"scopes": [triage_uuid], "source": "tada"})
+
+    res = client.post("/api/v1/triage/provenance/decide",
+                      headers=auth_headers,
+                      json={"origin_uuid": event, "scope": finances})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["failures"] == []
+    assert body["summary"]["stamped"] == 1
+    assert len(body["results"]) == 1
+    assert body["results"][0]["kind"] == "fact"
+
+    with get_soil() as soil:
+        # the amend supersedes — read the NEW version (system#14 trap)
+        stamped = soil.get_fact(
+            body["results"][0]["new_uuid"].removeprefix("soil_"))
+        assert stamped.metadata["scopes"] == [finances]
+        assert stamped.data["kind"] == "task"  # data rides the amend untouched
+        rows = soil._get_connection().execute(
+            """SELECT data FROM item WHERE _type = 'Action'
+               AND superseded_by IS NULL
+               AND json_extract(data, '$.operation') = 'decide'"""
+        ).fetchall()
+    targets = [(json.loads(r["data"]).get("params") or {}).get("target")
+               for r in rows]
+    assert event in targets
