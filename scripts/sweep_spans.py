@@ -24,10 +24,14 @@ from pathlib import Path
 
 from api import artifact_spans
 
-LOCK_DIR = Path(
-    os.environ.get("MEMOGARDEN_DATA_DIR")
-    or Path.home() / ".local/share/memogarden"
-) / "spans"
+# Pin the data dir BEFORE importing-adjacent core access: get_core()
+# resolves near-cwd without it (the system service unit sets this env;
+# manual runs from a repo cwd would otherwise create/read an empty DB).
+os.environ.setdefault(
+    "MEMOGARDEN_DATA_DIR", str(Path.home() / ".local/share/memogarden")
+)
+
+LOCK_DIR = Path(os.environ["MEMOGARDEN_DATA_DIR"]) / "spans"
 LOCK_FILE = LOCK_DIR / "sweep.lock"
 BUDGET_S = float(os.environ.get("SPAN_SWEEP_BUDGET_S", "300"))
 
@@ -58,7 +62,12 @@ def main() -> int:
     args = parser.parse_args()
 
     LOCK_DIR.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open("a+") as lock, fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB):
+    with LOCK_FILE.open("a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("sweep already running; skipping tick")
+            return 0
         result = artifact_spans.run_sweep(limit=args.limit, budget_s=args.budget, log=log)
     if args.json:
         print(json.dumps(result))
