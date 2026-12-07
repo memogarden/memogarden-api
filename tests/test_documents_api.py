@@ -102,8 +102,11 @@ def _make_artifact(core, label: str, file_uuid: str | None = None,
         "content_type": "text/markdown",
         "scopes": scopes or [],
         "doc_class": "statement",
-        "classification": {"method": "rules-v1", "confidence": "high",
-                           "evidence": [], "mixed": False},
+        "classification": {"method": "rules-v2", "confidence": "high",
+                           "evidence": [],
+                           "structure": {"tables": 1, "transaction_tables": 0,
+                                         "transaction_rows": 0},
+                           "institution": None, "period": None},
     }
     if file_uuid:
         data["source"] = {"file_uuid": file_uuid,
