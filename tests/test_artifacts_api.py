@@ -194,6 +194,40 @@ def test_list_rejects_bad_has_transactions(client, core, auth_headers):
     assert r.status_code == 400
 
 
+def test_search_type_filters_and_structure_less_rows(client, core, auth_headers):
+    """The ladder re-checks enforce the same predicates on the FTS/keyword
+    paths, and a row with NO structure block at all (a pre-migration
+    rules-v1 stamp) matches has_transactions=false — the COALESCE→0 edge."""
+    _make_artifact(core, "Tabled statement", "bank rows table",
+                   doc_class="statement")
+    legacy_uuid = _make_artifact(core, "Legacy v1 row", "bank rows legacy",
+                                 doc_class="statement")
+    # simulate the pre-migration stamp: no structure/institution/period
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (legacy_uuid,)).fetchone()
+    data = json.loads(row["data"])
+    data["classification"].pop("structure", None)
+    data["classification"].pop("institution", None)
+    data["classification"].pop("period", None)
+    core.entity.update_data(legacy_uuid, data)
+    core._conn.commit()
+
+    with_tx = client.get(
+        "/api/v1/artifacts/search?q=rows&has_transactions=true",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in with_tx["results"]] == ["Tabled statement"]
+
+    without_tx = client.get(
+        "/api/v1/artifacts/search?q=rows&has_transactions=false",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in without_tx["results"]] == ["Legacy v1 row"]
+
+    by_inst = client.get(
+        "/api/v1/artifacts/search?q=rows&institution=DBS%20POSB",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in by_inst["results"]] == ["Tabled statement"]
+
+
 # ============================================================================
 # Detail + source fact
 # ============================================================================
