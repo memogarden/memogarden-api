@@ -22,11 +22,14 @@ no scopes at all don't vote but make an otherwise-uniform tree
 
 The unified queue (RFC-017 Phase 2): decision-ready origins that are still
 undecided — uniform-Triage trees plus Triage-stamped singles — join
-entity origins (ConversationLog/Calendar/Task, no derivation, §4.5
-decision-ready at ingest). Undecided ≡ the Triage stamp (operator ruling:
-``[]`` is a decision whose content is nothing; scopeless is pre-policy
-legacy). The §4.5 gate blocks queue entry while a non-parked Document
-lacks its Artifact successor (derivation in flight).
+entity origins (ConversationLog/Calendar/Task/Recurrence, no derivation,
+§4.5 decision-ready at ingest) and tada task-Events (Event facts with
+``data.kind='task'``, memogarden#13's shape — §4.2 Task origins,
+deliberately outside FACT_TYPES so gcal Events stay calendar-governed).
+Undecided ≡ the Triage stamp (operator ruling: ``[]`` is a decision whose
+content is nothing; scopeless is pre-policy legacy). The §4.5 gate blocks
+queue entry while a non-parked Document lacks its Artifact successor
+(derivation in flight).
 """
 
 import json
@@ -49,7 +52,9 @@ TRIAGE_MARK = "Triage"
 # Kind chips for the unified queue (RFC-017 Phase 2): view-only grouping of
 # origins. Chats/calendars/tasks are core-entity origins (no derivation —
 # decision-ready at ingest, §4.5); Notes and authored Artifacts are the
-# authored surfaces.
+# authored surfaces. Tada tasks land as Event facts with data.kind='task'
+# (memogarden#13's shape) — they are §4.2 Task origins, so they join the
+# queue as task-kind cards rather than staying Facts-tab-only.
 ORIGIN_KINDS = {
     "Email": "emails",
     "File": "files",
@@ -60,9 +65,12 @@ ORIGIN_KINDS = {
     "ConversationLog": "chats",
     "Calendar": "calendars",
     "Task": "tasks",
+    "Event": "tasks",
+    "Recurrence": "tasks",
 }
-# Core entity types that act as origins in the unified queue.
-ENTITY_ORIGIN_TYPES = ("ConversationLog", "Calendar", "Task")
+# Core entity types that act as origins in the unified queue. Recurrence =
+# a tada task's recurrence rule entity — stamps entity-only like the others.
+ENTITY_ORIGIN_TYPES = ("ConversationLog", "Calendar", "Task", "Recurrence")
 
 
 def _loads(value):
@@ -217,9 +225,11 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
         {verdict, scopes, origins, members, member_count, kind, undecided,
         deriving} with per-member
         {uuid, kind, type, label, scope, scopes, origin, parent, depth}.
-        The queue holds decision-ready undecided origins: 1-member singles
-        and uniform-Triage trees (newest first); entity_queue holds
-        Triage-stamped ConversationLog/Calendar/Task cards.
+        The queue holds decision-ready undecided origins: 1-member singles,
+        uniform-Triage trees (newest first), and tada task-Event cards
+        (member_count 0 — Events are not graph members; a decide stamps
+        the single fact); entity_queue holds Triage-stamped
+        ConversationLog/Calendar/Task/Recurrence cards.
     """
     scope_labels = {}
     for row in core_conn.execute(
@@ -445,6 +455,65 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
             "canonical_at": m.get("canonical_at"),
         })
 
+    # ---- tada task-Events (§4.2 Task origins, memogarden#13's shape) -----
+    # Tada tasks land as Event facts with data.kind='task', decision-ready
+    # at ingest. Event is deliberately NOT in FACT_TYPES (gcal Events must
+    # stay governed by the calendars tab and the RFC-014 ladder/backfill
+    # dialog, not the queue), so these facts are neither universe members
+    # nor singles-pass candidates — the singles pass only walks `members`.
+    # There is no zero-edge check to make here: an Event cannot edge into
+    # the graph at all (both edge endpoints must be members), so every hit
+    # is trivially its own tree of one. The members/nodes exclusions below
+    # are pure belt-and-braces for that same reason. The json_each +
+    # NOT EXISTS idiom mirrors the entity pass: an Event that ALSO carries
+    # a non-Triage scope is decided, not undecided. Card fields mirror the
+    # singles pass exactly (what the console's generic queue renderer
+    # reads); member_count is 0 because the Event is not a graph member —
+    # a decide on the origin stamps the single fact (decide-verb amend
+    # path in api/v1/operator.py).
+    for row in soil_conn.execute(
+        """SELECT uuid, canonical_at, realized_at, data, metadata FROM item
+           WHERE superseded_by IS NULL AND _type = 'Event'
+           AND json_extract(data, '$.kind') = 'task'
+           AND EXISTS (SELECT 1 FROM json_each(metadata, '$.scopes') je
+                       WHERE je.value = ?)
+           AND NOT EXISTS (SELECT 1 FROM json_each(metadata, '$.scopes') je2
+                           WHERE je2.value <> ?)""",
+        (triage_uuid, triage_uuid),
+    ):
+        prefixed = uid.add_soil_prefix(uid.strip_prefix(row["uuid"]))
+        # Belt-and-braces (see pass comment): Events can be neither.
+        if prefixed in members or prefixed in nodes:
+            continue
+        data = _loads(row["data"])
+        meta = _loads(row["metadata"])
+        label = (data.get("title") or data.get("name") or row["uuid"])[:70]
+        kind = queue_by_kind("Event")
+        counts["queue"] += 1
+        origin_view = {
+            "uuid": prefixed,
+            "kind": "fact",
+            "type": "Event",
+            "label": label,
+            "scope": TRIAGE_MARK,
+            "scopes": [triage_uuid],
+            "pinned": bool(meta.get("pinned")),
+            "origin": True,
+            "parent": None,
+            "depth": 0,
+        }
+        queue_trees.append({
+            "verdict": "not_evaluable",
+            "kind": kind,
+            "scopes": [],
+            "origins": [origin_view],
+            "members": [origin_view],
+            "member_count": 0,
+            "undecided": True,
+            "deriving": False,
+            "canonical_at": row["canonical_at"] or row["realized_at"],
+        })
+
     # ---- entity origins (chats/calendars/tasks, RFC-017 Phase 2) ---------
     # Not part of the fact universe (no derivation — decision-ready at
     # ingest, §4.5); undecided ≡ the Triage stamp, same predicate as the
@@ -454,7 +523,8 @@ def resolve_provenance_trees(soil_conn, core_conn, triage_uuid: str) -> dict:
     entity_queue: list[dict] = []
     for row in core_conn.execute(
         f"""SELECT uuid, type, created_at, data FROM entity
-            WHERE superseded_by IS NULL AND type IN (?, ?, ?)
+            WHERE superseded_by IS NULL
+            AND type IN ({",".join("?" * len(ENTITY_ORIGIN_TYPES))})
             AND EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je
                         WHERE je.value = ?)
             AND NOT EXISTS (SELECT 1 FROM json_each(data, '$.scopes') je2
