@@ -122,7 +122,11 @@ def _resolve_scope_ref(scope_ref: str) -> str:
 
 
 def _artifact_row(entity: dict) -> dict:
-    """Console row shape for one live Artifact entity (no content)."""
+    """Console row shape for one live Artifact entity (no content).
+
+    C1 (register, amends A2): the classification object carries
+    structure/institution/period item metadata; `category` is retired
+    and `mixed` no longer exists as a value or flag."""
     data = entity.get("data") or {}
     extraction = data.get("extraction") or {}
     classification = data.get("classification") or {}
@@ -130,10 +134,11 @@ def _artifact_row(entity: dict) -> dict:
     return {
         "uuid": uid.add_core_prefix(entity["uuid"]),
         "label": data.get("label") or "",
-        "category": data.get("category") or "unknown",
         "doc_class": data.get("doc_class") or "unknown",
-        "mixed": bool(classification.get("mixed")),
         "confidence": classification.get("confidence"),
+        "structure": classification.get("structure"),
+        "institution": classification.get("institution"),
+        "period": classification.get("period"),
         "scopes": data.get("scopes") or [],
         "pages": extraction.get("pages"),
         "seconds": extraction.get("seconds"),
@@ -247,15 +252,78 @@ def _jwt_actor() -> str:
     return getattr(g, "actor", "") or ""
 
 
+# C1 (register, amends A2 — provisional): the classification object's
+# structure/institution/period tags are queryable item metadata. One
+# dict threads through the list/lexical/keyword paths as a single
+# argument; the ladder re-checks decide on the LIVE row, never a cached
+# projection.
+_TYPE_FILTER_PATHS = {
+    "institution": "$.classification.institution",
+    "period": "$.classification.period",
+}
+
+
+def _parse_type_filters() -> dict:
+    """?has_transactions=true|false · ?institution= / ?period= equality."""
+    out: dict = {}
+    ht = (request.args.get("has_transactions") or "").strip().lower()
+    if ht not in ("", "true", "false"):
+        raise ValidationError(
+            "has_transactions must be true or false",
+            {"has_transactions": ht},
+        )
+    if ht:
+        out["has_transactions"] = ht
+    for key in _TYPE_FILTER_PATHS:
+        val = (request.args.get(key) or "").strip()
+        if val:
+            out[key] = val
+    return out
+
+
+def _type_filter_where(tf: dict) -> tuple[list, list]:
+    """SQL WHERE clauses + params for the type filters (_list_entities)."""
+    where: list = []
+    params: list = []
+    ht = tf.get("has_transactions")
+    if ht == "true":
+        where.append("COALESCE(json_extract(data, "
+                     "'$.classification.structure.transaction_rows'), 0) > 0")
+    elif ht == "false":
+        where.append("COALESCE(json_extract(data, "
+                     "'$.classification.structure.transaction_rows'), 0) = 0")
+    for key, path in _TYPE_FILTER_PATHS.items():
+        if key in tf:
+            where.append(f"json_extract(data, '{path}') = ?")
+            params.append(tf[key])
+    return where, params
+
+
+def _type_filter_match(entity: dict, tf: dict) -> bool:
+    """Re-check predicate for the lexical/keyword ladders."""
+    cls = (entity.get("data") or {}).get("classification") or {}
+    rows = (cls.get("structure") or {}).get("transaction_rows") or 0
+    ht = tf.get("has_transactions")
+    if ht == "true" and rows <= 0:
+        return False
+    if ht == "false" and rows > 0:
+        return False
+    for key in _TYPE_FILTER_PATHS:
+        if key in tf and (cls.get(key) or "") != tf[key]:
+            return False
+    return True
+
+
 @artifacts_bp.get("")
 def list_artifacts():
     """List live Artifact documents, newest first.
 
     ?doc_class= filter (statement/overview/bill/notice/policy/document/
-    mixed/unknown) · ?scope= narrow-to-scope filter · ?limit/?offset
-    page. Visibility runs the §4.5 predicate post-fetch (SG-10) — the
-    total reflects the fetched window when filtering hides rows (the
-    same trade-off handle_query documents).
+    unknown) · ?has_transactions=true|false (structure tag) ·
+    ?institution= / ?period= equality · ?scope= narrow-to-scope filter ·
+    ?limit/?offset page. Visibility runs the §4.5 predicate post-fetch
+    (SG-10) — the total reflects the fetched window when filtering
+    hides rows (the same trade-off handle_query documents).
     """
     _authenticate_jwt()
     limit = _int_arg("limit", 50, _LIST_LIMIT_CAP)
@@ -266,11 +334,13 @@ def list_artifacts():
         raise ValidationError(
             "review must be 'pending'", {"review": review},
         )
+    type_filters = _parse_type_filters()
     scope_ref = (request.args.get("scope") or "").strip()
     scope_uuid = _resolve_scope_ref(scope_ref) if scope_ref else None
 
     entities, total = _list_entities(
-        doc_class, scope_uuid, limit, offset, review_pending=(review == "pending")
+        doc_class, scope_uuid, limit, offset, review_pending=(review == "pending"),
+        type_filters=type_filters,
     )
     entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
     rows = [_artifact_row(e) for e in entities]
@@ -291,7 +361,9 @@ def list_artifacts():
 def search_artifacts():
     """Document search for the console Documents tab.
 
-    ?q= text query · ?scope= filter · ?doc_class= filter · ?limit/?offset.
+    ?q= text query · ?scope= filter · ?doc_class= filter ·
+    ?has_transactions=true|false · ?institution= / ?period= equality ·
+    ?limit/?offset.
     Ladder, degrading downward never upward: lexical (entity_fts BM25 —
     the runtime-ensured internal index) → keyword_fallback (LIKE via
     core.entity.search) → recent (no query). Lexical hits are re-checked
@@ -307,6 +379,7 @@ def search_artifacts():
         raise ValidationError(
             "review must be 'pending'", {"review": review},
         )
+    type_filters = _parse_type_filters()
     review_pending = review == "pending"
     scope_ref = (request.args.get("scope") or "").strip()
     limit = _int_arg("limit", 50, _SEARCH_LIMIT_CAP)
@@ -321,7 +394,8 @@ def search_artifacts():
 
     if not q:
         entities, total = _list_entities(
-            doc_class, scope_uuid, limit, offset, review_pending=review_pending
+            doc_class, scope_uuid, limit, offset, review_pending=review_pending,
+            type_filters=type_filters,
         )
         entities = filter_visible(entities, _jwt_actor(), lambda e: (e.get("data") or {}).get("scopes"))
         rows = [_artifact_row(e) for e in entities]
@@ -363,7 +437,8 @@ def search_artifacts():
                 mode = "keyword_fallback"
             else:
                 rows, next_offset, has_more = _lexical_page(
-                    q, limit, offset, scope_uuid, doc_class, review_pending
+                    q, limit, offset, scope_uuid, doc_class, review_pending,
+                    type_filters,
                 )
         except (AttributeError, sqlite3.DatabaseError) as e:
             # DatabaseError covers OperationalError and FTS5 corruption
@@ -374,7 +449,7 @@ def search_artifacts():
 
         if mode == "keyword_fallback":
             rows = _keyword_page(q, limit, offset, scope_uuid, doc_class,
-                                 review_pending)
+                                 review_pending, type_filters)
 
         _annotate_documents(rows)
         if stale_filter in ("true", "false"):
@@ -398,7 +473,8 @@ def search_artifacts():
 
 
 def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
-                  doc_class: str, review_pending: bool = False):
+                  doc_class: str, review_pending: bool = False,
+                  type_filters: dict | None = None):
     """One page of the ranked candidate list, starting at candidate
     position `offset`.
 
@@ -434,6 +510,8 @@ def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
                     continue
                 if doc_class and (entity["data"].get("doc_class") or "unknown") != doc_class:
                     continue
+                if type_filters and not _type_filter_match(entity, type_filters):
+                    continue
                 if review_pending and (entity["data"].get("classification") or {}).get("review"):
                     continue
                 if not _visible(entity):
@@ -450,7 +528,8 @@ def _lexical_page(q: str, limit: int, offset: int, scope_uuid: str | None,
 
 
 def _keyword_page(q: str, limit: int, offset: int, scope_uuid: str | None,
-                  doc_class: str, review_pending: bool = False) -> list:
+                  doc_class: str, review_pending: bool = False,
+                  type_filters: dict | None = None) -> list:
     """The LIKE recall tail (core.entity.search has no offset, so the
     window is fetched whole and sliced — pages stay duplicate-free)."""
     with get_core() as core:
@@ -462,6 +541,7 @@ def _keyword_page(q: str, limit: int, offset: int, scope_uuid: str | None,
         e for e in entities
         if e.get("type") == "Artifact"
         and (not doc_class or (e.get("data") or {}).get("doc_class", "unknown") == doc_class)
+        and (not type_filters or _type_filter_match(e, type_filters))
         and (not scope_uuid or scope_uuid in [
             uid.strip_prefix(s) for s in (e.get("data") or {}).get("scopes") or []
         ])
@@ -472,18 +552,24 @@ def _keyword_page(q: str, limit: int, offset: int, scope_uuid: str | None,
 
 
 def _list_entities(doc_class: str, scope_uuid: str | None, limit: int,
-                   offset: int, review_pending: bool = False):
+                   offset: int, review_pending: bool = False,
+                   type_filters: dict | None = None):
     """The list query behind ?recent mode and GET /artifacts.
 
     Self-contained raw query (query_with_filters cannot express the
     review-pending IS NULL clause). review_pending drops artifacts that
     already carry a classification.review verdict — the triage queue's
-    'still to look at' semantics."""
+    'still to look at' semantics. type_filters carry the C1
+    structure/institution/period equality predicates."""
     where = ["type = 'Artifact'", "superseded_by IS NULL"]
     params: list = []
     if doc_class:
         where.append("json_extract(data, '$.doc_class') = ?")
         params.append(doc_class)
+    if type_filters:
+        extra_where, extra_params = _type_filter_where(type_filters)
+        where.extend(extra_where)
+        params.extend(extra_params)
     if review_pending:
         where.append(
             "json_extract(data, '$.classification.review.verdict') IS NULL"

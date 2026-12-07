@@ -51,15 +51,19 @@ def _make_file_fact(filename: str, sha256: str, content_path: str | None,
 
 def _make_artifact(core, label: str, content: str, scopes: list | None = None,
                    doc_class: str = "unknown", file_uuid: str | None = None,
-                   sha256: str | None = None) -> str:
+                   sha256: str | None = None,
+                   transaction_rows: int = 5) -> str:
     data = {
         "label": label,
         "content": content,
         "content_type": "text/markdown",
         "scopes": scopes or [],
         "doc_class": doc_class,
-        "classification": {"method": "rules-v1", "confidence": "high",
-                           "evidence": ["test fixture"], "mixed": False},
+        "classification": {"method": "rules-v2", "confidence": "high",
+                           "evidence": ["test fixture"],
+                           "structure": {"tables": 2, "transaction_tables": 1,
+                                         "transaction_rows": transaction_rows},
+                           "institution": "DBS POSB", "period": "2026-11"},
         "extraction": {"engine": "docling", "version": "2.153.0",
                        "pages": 2, "seconds": 40.0, "truncated": False},
     }
@@ -145,6 +149,83 @@ def test_list_doc_class_and_scope_filters(client, core, auth_headers):
     by_builtin = client.get(
         "/api/v1/artifacts?scope=Household", headers=auth_headers).get_json()
     assert [a["label"] for a in by_builtin["artifacts"]] == ["Bill B"]
+
+
+def test_list_type_filters_structure_institution_period(client, core, auth_headers):
+    """C1 (register, amends A2): the classification object's
+    structure/institution/period tags are queryable item metadata; the
+    retired `category`/`mixed` keys are gone from the projection."""
+    _make_artifact(core, "Tabled statement", "rows of charges",
+                   doc_class="statement")                    # fixture: 5 rows
+    _make_artifact(core, "Quiet statement", "empty sections",
+                   doc_class="statement", transaction_rows=0)
+
+    with_tx = client.get(
+        "/api/v1/artifacts?has_transactions=true",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in with_tx["artifacts"]] == ["Tabled statement"]
+
+    without_tx = client.get(
+        "/api/v1/artifacts?has_transactions=false",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in without_tx["artifacts"]] == ["Quiet statement"]
+
+    by_inst = client.get(
+        "/api/v1/artifacts?institution=DBS%20POSB",
+        headers=auth_headers).get_json()
+    assert {a["label"] for a in by_inst["artifacts"]} == {
+        "Tabled statement", "Quiet statement"}
+
+    by_period = client.get(
+        "/api/v1/artifacts?period=2026-11", headers=auth_headers).get_json()
+    assert len(by_period["artifacts"]) == 2
+    row = next(a for a in by_period["artifacts"]
+               if a["label"] == "Tabled statement")
+    assert row["structure"]["transaction_rows"] == 5
+    assert row["institution"] == "DBS POSB"
+    assert row["period"] == "2026-11"
+    assert "mixed" not in row and "category" not in row
+
+
+def test_list_rejects_bad_has_transactions(client, core, auth_headers):
+    _make_artifact(core, "x", "hello")
+    r = client.get("/api/v1/artifacts?has_transactions=maybe",
+                   headers=auth_headers)
+    assert r.status_code == 400
+
+
+def test_search_type_filters_and_structure_less_rows(client, core, auth_headers):
+    """The ladder re-checks enforce the same predicates on the FTS/keyword
+    paths, and a row with NO structure block at all (a pre-migration
+    rules-v1 stamp) matches has_transactions=false — the COALESCE→0 edge."""
+    _make_artifact(core, "Tabled statement", "bank rows table",
+                   doc_class="statement")
+    legacy_uuid = _make_artifact(core, "Legacy v1 row", "bank rows legacy",
+                                 doc_class="statement")
+    # simulate the pre-migration stamp: no structure/institution/period
+    row = core._conn.execute(
+        "SELECT data FROM entity WHERE uuid = ?", (legacy_uuid,)).fetchone()
+    data = json.loads(row["data"])
+    data["classification"].pop("structure", None)
+    data["classification"].pop("institution", None)
+    data["classification"].pop("period", None)
+    core.entity.update_data(legacy_uuid, data)
+    core._conn.commit()
+
+    with_tx = client.get(
+        "/api/v1/artifacts/search?q=rows&has_transactions=true",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in with_tx["results"]] == ["Tabled statement"]
+
+    without_tx = client.get(
+        "/api/v1/artifacts/search?q=rows&has_transactions=false",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in without_tx["results"]] == ["Legacy v1 row"]
+
+    by_inst = client.get(
+        "/api/v1/artifacts/search?q=rows&institution=DBS%20POSB",
+        headers=auth_headers).get_json()
+    assert [a["label"] for a in by_inst["results"]] == ["Tabled statement"]
 
 
 # ============================================================================

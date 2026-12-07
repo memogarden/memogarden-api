@@ -73,7 +73,7 @@
 <div id="docsPanel" class="hidden">
     <p class="text-sm text-gray-600 dark:text-gray-400 mb-3">
         Artifact identification review — was each document properly
-        identified? <b>mixed</b> and <b>unknown</b> need your eyes first.
+        identified? <b>unknown</b> classes need your eyes first.
         <b>Remediate</b> re-extracts via GLM-OCR (mints a superseding
         Document), <b>OK</b> accepts — both clear the row and log the
         verdict for eval; remediation patterns feed the autodetection rules.
@@ -82,8 +82,7 @@
         <input id="docQ" type="search" placeholder="Search documents…"
                class="flex-1 min-w-[12rem] border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-1.5 text-sm bg-transparent">
         <select id="docClassFilter" class="border border-gray-300 dark:border-gray-600 rounded-lg px-2 py-1.5 text-sm bg-transparent">
-            <option value="mixed" selected>mixed (needs review)</option>
-            <option value="">any class</option>
+            <option value="" selected>any class</option>
             <option value="statement">statement</option>
             <option value="overview">overview</option>
             <option value="bill">bill</option>
@@ -1150,7 +1149,7 @@ function renderDocList(items, append) {
         <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-2.5 cursor-pointer hover:ring-1 hover:ring-gray-300 dark:hover:ring-gray-700 ${currentDoc === it.uuid ? 'ring-2 ring-blue-500' : ''}" data-uuid="${esc(it.uuid)}">
             <div class="text-sm font-medium text-gray-900 dark:text-gray-100 break-words">${esc(it.label || it.uuid)}</div>
             <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-                <span class="${it.doc_class === 'mixed' ? 'text-amber-600 dark:text-amber-400 font-medium' : ''}">${esc(it.doc_class)}</span>${it.document_stale ? ' <span class="text-rose-600 dark:text-rose-400 font-medium" title="linked Document superseded — may be stale">⧗ stale</span>' : ''} · ${it.pages ? esc(it.pages) + 'p · ' : ''}${fmtTime(it.updated_at)}
+                <span>${esc(it.doc_class)}</span>${it.document_stale ? ' <span class="text-rose-600 dark:text-rose-400 font-medium" title="linked Document superseded — may be stale">⧗ stale</span>' : ''} · ${it.pages ? esc(it.pages) + 'p · ' : ''}${fmtTime(it.updated_at)}
                 ${scopeChips(it.scopes) ? '· ' + scopeChips(it.scopes) : ''}
             </div>
             <div class="flex gap-1.5 mt-1.5">
@@ -1212,14 +1211,18 @@ async function selectDoc(uuid, rowNode) {
         const d = await r.json();
         const a = d.artifact, sf = d.source_fact || {}, cls = a.classification || {};
         const stale = d.document && !d.document.live;
+        const struct = cls.structure || {};
+        const ledger = struct.transaction_tables ? ` · ${struct.transaction_tables} ledger${struct.transaction_tables === 1 ? '' : 's'}/${struct.transaction_rows} rows` : '';
         const meta = [
             esc(a.doc_class) + (cls.confidence ? ` (${cls.confidence})` : ''),
+            cls.institution ? esc(cls.institution) : '',
+            cls.period ? esc(cls.period) : '',
             a.pages ? esc(a.pages) + ' pages' : '',
             a.truncated ? 'truncated' : '',
             sf.filename ? esc(sf.filename) : '',
             sf.size ? Math.round(sf.size / 1024) + ' KB' : '',
             fmtTime(a.updated_at),
-        ].filter(Boolean).join(' · ');
+        ].filter(Boolean).join(' · ') + ledger;
         pane.innerHTML = `
             <div class="flex justify-between items-start gap-3">
                 <h3 class="text-base font-semibold text-gray-900 dark:text-gray-100 break-words">${esc(a.label || a.uuid)}</h3>
