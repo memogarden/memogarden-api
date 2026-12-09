@@ -20,8 +20,10 @@ Verbs:
 - reconcile: create the edge (idempotent on the (tx, row) pair)
 - unreconcile: remove the edge
 - match.candidates: read-only proposal of candidate transactions per
-  row (amount magnitude ± tolerance, period ± 1 month window, desc
-  token overlap) — NEVER links anything
+  row — hard filters are the period ± 1 month window and the amount
+  tolerance; description overlap only ranks and low-confidence-flags
+  candidates, it never excludes (operator ruling 2026-12-09) — NEVER
+  links anything
 - stmt.completeness: row-centric linked/unlinked rollup for one
   statement artifact (complete = zero unlinked rows)
 """
@@ -55,9 +57,18 @@ RECONCILE_KIND = "reconciled_by"
 # entities carry full precision — 1 cent of drift is the same row.
 AMOUNT_TOLERANCE = 0.011
 
-# Minimum description token-overlap ratio for a candidate to survive
-# the (optional) desc filter; either side empty → no desc signal.
-DESC_OVERLAP_FLOOR = 0.3
+# Description token-overlap scores below this mark a candidate
+# low_confidence. Descriptions RANK candidates, they never gate them
+# (operator ruling 2026-12-09): every hard-filter survivor is proposed,
+# and an empty description on either side scores 0.0 → low confidence,
+# not exclusion.
+LOW_CONFIDENCE_FLOOR = 0.3
+
+# Flood guard: candidates kept per row after the sorted hard-filter
+# pool — a repetitive statement can match hundreds of transactions on
+# amount+period alone; the response keeps the best slice and reports
+# truncated: true on the row.
+_CANDIDATE_POOL_CAP = 50
 
 # Candidate scan bounds: live Transaction entities are walked in pages
 # through the Core public API (no LIKE over data JSON there); this cap
@@ -369,22 +380,33 @@ def handle_match_candidates(request: MatchCandidatesRequest,
 
     Read-only (no audit fact — pure proposal, zero state change, and it
     may be called speculatively per row). For each requested row the
-    candidates are live Transaction entities that:
+    candidates are the live Transaction entities that pass the hard
+    filters:
 
     (a) fall inside the artifact `classification.period` month ± 1
         (month-prefix match; skipped entirely when the artifact has no
         period),
     (b) match the row's amount magnitude within ± 0.011 (tx amounts are
-        signed; statement rows are magnitudes),
-    (c) pass the optional description similarity (token overlap
-        >= 0.3, or either side empty → no desc signal).
+        signed; statement rows are magnitudes).
 
-    Each candidate carries date_match (row's DD == tx's DD; unknown row
-    date counts as a match) and exact_date (full date equality), and
-    score (desc token overlap). Sorted date_match desc, then score
-    desc, capped at `limit`. The response also carries the row's
-    existing reconciled_by target pointers so the caller sees current
-    link state. NEVER links anything.
+    Descriptions never gate (operator ruling 2026-12-09): the row/tx
+    description token overlap (Jaccard) is a RANKING signal only —
+    every hard-filter survivor is proposed, flagged `low_confidence`
+    when the overlap is weak (< LOW_CONFIDENCE_FLOOR, which also covers
+    an empty description on either side, where the score is 0.0). Each
+    candidate carries date_match (row's DD == tx's DD; unknown row date
+    counts as a match) and exact_date (full date equality).
+
+    Candidates sort by low_confidence ascending (confident first),
+    date_match descending, exact_date descending, score descending,
+    transaction_date ascending. A row pool larger than
+    _CANDIDATE_POOL_CAP keeps the best 50 by that order and reports
+    truncated: true; the optional min_score request field then drops
+    weak-score candidates from the final list (it never affects what
+    was scanned), and `limit` caps the response. The response also
+    carries the row's existing reconciled_by target pointers so the
+    caller sees current link state, plus a `matcher` descriptor naming
+    the mode. NEVER links anything.
     """
     artifact, tables = _load_artifact_with_tables(request.artifact)
     artifact_plain = uid.strip_prefix(artifact["uuid"])
@@ -428,12 +450,13 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                             tx_date.startswith(f"{m}-") for m in window):
                         continue
 
+                # Description overlap RANKS, it never gates (operator
+                # ruling 2026-12-09): every hard-filter survivor stays a
+                # candidate — weak overlap just marks low confidence
+                # (an empty description on either side scores 0.0).
                 score = _desc_overlap(row.get("desc") or "",
                                       tdata.get("description") or "")
-                both_have_desc = bool((row.get("desc") or "").strip()) \
-                    and bool((tdata.get("description") or "").strip())
-                if both_have_desc and score < DESC_OVERLAP_FLOOR:
-                    continue
+                low_confidence = score < LOW_CONFIDENCE_FLOOR
 
                 tx_day = (tx_date[8:10]
                           if tx_date and len(tx_date) >= 10 else None)
@@ -451,9 +474,28 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     "date_match": date_match,
                     "exact_date": exact_date,
                     "score": score,
+                    "low_confidence": low_confidence,
                 })
 
-        candidates.sort(key=lambda c: (not c["date_match"], -c["score"]))
+        candidates.sort(key=lambda c: (
+            c["low_confidence"],
+            not c["date_match"],
+            not c["exact_date"],
+            -c["score"],
+            c["transaction_date"] or "",
+        ))
+
+        # Flood guard: keep the best _CANDIDATE_POOL_CAP by the sort
+        # order and tell the caller the pool was truncated.
+        truncated = False
+        if len(candidates) > _CANDIDATE_POOL_CAP:
+            candidates = candidates[:_CANDIDATE_POOL_CAP]
+            truncated = True
+
+        if request.min_score > 0.0:
+            candidates = [c for c in candidates
+                          if c["score"] >= request.min_score]
+
         candidates = candidates[:request.limit]
 
         rows_result.append({
@@ -465,6 +507,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
             "amount": row_amount,
             "direction": row.get("direction"),
             "candidates": candidates,
+            "truncated": truncated,
         })
 
     return {
@@ -472,6 +515,8 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         "period": period,
         "rows": rows_result,
         "linked": linked,
+        "matcher": {"desc": "rank-only",
+                    "hard_filters": ["period", "amount"]},
     }
 
 
