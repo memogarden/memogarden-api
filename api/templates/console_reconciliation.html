@@ -154,7 +154,7 @@ function renderList(statements) {
                 '<td class="px-3 py-2"><button class="text-left text-blue-600 dark:text-blue-400 hover:underline font-medium" onclick="openDetail(\'' + esc(s.uuid) + '\')">' + esc(s.label || '(unlabelled statement)') + '</button></td>' +
                 '<td class="px-3 py-2 text-gray-600 dark:text-gray-400">' + esc(s.institution || '—') + '</td>' +
                 '<td class="px-3 py-2 whitespace-nowrap text-gray-600 dark:text-gray-400">' + esc(s.period || '—') + '</td>' +
-                '<td class="px-3 py-2 whitespace-nowrap">' + s.total_rows + ' rows · ' + s.linked_rows + ' linked · ' + s.explained_rows + ' explained ' + openBadge + '</td>' +
+                '<td class="px-3 py-2 whitespace-nowrap">' + s.total_rows + ' rows · ' + s.linked_rows + ' linked · ' + s.explained_rows + ' explained ' + (s.superseded_rows > 0 ? '· ' + s.superseded_rows + ' sup ' : '') + openBadge + '</td>' +
                 '<td class="px-3 py-2 whitespace-nowrap text-gray-600 dark:text-gray-400">' +
                     '<span class="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300">' + s.candidate_rows + ' cand</span> ' +
                     '<span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300">' + s.manual_rows + ' man</span></td>' +
@@ -221,10 +221,12 @@ function renderDetail() {
     const meta = [DETAIL.institution, DETAIL.period].filter(x => x != null && x !== '').join(' · ');
     document.getElementById('detailMeta').textContent = meta || '';
     const c = DETAIL.counts || {};
+    const sup = ((DETAIL && DETAIL.rows) || []).filter(r => r.superseded).length;
     document.getElementById('detailCounts').innerHTML =
         chip(c.linked + ' linked', 'green') + ' ' +
         chip(c.explained + ' explained', 'amber') + ' ' +
         chip(c.open + ' open', 'gray') + ' ' +
+        (sup > 0 ? chip(sup + ' sup', 'plain') + ' ' : '') +
         chip(c.total + ' rows', 'plain');
     renderRows();
 }
@@ -246,6 +248,14 @@ function methodBadge(method) {
     return '<span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300" title="direct instruction">manual</span>';
 }
 
+// stmt_row:<artifact>#^<fp>:<rk> → "<fp>:<rk> · …<artifact tail>" — the
+// short reference the superseded-row annotation names.
+function shortRowRef(addr) {
+    const m = /^stmt_row:([^#]+)#\^(.+)$/.exec(addr || '');
+    if (!m) return addr || '?';
+    return m[2] + ' · …' + m[1].replace(/^core_/, '').slice(-6);
+}
+
 function visibleRows() {
     const rows = (DETAIL && DETAIL.rows) || [];
     if (FILTER === 'all') return rows;
@@ -264,6 +274,19 @@ function renderRows() {
         return;
     }
     body.innerHTML = rows.map(row => {
+        // Superseded rows are annotation-only (row-level superseded_by,
+        // operator ruling 2026-12-09): dimmed, no disposition cards, and
+        // excluded from the open-work queue (their state is 'superseded').
+        if (row.superseded) {
+            return '<tr class="border-t border-gray-100 dark:border-gray-800 opacity-50">' +
+                '<td class="px-3 py-2 whitespace-nowrap text-gray-400 dark:text-gray-600">' + esc(row.date || '—') + '</td>' +
+                '<td class="px-3 py-2 whitespace-nowrap text-gray-400 dark:text-gray-600">' + esc(row.amount != null ? row.amount : '—') + (row.direction ? ' <span class="text-xs text-gray-300 dark:text-gray-600">' + esc(row.direction) + '</span>' : '') + '</td>' +
+                '<td class="px-3 py-2 text-gray-400 dark:text-gray-500 max-w-[16rem] break-words">' + esc(row.desc || '—') + '</td>' +
+                '<td class="px-3 py-2">' + (row.meaning ? '<span class="text-xs text-gray-400 dark:text-gray-500">' + esc(row.meaning) + '</span>' : '<span class="text-xs text-gray-300 dark:text-gray-600">—</span>') + '</td>' +
+                '<td class="px-3 py-2">' + chip('superseded', 'plain') + '</td>' +
+                '<td class="px-3 py-2 text-xs text-gray-400 dark:text-gray-500">superseded → ' + esc(shortRowRef(row.superseded_by)) + '</td>' +
+                '</tr>';
+        }
         const stateCell = row.state === 'linked'
             ? chip('linked', 'green')
             : (row.state === 'explained' ? chip('explained', 'amber') : chip('open', 'gray'));

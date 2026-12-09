@@ -369,6 +369,7 @@ class TestMatchCandidatesVerb:
             "desc": "rank-only",
             "meaning": "rank-boost",
             "posting_lag": "3d",
+            "supersession": "row-level",
             "hard_filters": ["period", "amount"],
         }
         assert len(result["rows"]) == 1

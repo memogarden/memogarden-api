@@ -14,9 +14,10 @@ actions — this blueprint is reads only.
 - GET /api/v1/reconciliation        — statement artifacts + coverage
   (?limit/?offset page; sorted open-rows desc then period desc)
 - GET /api/v1/reconciliation/<uuid> — one artifact's rows with links
-  (tx description/date/match_method), explanations (note text), and
-  open rows marked; the screen layers ONE match.candidates call on top
-  for the open rows' proposals.
+  (tx description/date/match_method), explanations (note text), open
+  rows marked, and superseded rows annotated (`superseded_by` — row
+  supersession, operator ruling 2026-12-09); the screen layers ONE
+  match.candidates call on top for the open rows' proposals.
 """
 
 import json
@@ -34,6 +35,7 @@ from ..artifact_spans import content_version_of
 from ..handlers.reconcile import (
     EXPLAIN_KIND,
     RECONCILE_KIND,
+    SUPERSEDED_BY_KIND,
     _load_artifact_with_tables,
     _stmt_row_target,
 )
@@ -76,27 +78,42 @@ def _core_conn():
 
 
 def _statement_row_edges():
-    """All reconciled_by/explained_by edges that target statement rows.
+    """All statement-row edges of the three row-level relation kinds.
 
-    Returns (links, explained):
+    Returns (links, explained, superseded):
     - links: {artifact_plain: {row_target: [edge dicts]}} — each edge
       dict carries `source` (tx uuid) and `metadata` (match_method...);
-    - explained: {artifact_plain: {row_target: note_uuid}}.
+    - explained: {artifact_plain: {row_target: note_uuid}};
+    - superseded: {artifact_plain: {row_addr: superseding_addr}} —
+      `superseded_by` edges are keyed by their SOURCE (the superseded
+      row's stmt_row address — the only kind that SOURCES rows); the
+      value is the authoritative (superseding) row's address.
     """
     with get_soil() as soil:
         rel_rows = (
             soil._get_connection()
             .execute(
                 "SELECT kind, source, target, metadata FROM system_relation "
-                "WHERE kind IN (?, ?)",
-                (RECONCILE_KIND, EXPLAIN_KIND),
+                "WHERE kind IN (?, ?, ?)",
+                (RECONCILE_KIND, EXPLAIN_KIND, SUPERSEDED_BY_KIND),
             )
             .fetchall()
         )
 
     links: dict = {}
     explained: dict = {}
+    superseded: dict = {}
     for rel in rel_rows:
+        if rel["kind"] == SUPERSEDED_BY_KIND:
+            if not rel["source"].startswith("stmt_row:"):
+                continue
+            artifact_plain = rel["source"].split("#", 1)[0][
+                len("stmt_row:") :
+            ]
+            superseded.setdefault(artifact_plain, {})[rel["source"]] = rel[
+                "target"
+            ]
+            continue
         target = rel["target"]
         if not target.startswith("stmt_row:"):
             continue
@@ -111,27 +128,34 @@ def _statement_row_edges():
                     "metadata": meta or {},
                 }
             )
-    return links, explained
+    return links, explained, superseded
 
 
-def _coverage(artifact_plain, tables, links_by_target, explained_targets):
-    """(total, linked, explained, open, candidate_rows, manual_rows).
+def _coverage(artifact_plain, tables, links_by_target, explained_targets, superseded_sources=()):
+    """(total, linked, explained, open, candidate_rows, manual_rows, superseded).
 
     A row is linked when ≥ 1 reconciled_by edge points at it, explained
     when an explained_by edge does (explained ≠ linked — operator
-    ruling 2026-12-09), open when neither. The match_method breakdown
-    counts LINKED rows: a row with any 'candidate' edge counts there,
-    otherwise 'manual'.
+    ruling 2026-12-09), open when neither, superseded when a
+    superseded_by relation sources it (row-level supersession, operator
+    ruling 2026-12-09: the superseded row counts only as superseded —
+    stale links/explanations from the dead manifest row don't count).
+    The match_method breakdown counts LINKED rows: a row with any
+    'candidate' edge counts there, otherwise 'manual'.
     """
     total = 0
     linked = 0
     explained = 0
     candidate_rows = 0
     manual_rows = 0
+    superseded = 0
     for table in tables:
         for row in table.get("rows") or []:
             total += 1
             target = _stmt_row_target(artifact_plain, table.get("table_fp"), row.get("row_key"))
+            if target in superseded_sources:
+                superseded += 1
+                continue
             edges = links_by_target.get(target)
             if edges:
                 linked += 1
@@ -141,8 +165,8 @@ def _coverage(artifact_plain, tables, links_by_target, explained_targets):
                     manual_rows += 1
             elif target in explained_targets:
                 explained += 1
-    open_rows = total - linked - explained
-    return total, linked, explained, open_rows, candidate_rows, manual_rows
+    open_rows = total - linked - explained - superseded
+    return total, linked, explained, open_rows, candidate_rows, manual_rows, superseded
 
 
 @reconciliation_bp.get("/reconciliation")
@@ -151,10 +175,13 @@ def reconciliation_list():
 
     Every live Artifact with doc_class 'statement' AND extracted tables,
     one row per artifact: label/institution/period plus coverage
-    (linked/explained/open of total rows) and the match_method breakdown
-    of the linked rows (n candidate / n manual — the agent-auto-linked
-    rows surface here for verification). Sorted open-rows desc (the
-    work queue first), then period desc (missing period last).
+    (linked/explained/superseded/open of total rows) and the
+    match_method breakdown of the linked rows (n candidate / n manual —
+    the agent-auto-linked rows surface here for verification).
+    Superseded rows (row-level `superseded_by`, operator ruling
+    2026-12-09) count only in `superseded_rows` — the open-count work
+    queue excludes them. Sorted open-rows desc (the work queue first),
+    then period desc (missing period last).
     ?limit/?offset page (default 50, cap 200).
     """
     _authenticate_jwt()
@@ -162,7 +189,9 @@ def reconciliation_list():
     limit = _int_arg("limit", 50, _LIST_LIMIT_CAP) or 1
     offset = _int_arg("offset", 0, _OFFSET_CAP)
 
-    links_by_artifact, explained_by_artifact = _statement_row_edges()
+    links_by_artifact, explained_by_artifact, superseded_by_artifact = (
+        _statement_row_edges()
+    )
 
     with _core_conn() as conn:
         rows = conn.execute(
@@ -179,8 +208,9 @@ def reconciliation_list():
         tables = data.get("tables") or []
         links_by_target = links_by_artifact.get(plain, {})
         explained_targets = explained_by_artifact.get(plain, {})
-        (total, linked, explained_n, open_rows, candidate_rows, manual_rows) = _coverage(
-            plain, tables, links_by_target, explained_targets
+        superseded_sources = superseded_by_artifact.get(plain, {})
+        (total, linked, explained_n, open_rows, candidate_rows, manual_rows, superseded_n) = _coverage(
+            plain, tables, links_by_target, explained_targets, superseded_sources
         )
         classification = data.get("classification") or {}
         statements.append(
@@ -192,6 +222,7 @@ def reconciliation_list():
                 "total_rows": total,
                 "linked_rows": linked,
                 "explained_rows": explained_n,
+                "superseded_rows": superseded_n,
                 "open_rows": open_rows,
                 "candidate_rows": candidate_rows,
                 "manual_rows": manual_rows,
@@ -227,8 +258,13 @@ def reconciliation_detail(uuid: str):
       badge — the verification queue filters on it client-side),
     - `explanation`: {note, text} from the explained_by edge's Note
       entity, when present,
-    - `state`: 'linked' | 'explained' | 'open' (linked wins when a row
-      carries both).
+    - `state`: 'linked' | 'explained' | 'open' | 'superseded' (linked
+      wins when a row carries both; a superseded row wins over all —
+      row-level `superseded_by`, operator ruling 2026-12-09: it counts
+      only as superseded and is excluded from the open-work queue),
+    - when superseded: `superseded: true` + `superseded_by` (the
+      authoritative row's full stmt_row address) for the dimmed
+      annotation rendering.
 
     The candidates for open rows are NOT resolved here — the screen
     makes ONE match.candidates /mg call per detail view and merges by
@@ -241,9 +277,12 @@ def reconciliation_detail(uuid: str):
     data = artifact.get("data") or {}
     classification = data.get("classification") or {}
 
-    links_by_artifact, explained_by_artifact = _statement_row_edges()
+    links_by_artifact, explained_by_artifact, superseded_by_artifact = (
+        _statement_row_edges()
+    )
     links_by_target = links_by_artifact.get(artifact_plain, {})
     explained_by_target = explained_by_artifact.get(artifact_plain, {})
+    superseded_by_source = superseded_by_artifact.get(artifact_plain, {})
 
     # Batch-resolve every edge endpoint (tx entities + Note entities —
     # both core entities) in one query.
@@ -286,22 +325,31 @@ def reconciliation_detail(uuid: str):
                     "note": uid.add_core_prefix(note_plain),
                     "text": entities.get(note_plain, {}).get("text"),
                 }
-            state = "linked" if links else ("explained" if explanation else "open")
-            rows_result.append(
-                {
-                    "table_fp": table_fp,
-                    "row_key": row.get("row_key"),
-                    "ord": row.get("ord"),
-                    "date": row.get("date"),
-                    "desc": row.get("desc"),
-                    "amount": row.get("amount"),
-                    "direction": row.get("direction"),
-                    "meaning": row.get("meaning"),
-                    "links": links,
-                    "explanation": explanation,
-                    "state": state,
-                }
-            )
+            superseded_target = superseded_by_source.get(target)
+            if superseded_target is not None:
+                # Supersession wins over everything: the row counts only
+                # as superseded, whatever stale edges the dead manifest
+                # row still carries (operator ruling 2026-12-09).
+                state = "superseded"
+            else:
+                state = "linked" if links else ("explained" if explanation else "open")
+            row_entry = {
+                "table_fp": table_fp,
+                "row_key": row.get("row_key"),
+                "ord": row.get("ord"),
+                "date": row.get("date"),
+                "desc": row.get("desc"),
+                "amount": row.get("amount"),
+                "direction": row.get("direction"),
+                "meaning": row.get("meaning"),
+                "links": links,
+                "explanation": explanation,
+                "state": state,
+            }
+            if superseded_target is not None:
+                row_entry["superseded"] = True
+                row_entry["superseded_by"] = superseded_target
+            rows_result.append(row_entry)
 
     return jsonify(
         {
