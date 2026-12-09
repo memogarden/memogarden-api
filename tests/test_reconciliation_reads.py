@@ -3,7 +3,10 @@
 - GET /api/v1/reconciliation        — statement artifacts + coverage
   (open-rows desc, then period desc; candidate/manual breakdown)
 - GET /api/v1/reconciliation/<uuid> — one artifact's rows with links
-  (tx description/date/match_method), explanation note text, and state.
+  (tx description/date/match_method + edge note), explanation note
+  text, state, and each open row's top-3 matcher candidates inlined
+  (served through the candidates TTL cache; write handlers invalidate
+  eagerly).
 
 Both are JWT-only console reads; every write in these tests rides the
 /mg reconciliation verbs (reconcile / stmt.explain), the same path the
@@ -12,6 +15,9 @@ console actions take.
 
 import copy
 
+import pytest
+
+from api import candidates_cache
 from utils import uid
 
 # ---------------------------------------------------------------------------
@@ -64,19 +70,18 @@ def _create_entity(core, entity_type, data):
     return entity_uuid
 
 
-def _reconcile(client, auth_headers, tx, artifact, row_key="m3p", match_method="manual"):
-    return client.post(
-        "/mg",
-        json={
-            "op": "reconcile",
-            "tx": uid.add_core_prefix(tx),
-            "artifact": uid.add_core_prefix(artifact),
-            "table_fp": "a7k",
-            "row_key": row_key,
-            "match_method": match_method,
-        },
-        headers=auth_headers,
-    )
+def _reconcile(client, auth_headers, tx, artifact, row_key="m3p", match_method="manual", note=None):
+    payload = {
+        "op": "reconcile",
+        "tx": uid.add_core_prefix(tx),
+        "artifact": uid.add_core_prefix(artifact),
+        "table_fp": "a7k",
+        "row_key": row_key,
+        "match_method": match_method,
+    }
+    if note is not None:
+        payload["note"] = note
+    return client.post("/mg", json=payload, headers=auth_headers)
 
 
 def _explain(client, auth_headers, artifact, row_key="m3p", note="fee waived"):
@@ -341,3 +346,268 @@ class TestReconciliationDetail:
             headers={"X-API-Key": auth_headers_apikey["X-API-Key"]},
         )
         assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Detail: inlined top-3 candidates + the TTL cache behind them
+# ---------------------------------------------------------------------------
+
+_FEE_ROW_KEY = "x9q"
+
+
+@pytest.fixture(autouse=True)
+def _clean_candidates_cache():
+    """The candidates cache is process-global — start every test cold."""
+    candidates_cache._CACHE.clear()
+    yield
+    candidates_cache._CACHE.clear()
+
+
+def _seed_candidates(core, client, auth_headers, n=4):
+    """One two-row artifact + n matching transactions for row m3p.
+
+    The txs share the row's amount and period; their descriptions differ
+    so the matcher ranking is deterministic (funds transfer > others).
+    """
+    artifact = _create_entity(core, "Artifact", _two_row_artifact_data())
+    txs = []
+    descs = ["funds transfer", "transfer out", "ib transfer", "misc transfer"]
+    for i in range(n):
+        tx = _create_entity(
+            core,
+            "Transaction",
+            {
+                "amount": -500.0,
+                "transaction_date": "2026-11-05",
+                "description": descs[i % len(descs)] + (f" v{i}" if i else ""),
+            },
+        )
+        txs.append(tx)
+    return artifact, txs
+
+
+class TestDetailCandidates:
+    def test_open_rows_carry_top3_candidates(self, client, auth_headers, core):
+        artifact, txs = _seed_candidates(core, client, auth_headers, n=4)
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        assert response.status_code == 200
+        rows = response.get_json()["rows"]
+        by_key = {r["row_key"]: r for r in rows}
+
+        # Row m3p: amount+period matches 4 txs — the payload keeps the top 3.
+        # Row date is 2026-11-03, txs post 2026-11-05: near (±3d posting lag),
+        # not exact, not same-day.
+        cands = by_key["m3p"]["candidates"]
+        assert len(cands) == 3
+        top = cands[0]
+        assert top["uuid"] == uid.add_core_prefix(txs[0])
+        assert top["transaction_date"] == "2026-11-05"
+        assert top["amount"] == -500.0
+        assert top["description"].startswith("funds transfer")
+        assert top["exact_date"] is False
+        assert top["near_date"] is True
+        assert top["date_match"] is False
+        assert top["low_confidence"] is False
+        for field in ("account", "category", "meaning_match"):
+            assert field in top
+
+        # Row x9q (12.5): no transaction at that amount — empty candidates.
+        assert by_key[_FEE_ROW_KEY]["candidates"] == []
+
+    def test_completed_statement_has_no_candidates(self, client, auth_headers, core):
+        tx = _create_entity(
+            core, "Transaction", {"amount": -500.0, "transaction_date": "2026-11-05"}
+        )
+        artifact = _create_entity(core, "Artifact", _two_row_artifact_data())
+        assert (
+            _reconcile(client, auth_headers, tx, artifact, row_key="m3p").status_code
+            == 200
+        )
+        tx_fee = _create_entity(
+            core, "Transaction", {"amount": -12.5, "transaction_date": "2026-11-07"}
+        )
+        assert (
+            _reconcile(client, auth_headers, tx_fee, artifact, row_key=_FEE_ROW_KEY).status_code
+            == 200
+        )
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        rows = response.get_json()["rows"]
+        assert all("candidates" not in r for r in rows)
+
+
+class TestCandidatesCache:
+    def _install_counter(self, monkeypatch):
+        """Wrap api.v1.reconciliation's matcher reference with a counter.
+
+        Returns the calls dict — read calls["n"] after any request.
+        """
+        from api.handlers.reconcile import handle_match_candidates as real
+
+        calls = {"n": 0}
+
+        def counter(request, actor):
+            calls["n"] += 1
+            return real(request, actor)
+
+        monkeypatch.setattr("api.v1.reconciliation.handle_match_candidates", counter)
+        return calls
+
+    def _detail(self, client, auth_headers, artifact):
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        assert response.status_code == 200
+        return response.get_json()
+
+    def test_second_view_hits_cache_reconcile_invalidates(
+        self, client, auth_headers, core, monkeypatch
+    ):
+        artifact, txs = _seed_candidates(core, client, auth_headers, n=3)
+        calls = self._install_counter(monkeypatch)
+
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 1  # cold cache: matcher ran
+
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 1  # warm cache: re-render within the TTL re-served
+
+        # A successful reconcile invalidates eagerly: the next view re-runs
+        # the matcher once, and the linked row no longer carries candidates.
+        assert (
+            _reconcile(client, auth_headers, txs[0], artifact, row_key="m3p").status_code
+            == 200
+        )
+        data = self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 2  # invalidated → recomputed exactly once
+        by_key = {r["row_key"]: r for r in data["rows"]}
+        assert by_key["m3p"]["state"] == "linked"
+        assert "candidates" not in by_key["m3p"]
+        assert len(by_key[_FEE_ROW_KEY]["candidates"]) == 0  # no amount match, still open
+
+    def test_unreconcile_invalidates_cache(self, client, auth_headers, core, monkeypatch):
+        artifact, txs = _seed_candidates(core, client, auth_headers, n=1)
+        assert (
+            _reconcile(client, auth_headers, txs[0], artifact, row_key="m3p").status_code
+            == 200
+        )
+        calls = self._install_counter(monkeypatch)
+
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 1  # the artifact had no cache before this view
+
+        # Unlink, then view: cache was dropped → matcher re-runs and the
+        # row is open with candidates again.
+        assert (
+            client.post(
+                "/mg",
+                json={
+                    "op": "unreconcile",
+                    "tx": uid.add_core_prefix(txs[0]),
+                    "artifact": uid.add_core_prefix(artifact),
+                    "table_fp": "a7k",
+                    "row_key": "m3p",
+                },
+                headers=auth_headers,
+            ).status_code
+            == 200
+        )
+        data = self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 2
+        by_key = {r["row_key"]: r for r in data["rows"]}
+        assert by_key["m3p"]["state"] == "open"
+        assert len(by_key["m3p"]["candidates"]) == 1
+
+    def test_stmt_meaning_invalidates_cache(self, client, auth_headers, core, monkeypatch):
+        # A tx whose description matches a CURATED MEANING better than the
+        # raw row description — meaning_match only fires when the meaning
+        # drove the final score (meaning_score >= floor AND >= desc_score).
+        artifact = _create_entity(core, "Artifact", _two_row_artifact_data())
+        _create_entity(
+            core,
+            "Transaction",
+            {
+                "amount": -500.0,
+                "transaction_date": "2026-11-05",
+                "description": "monthly funds transfer to joint",
+            },
+        )
+        calls = self._install_counter(monkeypatch)
+
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 1
+
+        # Meaning rides the ranking (meaning-boost) and never moves the
+        # content-version cache key — the eager drop is the only correct one.
+        assert (
+            client.post(
+                "/mg",
+                json={
+                    "op": "stmt.meaning",
+                    "artifact": uid.add_core_prefix(artifact),
+                    "table_fp": "a7k",
+                    "row_key": "m3p",
+                    "meaning": "monthly transfer joint account",
+                },
+                headers=auth_headers,
+            ).status_code
+            == 200
+        )
+        data = self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 2
+        top = {r["row_key"]: r for r in data["rows"]}["m3p"]["candidates"][0]
+        assert top["meaning_match"] is True  # ranking actually changed
+
+    def test_ttl_expiry_forces_recompute(self, client, auth_headers, core, monkeypatch):
+        artifact, _txs = _seed_candidates(core, client, auth_headers, n=1)
+        # TTL 0: every put expires immediately — the next get must re-run
+        # the matcher instead of serving the just-stored entry.
+        monkeypatch.setattr(candidates_cache, "TTL_SECONDS", 0.0)
+        calls = self._install_counter(monkeypatch)
+
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 1
+        self._detail(client, auth_headers, artifact)
+        assert calls["n"] == 2  # expired → recomputed
+
+
+class TestLinkNote:
+    def test_reconcile_note_surfaces_in_detail(self, client, auth_headers, core):
+        """The console's Link-with-note flow: the note rides the reconcile
+        verb and comes back on the link in the detail payload (the Q&A
+        [NOTE] append itself is client-side composition of /mg get+edit —
+        tested via those verbs' own suites)."""
+        tx = _create_entity(
+            core, "Transaction", {"amount": -500.0, "transaction_date": "2026-11-05"}
+        )
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+        assert (
+            _reconcile(
+                client, auth_headers, tx, artifact, note="recurring transfer to joint account"
+            ).status_code
+            == 200
+        )
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        link = response.get_json()["rows"][0]["links"][0]
+        assert link["note"] == "recurring transfer to joint account"
+        assert link["match_method"] == "manual"
+
+    def test_link_without_note_has_null_note(self, client, auth_headers, core):
+        tx = _create_entity(
+            core, "Transaction", {"amount": -500.0, "transaction_date": "2026-11-05"}
+        )
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+        assert _reconcile(client, auth_headers, tx, artifact).status_code == 200
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        assert response.get_json()["rows"][0]["links"][0]["note"] is None
