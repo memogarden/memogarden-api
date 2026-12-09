@@ -38,6 +38,7 @@ Verbs:
   delta-tracked history); idempotent when already absent
 """
 
+import datetime
 import logging
 
 from system.core import get_core
@@ -85,6 +86,12 @@ LOW_CONFIDENCE_FLOOR = 0.3
 # when its Jaccard overlap with the tx description clears this floor
 # AND it drove the final score.
 MEANING_MATCH_FLOOR = 0.5
+
+# Posting lag (operator ruling 2026-12-09): "some transactions take up
+# to 3 days to post" — a candidate whose full date sits within ±3 days
+# of the row's date is flagged near_date (never for exact-date matches;
+# missing or unparseable dates are never near).
+POSTING_LAG_DAYS = 3
 
 # Flood guard: candidates kept per row after the sorted hard-filter
 # pool — a repetitive statement can match hundreds of transactions on
@@ -191,6 +198,28 @@ def _desc_overlap(row_desc: str, tx_desc: str) -> float:
     if not row_tokens or not tx_tokens:
         return 0.0
     return len(row_tokens & tx_tokens) / len(row_tokens | tx_tokens)
+
+
+def _near_date(row_date: str | None, tx_date: str | None,
+               exact_date: bool) -> bool:
+    """± POSTING_LAG_DAYS posting-lag signal for one candidate.
+
+    True only when the candidate is NOT an exact-date match and BOTH
+    dates are present (len >= 10) and parse as YYYY-MM-DD prefixes:
+    abs(day difference) <= POSTING_LAG_DAYS. Exact matches, missing
+    dates and unparseable dates are never near.
+    """
+    if exact_date:
+        return False
+    if not row_date or not tx_date \
+            or len(row_date) < 10 or len(tx_date) < 10:
+        return False
+    try:
+        row_d = datetime.date.fromisoformat(row_date[:10])
+        tx_d = datetime.date.fromisoformat(tx_date[:10])
+    except (TypeError, ValueError):
+        return False
+    return abs((tx_d - row_d).days) <= POSTING_LAG_DAYS
 
 
 def _select_rows(tables: list, table_fp: str | None,
@@ -417,7 +446,11 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     when the overlap is weak (< LOW_CONFIDENCE_FLOOR, which also covers
     an empty description on either side, where the score is 0.0). Each
     candidate carries date_match (row's DD == tx's DD; unknown row date
-    counts as a match) and exact_date (full date equality).
+    counts as a match), exact_date (full date equality) and near_date
+    (non-exact candidates whose full dates sit within ±3 days — the
+    posting-lag signal: some transactions take up to 3 days to post,
+    operator ruling 2026-12-09; missing or unparseable dates are never
+    near).
 
     Matcher v2 meaning-boost: when the row carries a curated `meaning`
     (written via stmt.meaning in the source's label vocabulary), the
@@ -428,8 +461,9 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     set the final score); low_confidence keys off the FINAL score.
 
     Candidates sort by low_confidence ascending (confident first),
-    date_match descending, exact_date descending, score descending,
-    transaction_date ascending. A row pool larger than
+    date_match descending, exact_date descending, near_date descending
+    (±3-day posting lag), score descending, transaction_date ascending.
+    A row pool larger than
     _CANDIDATE_POOL_CAP keeps the best 50 by that order and reports
     truncated: true; the optional min_score request field then drops
     weak-score candidates from the final list (it never affects what
@@ -503,6 +537,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                 date_match = row_day is None or tx_day == row_day
                 exact_date = bool(
                     row_date and tx_date and tx_date[:10] == row_date[:10])
+                near_date = _near_date(row_date, tx_date, exact_date)
 
                 candidates.append({
                     "uuid": uid.add_core_prefix(tx["uuid"]),
@@ -513,6 +548,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     "category": tdata.get("category"),
                     "date_match": date_match,
                     "exact_date": exact_date,
+                    "near_date": near_date,
                     "score": score,
                     "low_confidence": low_confidence,
                     "meaning_match": meaning_match,
@@ -522,6 +558,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
             c["low_confidence"],
             not c["date_match"],
             not c["exact_date"],
+            not c["near_date"],
             -c["score"],
             c["transaction_date"] or "",
         ))
@@ -559,6 +596,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         "linked": linked,
         "matcher": {"desc": "rank-only",
                     "meaning": "rank-boost",
+                    "posting_lag": "3d",
                     "hard_filters": ["period", "amount"]},
     }
 

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Corpus-wide match.candidates cohort measurement (read-only, standalone).
 
-Replicates the deployed match.candidates matcher v2 (meaning-boost;
-api/handlers/reconcile.py::handle_match_candidates) over EVERY live
+Replicates the deployed match.candidates matcher v2 (meaning-boost +
+±3d posting-lag near_date; api/handlers/reconcile.py::
+handle_match_candidates) over EVERY live
 statement Artifact row in core.db, classifies each row into a cohort,
 and aggregates. One-shot: opens the DBs read-only, streams artifacts,
 prints a report, optionally dumps full JSON (--json-out). NEVER writes
@@ -40,11 +41,17 @@ Matcher replication contract (must match the deployed handler exactly):
   date[8:10] when the date is present and >= 10 chars (deployed
   semantics: an unknown row date COUNTS as a match).
 - exact_date = bool(row_date and tx_date and tx_date[:10] == row_date[:10]).
+- near_date (posting-lag signal, POSTING_LAG_DAYS = 3): False for
+  exact_date candidates; otherwise True only when BOTH dates are
+  present (>= 10 chars) and their YYYY-MM-DD prefixes parse via
+  datetime.date with abs(day difference) <= 3 — "some transactions
+  take up to 3 days to post" (operator ruling 2026-12-09). Missing or
+  unparseable dates are never near (deployed `_near_date`).
 - Sort per row: low_confidence asc, date_match desc, exact_date desc,
-  score desc, transaction_date asc (empty string first) — the deployed
-  key tuple, with the tx enumeration index appended to reproduce the
-  deployed stable-sort tie order (deployed scans transactions in
-  `ORDER BY created_at DESC`).
+  near_date desc, score desc, transaction_date asc (empty string
+  first) — the deployed key tuple, with the tx enumeration index
+  appended to reproduce the deployed stable-sort tie order (deployed
+  scans transactions in `ORDER BY created_at DESC`).
 - Pool cap 50 with `truncated` flag when the full pool exceeded 50
   (deployed _CANDIDATE_POOL_CAP). Cohorts are classified on the capped
   pool — provably identical to classifying on the full pool because
@@ -69,6 +76,7 @@ import sqlite3
 import sys
 import time
 from collections import Counter
+from datetime import date
 from urllib.request import pathname2url
 
 # --- deployed constants (api/handlers/reconcile.py) ---
@@ -77,6 +85,9 @@ LOW_CONFIDENCE_FLOOR = 0.3
 # Meaning-boost floor (matcher v2): a candidate is meaning_match only
 # when the meaning Jaccard clears this floor AND drove the final score.
 MEANING_MATCH_FLOOR = 0.5
+# Posting-lag window (near_date): a non-exact candidate whose full
+# dates sit within ±3 days of the row date is near_date True.
+POSTING_LAG_DAYS = 3
 CANDIDATE_POOL_CAP = 50
 
 DEFAULT_DATA_DIR = os.environ.get("MEMOGARDEN_DATA_DIR") or os.path.expanduser(
@@ -274,6 +285,15 @@ def match_row(row, window, full_txs, by_month):
                 exact_date = bool(
                     row_date and tx_date and tx_date[:10] == row_date[:10]
                 )
+                near_date = False
+                if not exact_date and row_date and tx_date \
+                        and len(row_date) >= 10 and len(tx_date) >= 10:
+                    try:
+                        lag = (date.fromisoformat(tx_date[:10])
+                               - date.fromisoformat(row_date[:10])).days
+                        near_date = abs(lag) <= POSTING_LAG_DAYS
+                    except (TypeError, ValueError):
+                        near_date = False
                 candidates.append({
                     "uuid": t_uuid,
                     "idx": idx,
@@ -283,6 +303,7 @@ def match_row(row, window, full_txs, by_month):
                     "meaning_match": meaning_match,
                     "date_match": date_match,
                     "exact_date": exact_date,
+                    "near_date": near_date,
                     "desc": tx_desc,
                 })
 
@@ -292,6 +313,7 @@ def match_row(row, window, full_txs, by_month):
         c["low_confidence"],
         not c["date_match"],
         not c["exact_date"],
+        not c["near_date"],
         -c["score"],
         c["transaction_date"] or "",
         c["idx"],

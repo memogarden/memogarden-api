@@ -368,6 +368,7 @@ class TestMatchCandidatesVerb:
         assert result["matcher"] == {
             "desc": "rank-only",
             "meaning": "rank-boost",
+            "posting_lag": "3d",
             "hard_filters": ["period", "amount"],
         }
         assert len(result["rows"]) == 1
@@ -801,6 +802,143 @@ class TestMatchCandidatesMeaningBoost:
         assert z["score"] == 0.0
         assert z["meaning_match"] is False
         assert z["low_confidence"] is True
+
+
+# ---------------------------------------------------------------------------
+# match.candidates — ±3-day posting lag (near_date)
+# ---------------------------------------------------------------------------
+
+
+class TestMatchCandidatesPostingLag:
+    """Posting-lag signal (operator ruling 2026-12-09: "some
+    transactions take up to 3 days to post"): a NON-exact candidate
+    whose full date sits within ±3 days of the row's date is
+    near_date — it ranks between exact-date and far candidates."""
+
+    def _run(self, client, auth_headers, artifact):
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        return response.get_json()["result"]
+
+    def test_near_date_boundaries(self, client, auth_headers, core):
+        """0d is exact (near_date stays False), 1-3d lag is near_date,
+        4d+ is not — in both lag directions."""
+        exact = _create_transaction(core, {  # 0d: exact_date wins
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "funds transfer"})
+        plus1 = _create_transaction(core, {  # +1d
+            "amount": -500.0, "transaction_date": "2026-11-04",
+            "description": "funds transfer"})
+        plus3 = _create_transaction(core, {  # +3d: boundary, still near
+            "amount": -500.0, "transaction_date": "2026-11-06",
+            "description": "funds transfer"})
+        plus4 = _create_transaction(core, {  # +4d: outside the window
+            "amount": -500.0, "transaction_date": "2026-11-07",
+            "description": "funds transfer"})
+        minus3 = _create_transaction(core, {  # -3d: other direction
+            "amount": -500.0, "transaction_date": "2026-10-31",
+            "description": "funds transfer"})
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c
+                   for c in result["rows"][0]["candidates"]}
+
+        e = by_uuid[uid.add_core_prefix(exact)]
+        assert e["exact_date"] is True
+        assert e["near_date"] is False
+
+        for tx in (plus1, plus3, minus3):
+            c = by_uuid[uid.add_core_prefix(tx)]
+            assert c["exact_date"] is False
+            assert c["near_date"] is True
+
+        far = by_uuid[uid.add_core_prefix(plus4)]
+        assert far["exact_date"] is False
+        assert far["near_date"] is False
+
+    def test_near_date_sorts_between_exact_and_far(
+            self, client, auth_headers, core):
+        """Sort order: exact_date desc, then near_date desc — a
+        near-date candidate ranks above a far one even when the far one
+        carries the EARLIER transaction_date (near_date is a real key,
+        not the transaction_date tiebreak)."""
+        exact = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "funds transfer"})
+        near = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-05",
+            "description": "funds transfer"})
+        # 5 days BEFORE the row date: far — and under the old key its
+        # earlier date string would have sorted it above `near`.
+        far = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-10-29",
+            "description": "funds transfer"})
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        result = self._run(client, auth_headers, artifact)
+        candidates = result["rows"][0]["candidates"]
+
+        assert [c["uuid"] for c in candidates] == [
+            uid.add_core_prefix(exact),
+            uid.add_core_prefix(near),
+            uid.add_core_prefix(far),
+        ]
+        assert [c["near_date"] for c in candidates] == [False, True, False]
+
+    def test_matcher_descriptor_reports_posting_lag(
+            self, client, auth_headers, core):
+        """The matcher descriptor names the posting-lag mode."""
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        result = self._run(client, auth_headers, artifact)
+
+        assert result["matcher"]["posting_lag"] == "3d"
+
+    def test_near_date_false_on_missing_or_unparseable_dates(
+            self, client, auth_headers, core):
+        """Missing or unparseable dates on either side are never near.
+        The artifact carries no period, so the hard date filter is
+        skipped and dateless/unparseable txs survive as candidates."""
+        no_date = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": None,
+            "description": "funds transfer"})
+        bad_tx_date = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-13-45",
+            "description": "funds transfer"})
+        parseable = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-05",
+            "description": "funds transfer"})
+
+        # Deep-copy: TABLE/ROW are module-level shapes shared by every
+        # test here — in-place mutation would leak across tests.
+        data = copy.deepcopy(_artifact_data())
+        data["classification"]["period"] = None
+        rows = data["tables"][0]["rows"]
+        rows[0]["row_key"] = "nodate"
+        rows[0]["date"] = None
+        bad_row = copy.deepcopy(rows[0])
+        bad_row["row_key"] = "baddate"
+        bad_row["date"] = "2026/11/03"  # unparseable, len >= 10
+        rows.append(bad_row)
+        artifact = _create_entity(core, "Artifact", data)
+
+        result = self._run(client, auth_headers, artifact)
+        candidates_by_row = {r["row_key"]: r["candidates"]
+                             for r in result["rows"]}
+
+        for row_key in ("nodate", "baddate"):
+            candidates = candidates_by_row[row_key]
+            assert len(candidates) == 3
+            by_uuid = {c["uuid"]: c for c in candidates}
+            for tx in (no_date, bad_tx_date, parseable):
+                c = by_uuid[uid.add_core_prefix(tx)]
+                assert c["exact_date"] is False
+                assert c["near_date"] is False, (row_key, tx)
 
 
 # ---------------------------------------------------------------------------
