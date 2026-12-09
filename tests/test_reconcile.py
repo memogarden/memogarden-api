@@ -11,6 +11,8 @@ The artifact is seeded docling-free: a minimal `data` blob with one
 extracted table (table_fp 'a7k') holding one row (row_key 'm3p').
 """
 
+import copy
+
 import pytest
 
 from api.artifact_spans import content_version_of
@@ -365,6 +367,7 @@ class TestMatchCandidatesVerb:
         assert result["period"] == "2026-11"
         assert result["matcher"] == {
             "desc": "rank-only",
+            "meaning": "rank-boost",
             "hard_filters": ["period", "amount"],
         }
         assert len(result["rows"]) == 1
@@ -372,6 +375,7 @@ class TestMatchCandidatesVerb:
         row = result["rows"][0]
         assert row["row_key"] == "m3p"
         assert row["table_fp"] == "a7k"
+        assert row["meaning"] is None
         assert row["amount"] == 500.0
         assert row["direction"] == "debit"
         assert row["truncated"] is False
@@ -411,7 +415,7 @@ class TestMatchCandidatesVerb:
         assert all("score" in c and "transaction_date" in c
                    and "amount" in c and "description" in c
                    and "account" in c and "category" in c
-                   and "low_confidence" in c
+                   and "low_confidence" in c and "meaning_match" in c
                    for c in candidates)
 
         # Read-only: nothing was linked, and the linked map is present.
@@ -639,6 +643,164 @@ class TestMatchCandidatesVerb:
                   "artifact": uid.add_core_prefix(artifact)},
             headers=auth_headers)
         assert response.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# match.candidates — meaning boost (matcher v2)
+# ---------------------------------------------------------------------------
+
+
+class TestMatchCandidatesMeaningBoost:
+    """Matcher v2: a curated row meaning ranks alongside the raw desc.
+
+    The seeded row's statement desc ('funds transfer') has zero overlap
+    with a car-loan tx description — only the row's curated meaning
+    ('Car loan payment') can connect them.
+    """
+
+    def _artifact_data_with_meaning(self):
+        # Deep-copy first: ROW/TABLE are module-level shapes shared by
+        # every test here — mutating one in place would leak `meaning`
+        # into every later _artifact_data() in the process.
+        data = copy.deepcopy(_artifact_data())
+        data["tables"][0]["rows"][0]["meaning"] = "Car loan payment"
+        return data
+
+    def test_meaning_boosts_zero_desc_overlap(self, client, auth_headers, core):
+        """Zero raw-desc overlap, identical meaning/desc → the meaning
+        score IS the score: high, meaning_match, not low confidence."""
+        car_loan = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "Car loan payment",
+        })
+        artifact = _create_entity(core, "Artifact",
+                                  self._artifact_data_with_meaning())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        result = response.get_json()["result"]
+
+        # The row echoes its curated meaning.
+        assert result["rows"][0]["meaning"] == "Car loan payment"
+
+        candidates = result["rows"][0]["candidates"]
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate["uuid"] == uid.add_core_prefix(car_loan)
+        # desc overlap is 0.0 ('funds transfer' vs 'Car loan payment');
+        # meaning Jaccard (identical token sets) is 1.0 and drives it.
+        assert candidate["score"] == 1.0
+        assert candidate["meaning_match"] is True
+        assert candidate["low_confidence"] is False
+
+    def test_row_without_meaning_keeps_desc_only(
+            self, client, auth_headers, core):
+        """No meaning on the row → desc-only scoring (unchanged v1
+        behavior); meaning_match stays False even when the tx desc is
+        what a meaning WOULD have matched."""
+        car_loan = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "Car loan payment",
+        })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        result = response.get_json()["result"]
+
+        assert result["rows"][0]["meaning"] is None
+        candidates = result["rows"][0]["candidates"]
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate["uuid"] == uid.add_core_prefix(car_loan)
+        assert candidate["score"] == 0.0
+        assert candidate["meaning_match"] is False
+        assert candidate["low_confidence"] is True
+
+    def test_max_of_desc_and_meaning_wins(self, client, auth_headers, core):
+        """Both signals are computed per candidate; the better one is
+        the score, and meaning_match reports which drove it."""
+        meaning_drove = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "funds transfer car loan payment",
+        })
+        desc_drove = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-04",
+            "description": "funds transfer",
+        })
+        artifact = _create_entity(core, "Artifact",
+                                  self._artifact_data_with_meaning())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+        by_uuid = {c["uuid"]: c for c in candidates}
+
+        # desc 2/5 = 0.4 vs meaning 3/5 = 0.6 → meaning wins.
+        m = by_uuid[uid.add_core_prefix(meaning_drove)]
+        assert m["score"] == pytest.approx(0.6)
+        assert m["meaning_match"] is True
+        assert m["low_confidence"] is False
+
+        # desc 1.0 vs meaning 0.0 → desc wins, meaning claims nothing.
+        d = by_uuid[uid.add_core_prefix(desc_drove)]
+        assert d["score"] == 1.0
+        assert d["meaning_match"] is False
+        assert d["low_confidence"] is False
+
+    def test_low_confidence_off_final_score(self, client, auth_headers, core):
+        """low_confidence keys off the FINAL (max) score: a meaning
+        score of exactly 0.5 clears the 0.3 floor even with zero desc
+        overlap; a below-floor meaning score stays low confidence."""
+        half = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "loan payment services",
+        })
+        zero = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-05",
+            "description": "grocery shopping",
+        })
+        artifact = _create_entity(core, "Artifact",
+                                  self._artifact_data_with_meaning())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+        by_uuid = {c["uuid"]: c for c in candidates}
+
+        # meaning {car,loan,payment} ∩ {loan,payment,services} = 2/4 = 0.5.
+        h = by_uuid[uid.add_core_prefix(half)]
+        assert h["score"] == pytest.approx(0.5)
+        assert h["meaning_match"] is True
+        assert h["low_confidence"] is False
+
+        # Both signals 0.0 → final score 0.0 → low confidence.
+        z = by_uuid[uid.add_core_prefix(zero)]
+        assert z["score"] == 0.0
+        assert z["meaning_match"] is False
+        assert z["low_confidence"] is True
 
 
 # ---------------------------------------------------------------------------
