@@ -25,10 +25,17 @@ Verbs:
   candidates, it never excludes (operator ruling 2026-12-09) — NEVER
   links anything
 - stmt.completeness: row-centric linked/unlinked rollup for one
-  statement artifact (complete = zero unlinked rows)
+  statement artifact (complete = every row linked or explained)
 - stmt.meaning: set or clear one row's agent-curated `meaning` — the
   canonical interpretation of the statement line in the source's label
   vocabulary; match.candidates ranks with it (meaning-boost)
+- stmt.explain: link a free-text explanation to one row — a core Note
+  entity + an `explained_by` system relation with the same stmt_row
+  target grammar; idempotent per row (re-explain updates the note).
+  Explanation is a kind of link, NOT reconciliation (operator ruling
+  2026-12-09): an explained row is not a reconciled row.
+- stmt.unexplain: remove one row's explained_by edge (the Note stays —
+  delta-tracked history); idempotent when already absent
 """
 
 import logging
@@ -48,7 +55,9 @@ from ..schemas.semantic import (
     MatchCandidatesRequest,
     ReconcileRequest,
     StmtCompletenessRequest,
+    StmtExplainRequest,
     StmtMeaningRequest,
+    StmtUnexplainRequest,
     UnreconcileRequest,
 )
 from .decorators import with_audit
@@ -56,6 +65,10 @@ from .decorators import with_audit
 logger = logging.getLogger(__name__)
 
 RECONCILE_KIND = "reconciled_by"
+
+# stmt.explain's edge kind: source = the Note entity uuid, target = the
+# same stmt_row pointer grammar reconcile uses.
+EXPLAIN_KIND = "explained_by"
 
 # Amount tolerance: statement rows are display-rounded ("500.00"),
 # entities carry full precision — 1 cent of drift is the same row.
@@ -555,11 +568,14 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                              actor: str) -> dict:
     """Handle stmt.completeness verb — row-centric link rollup.
 
-    Every extracted row is either linked (≥ 1 reconciled_by edge) or
-    unlinked; the statement is complete when zero rows are unlinked.
-    Links are resolved from Soil edges whose target points into this
-    artifact (`stmt_row:<uuid>#` prefix), reported as the linked tx
-    uuids per row.
+    Every extracted row is linked (≥ 1 reconciled_by edge), explained
+    (≥ 1 explained_by edge), or open (neither); the statement is
+    complete when zero rows are open — `linked OR explained` covers a
+    row (explained rows are NOT reconciled rows, operator ruling
+    2026-12-09). Both edge kinds are resolved from Soil edges whose
+    target points into this artifact (`stmt_row:<uuid>#` prefix); links
+    are reported as the linked tx uuids per row, and `rows_explained`
+    counts the explained rows alongside `linked_rows`.
     """
     artifact, tables = _load_artifact_with_tables(request.artifact)
     artifact_plain = uid.strip_prefix(artifact["uuid"])
@@ -568,16 +584,23 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
 
     with get_soil() as soil:
         relations = soil.get_relations(kind=RECONCILE_KIND)
+        relations += soil.get_relations(kind=EXPLAIN_KIND)
 
     # Edges pointing into this artifact, keyed by exact row target.
     prefix = f"stmt_row:{artifact_plain}#"
     links_by_target: dict[str, list[str]] = {}
+    explained_targets: set[str] = set()
     for rel in relations:
-        if rel.target.startswith(prefix):
+        if not rel.target.startswith(prefix):
+            continue
+        if rel.kind == EXPLAIN_KIND:
+            explained_targets.add(rel.target)
+        else:
             links_by_target.setdefault(rel.target, []).append(rel.source)
 
     rows_result = []
     linked_rows = 0
+    explained_rows = 0
     for table in tables:
         for row in table.get("rows") or []:
             target = _stmt_row_target(
@@ -586,8 +609,11 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                 uid.add_core_prefix(src)
                 for src in links_by_target.get(target, [])
             ]
+            is_explained = target in explained_targets
             if link_uuids:
                 linked_rows += 1
+            if is_explained:
+                explained_rows += 1
             rows_result.append({
                 "table_fp": table.get("table_fp"),
                 "ord": row.get("ord"),
@@ -597,19 +623,144 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                 "amount": row.get("amount"),
                 "direction": row.get("direction"),
                 "links": link_uuids,
+                "explained": is_explained,
             })
 
     total_rows = len(rows_result)
-    unlinked_rows = total_rows - linked_rows
+    open_rows = sum(
+        1 for r in rows_result if not r["links"] and not r["explained"])
     return {
         "artifact": uid.add_core_prefix(artifact["uuid"]),
         "period": period,
         "total_rows": total_rows,
         "linked_rows": linked_rows,
-        "unlinked_rows": unlinked_rows,
-        "complete": unlinked_rows == 0,
+        "rows_explained": explained_rows,
+        "unlinked_rows": open_rows,
+        "complete": open_rows == 0,
         "rows": rows_result,
     }
+
+
+@with_audit
+def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
+    """Handle stmt.explain verb — link a free-text explanation to one row.
+
+    Resolves the row through the SAME path as reconcile (artifact exists
+    and is an Artifact, tables extracted, table_fp/row_key present —
+    loud 404/400 on any dangling reference), then mints a core **Note**
+    entity (`data: {text, scopes}` — the artifact's scope uuids, the
+    entity scope convention) via the same creation primitive /mg create
+    uses (`core.entity.create`), and writes an `explained_by` system
+    relation: source = the Note uuid (source_type 'entity'), target =
+    `stmt_row:<artifact>#^<table_fp>:<row_key>` (target_type 'stmt_row'
+    — reconcile's grammar). Attribution rides the with_audit Action this
+    op writes, plus `metadata.actor` on the edge (reconcile's pattern).
+
+    Idempotent per row: when the row already carries an explained_by
+    edge (probed by target), the existing Note's text is updated instead
+    of minting a second note+edge pair. Explaining is NOT reconciling:
+    the edge does not satisfy reconciled_by lookups, and completeness
+    treats explained rows as covered-but-unlinked.
+    """
+    artifact, tables = _load_artifact_with_tables(request.artifact)
+    artifact_plain = uid.strip_prefix(artifact["uuid"])
+
+    table = _find_table(tables, request.table_fp)
+    row = _find_row(table, request.row_key) if table is not None else None
+    if table is None or row is None:
+        raise ResourceNotFound(
+            "stmt_row not found in extracted tables",
+            {"table_fp": request.table_fp, "row_key": request.row_key},
+        )
+
+    target = _stmt_row_target(artifact_plain, request.table_fp,
+                              request.row_key)
+    scopes = (artifact.get("data") or {}).get("scopes") or []
+
+    # Idempotency probe: one explained_by edge per row, keyed by target.
+    with get_soil() as soil:
+        existing = [
+            rel for rel in soil.get_relations(kind=EXPLAIN_KIND)
+            if rel.target == target
+        ]
+
+    if existing:
+        # Re-explain: update the existing Note's text (kept uuid keeps
+        # every delta/history reference stable); the edge stays as-is.
+        note_plain = uid.strip_prefix(existing[0].source)
+        with get_core() as core:
+            note = core.entity.get_by_id(note_plain)
+            note_data = dict(note.get("data") or {})
+            note_data["text"] = request.note
+            core.entity.update_data(note_plain, note_data)
+            note_version = core.entity.get_by_id(note_plain)["version"]
+        relation_uuid = existing[0].uuid
+        created = False
+    else:
+        # Fresh explain: mint the Note (Core write commits on context
+        # exit) BEFORE the Soil write (split-store pattern).
+        with get_core() as core:
+            note_plain = core.entity.create(
+                "Note",
+                data={"text": request.note, "scopes": list(scopes)},
+            )
+            note_version = core.entity.get_by_id(note_plain)["version"]
+
+        with get_soil() as soil:
+            relation_uuid = soil.create_relation(SystemRelation(
+                uuid=generate_soil_uuid(),
+                kind=EXPLAIN_KIND,
+                source=note_plain,
+                source_type="entity",
+                target=target,
+                target_type="stmt_row",
+                created_at=current_day(),
+                metadata={"actor": actor},
+            ))
+        created = True
+
+    return {
+        "relation": relation_uuid,
+        "note": uid.add_core_prefix(note_plain),
+        "note_version": note_version,
+        "created": created,
+        "source_type": "entity",
+        "target": target,
+        "target_type": "stmt_row",
+    }
+
+
+@with_audit
+def handle_stmt_unexplain(request: StmtUnexplainRequest, actor: str) -> dict:
+    """Handle stmt.unexplain verb — remove one row's explained_by edge.
+
+    Resolves the artifact loudly (404/400 on missing/unextracted), then
+    deletes the `explained_by` edge whose target is that row's stmt_row
+    pointer. The Note entity is deliberately KEPT — it is delta-tracked
+    history; only the link goes. Idempotent-absent-ok: an already-absent
+    edge reports `deleted: False` instead of 404ing (unlike
+    unreconcile, whose missing edge is a loud caller error).
+    """
+    artifact, _tables = _load_artifact_with_tables(request.artifact)
+    artifact_plain = uid.strip_prefix(artifact["uuid"])
+    target = _stmt_row_target(artifact_plain, request.table_fp,
+                              request.row_key)
+
+    with get_soil() as soil:
+        existing = [
+            rel for rel in soil.get_relations(kind=EXPLAIN_KIND)
+            if rel.target == target
+        ]
+        if not existing:
+            return {"deleted": False, "relation": None, "target": target}
+        relation_uuid = existing[0].uuid
+        soil._get_connection().execute(
+            "DELETE FROM system_relation WHERE kind = ? AND target = ?",
+            (EXPLAIN_KIND, target),
+        )
+        soil._get_connection().commit()
+
+    return {"deleted": True, "relation": relation_uuid, "target": target}
 
 
 @with_audit

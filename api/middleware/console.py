@@ -127,6 +127,16 @@ def console_occurrences():
     return render_template("console_occurrences.html")
 
 
+@console_bp.route("/console/reconciliation", methods=["GET"])
+def console_reconciliation():
+    """Reconciliation review screen: statement artifacts + row link
+    state. Reads ride GET /api/v1/reconciliation[/<uuid>]; every row
+    action is a /mg reconciliation verb (reconcile / unreconcile /
+    stmt.explain / stmt.unexplain) with the operator JWT. Deep link:
+    /console/reconciliation?artifact=<uuid> opens the detail view."""
+    return render_template("console_reconciliation.html")
+
+
 @console_bp.route("/console/audit", methods=["GET"])
 def console_audit():
     """Action audit screen (RFC-015 §4.1)."""
