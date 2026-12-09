@@ -13,6 +13,7 @@ Response envelope (error):
     {"ok": false, "actor": "usr_xxx", "timestamp": "...", "error": {...}}
 """
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
@@ -39,7 +40,9 @@ class SemanticRequest(BaseModel):
         "track", "search",
         # "register",  # TODO: Not yet implemented (RFC-005 v7)
         "commit_artifact", "get_artifact_at_commit", "diff_commits",
-        "fold", "get_conversation"
+        "fold", "get_conversation",
+        # Reconciliation bundle (statement rows ↔ transactions)
+        "reconcile", "unreconcile", "match.candidates", "stmt.completeness"
     ] = Field(..., description="Operation verb")
     bypass_semantic_api: bool = Field(default=False, description="If True, skip audit logging (internal use)")
 
@@ -497,6 +500,141 @@ class SearchRequest(SemanticRequest):
         description="Minimum similarity score (0.0-1.0, for semantic search)",
         ge=0.0,
         le=1.0
+    )
+
+
+# ============================================================================
+# Reconciliation Bundle Requests (statement rows ↔ transactions)
+# ============================================================================
+
+_BASE36_RE = re.compile(r"^[0-9a-z]{3}$")
+
+
+def _validate_base36_id(v: str | None) -> str | None:
+    """Statement-row ids (table_fp / row_key) are exactly 3 lowercase
+    base36 chars, never carrying the fragment '^' salt marker."""
+    if v is None:
+        return v
+    if not _BASE36_RE.fullmatch(v):
+        raise ValueError(
+            f"must be exactly 3 lowercase base36 chars (no '^'), got {v!r}"
+        )
+    return v
+
+
+class ReconcileRequest(SemanticRequest):
+    """Request to link one extracted statement row to a Transaction.
+
+    The edge lives in Soil as a `reconciled_by` system relation:
+    source = plain tx uuid (entity), target =
+    `stmt_row:<artifact uuid>#^<table_fp>:<row_key>` (stmt_row).
+    Idempotent — re-reconciling the same (tx, row) pair returns the
+    existing relation with created: False.
+    """
+    op: Literal["reconcile"] = "reconcile"  # type: ignore[var-annotated]
+    tx: str = Field(
+        ...,
+        description="Transaction entity uuid (with or without core_ prefix)"
+    )
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables "
+                    "(with or without core_ prefix)"
+    )
+    table_fp: str = Field(
+        ...,
+        description="Fingerprint of the extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str = Field(
+        ...,
+        description="Key of the extracted row inside that table (3 base36 chars)"
+    )
+    match_method: Literal["manual", "candidate"] = Field(
+        default="manual",
+        description="How the pair was chosen: direct instruction or accepted "
+                    "match.candidates proposal"
+    )
+    note: str | None = Field(
+        default=None,
+        description="Optional free-text note recorded on the edge metadata"
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str) -> str:
+        return _validate_base36_id(v) or v
+
+
+class UnreconcileRequest(SemanticRequest):
+    """Request to remove the reconciled_by edge for one statement row."""
+    op: Literal["unreconcile"] = "unreconcile"  # type: ignore[var-annotated]
+    tx: str = Field(
+        ...,
+        description="Transaction entity uuid the edge points from"
+    )
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables"
+    )
+    table_fp: str = Field(
+        ...,
+        description="Fingerprint of the extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str = Field(
+        ...,
+        description="Key of the extracted row inside that table (3 base36 chars)"
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str) -> str:
+        return _validate_base36_id(v) or v
+
+
+class MatchCandidatesRequest(SemanticRequest):
+    """Request to propose transaction candidates for statement row(s).
+
+    Read-only: never links anything. Candidates are live Transaction
+    entities within the artifact period ± 1 month whose |amount| matches
+    the row's magnitude (± 0.011 tolerance), ranked by exact-day match
+    then description token overlap.
+    """
+    op: Literal["match.candidates"] = "match.candidates"  # type: ignore[var-annotated]
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables"
+    )
+    table_fp: str | None = Field(
+        default=None,
+        description="Restrict to one extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str | None = Field(
+        default=None,
+        description="Restrict to a single row (3 base36 chars)"
+    )
+    limit: int = Field(
+        default=20,
+        description="Maximum candidates returned per row",
+        ge=1,
+        le=100
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str | None) -> str | None:
+        return _validate_base36_id(v)
+
+
+class StmtCompletenessRequest(SemanticRequest):
+    """Request for the row-centric completeness state of one statement.
+
+    Every extracted row is linked or not; the artifact is complete when
+    zero rows are unlinked. Pure read over existing reconciled_by edges.
+    """
+    op: Literal["stmt.completeness"] = "stmt.completeness"  # type: ignore[var-annotated]
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables"
     )
 
 

@@ -32,33 +32,38 @@ import logging
 from flask import Blueprint, g, jsonify, request
 from pydantic import ValidationError
 
-from api.handlers import core as core_handlers
-from api.handlers import soil as soil_handlers
 from api.handlers import artifact as artifact_handlers
 from api.handlers import conversation as conversation_handlers
+from api.handlers import core as core_handlers
+from api.handlers import reconcile as reconcile_handlers
+from api.handlers import soil as soil_handlers
 from api.schemas.semantic import (
     AddRequest,
     AmendRequest,
+    CommitArtifactRequest,
     CreateRequest,
     DiffCommitsRequest,
     EditRequest,
     EnterRequest,
     ExploreRequest,
-    FoldRequest,
     FocusRequest,
+    FoldRequest,
     ForgetRequest,
     GetArtifactAtCommitRequest,
     GetRequest,
     LeaveRequest,
     LinkRequest,
+    MatchCandidatesRequest,
     QueryRelationRequest,
     QueryRequest,
+    ReconcileRequest,
     SearchRequest,
     SemanticRequest,
     SemanticResponse,
+    StmtCompletenessRequest,
     TrackRequest,
     UnlinkRequest,
-    CommitArtifactRequest,
+    UnreconcileRequest,
 )
 from system.exceptions import (
     AuthenticationError,
@@ -105,6 +110,11 @@ HANDLERS = {
     # Conversation bundle (Session 18)
     "fold": conversation_handlers.handle_fold,
     "get_conversation": conversation_handlers.handle_get_conversation,
+    # Reconciliation bundle (statement rows ↔ transactions)
+    "reconcile": reconcile_handlers.handle_reconcile,
+    "unreconcile": reconcile_handlers.handle_unreconcile,
+    "match.candidates": reconcile_handlers.handle_match_candidates,
+    "stmt.completeness": reconcile_handlers.handle_stmt_completeness,
 }
 
 
@@ -392,6 +402,10 @@ def _validate_request(request_json: dict, op: str) -> SemanticRequest:
         "diff_commits": DiffCommitsRequest,
         "fold": FoldRequest,
         "get_conversation": GetRequest,
+        "reconcile": ReconcileRequest,
+        "unreconcile": UnreconcileRequest,
+        "match.candidates": MatchCandidatesRequest,
+        "stmt.completeness": StmtCompletenessRequest,
     }
 
     schema = request_schemas.get(op)
