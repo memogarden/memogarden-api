@@ -60,7 +60,7 @@ async function loadProviders() {
     document.getElementById('providersBody').innerHTML = PROVIDERS.map(p => `
         <tr class="border-b border-gray-100 dark:border-gray-800">
             <td class="px-3 py-2"><b>${esc(p.name)}</b></td>
-            <td class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">${esc(p.module)}.${esc(p.class)}</td>
+            <td class="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">${p.transport === 'push' ? 'push (remote node)' : esc(p.module) + '.' + esc(p.class)}</td>
             <td class="px-3 py-2 text-xs">${p.interval}s</td>
             <td class="px-3 py-2 text-xs">${fmtTime(p.last_run_at)} ${statusChip(p.last_status)}</td>
             <td class="px-3 py-2">

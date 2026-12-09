@@ -5,23 +5,52 @@ server agree on the wire schema. `class` is a JSON field name; the Python
 attribute is class_name with a populate-by-name alias.
 """
 
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class RegisterProviderRequest(BaseModel):
-    """Payload for POST /api/v1/providers (RFC-004 §12.2)."""
+    """Payload for POST /api/v1/providers (RFC-004 §12.2).
+
+    transport selects the provider's world: 'local' (default — the RFC-004
+    in-process provider; module/class required, capabilities derived from
+    the class) or 'push' (a remote provider node — module/class must be
+    absent, capabilities declared explicitly; events arrive via
+    POST /providers/{name}/push, files via POST /providers/{name}/files).
+    """
 
     model_config = ConfigDict(populate_by_name=True)
 
     name: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
-    module: str = Field(min_length=1)
-    class_name: str = Field(alias="class", min_length=1)
+    transport: Literal["local", "push"] = "local"
+    module: str = ""
+    class_name: str = Field(default="", alias="class")
     interval: int = Field(default=3600, ge=60)
     enabled: bool = True
     description: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+    # push providers only: declared at registration instead of derived from
+    # a class. Restricted to the entity-lane vocabulary — fact/File ingest
+    # needs no declaration (it is the base contract of every provider).
+    capabilities: list[Literal["upsert_entities", "retire_entities"]] = Field(
+        default_factory=list
+    )
+
+    @model_validator(mode="after")
+    def _transport_shape(self):
+        if self.transport == "local":
+            if not self.module or not self.class_name:
+                raise ValueError(
+                    "local providers require module and class "
+                    "(push providers must omit them)"
+                )
+        elif self.module or self.class_name:
+            raise ValueError(
+                "push providers must omit module and class "
+                "(their code lives on the remote node)"
+            )
+        return self
 
 
 class UpdateProviderRequest(BaseModel):
@@ -118,3 +147,37 @@ class UpdateAccountRequest(BaseModel):
     config: dict[str, Any] | None = None
     scope_policy: dict[str, Any] | None = None
     interval: int | None = Field(default=None, ge=60)
+
+
+class PushEvent(BaseModel):
+    """One pushed ingest item (POST /providers/{name}/push).
+
+    A fact yield ({type, data[, metadata, realized_at, canonical_at]} —
+    the exact dict shape provider sync() may yield, normalized by
+    provider_runtime._to_fact) or an entity op ({op: upsert_entity |
+    retire_entity, type, key, data[, metadata]}). Unknown extra keys pass
+    through (etag/source_status for entity ops; the runtime validates
+    deeply — pre-validation here only pins the envelope).
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    op: str | None = None
+    type: str | None = None
+    key: dict[str, Any] | None = None
+    data: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    realized_at: str | None = None
+    canonical_at: str | None = None
+
+
+class PushEventsRequest(BaseModel):
+    """Payload for POST /providers/{name}/push (remote provider ingest).
+
+    events is capped (provider_runtime._PUSH_EVENT_CAP) — a phone flushing
+    its offline outbox sends batches; a burst larger than the cap is split
+    across pushes by the client.
+    """
+
+    account_id: str = ""
+    events: list[PushEvent] = Field(min_length=1, max_length=500)

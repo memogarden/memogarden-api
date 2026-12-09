@@ -8,13 +8,18 @@ so POST /providers/run (the heartbeat entry point) stays unambiguous.
 import logging
 
 from flask import Blueprint, g, jsonify, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from system.core import get_core
+from system.exceptions import ValidationError
 
 from .. import provider_registry, provider_runtime
+from ..attachments import attachment_store
+from ..config import settings
 from ..middleware.api_keys import get_api_key_by_id
 from ..middleware.decorators import _authenticate_jwt
 from ..schemas.provider import (
+    PushEventsRequest,
     RegisterAccountRequest,
     RegisterProviderRequest,
     ScopePolicyRequest,
@@ -204,6 +209,173 @@ def run_provider(name: str):
         triggered_by_key=key_name,
         external_app_id=app_id,
     )), 202
+
+
+# ============================================================================
+# Push lane (remote provider nodes — provider_push / artifact_write)
+# ============================================================================
+
+
+@providers_bp.post("/<name>/push")
+@validate_request
+def push_events(name: str, data: PushEventsRequest):
+    """Push ingest events to a push provider (remote provider nodes).
+
+    The provider_push lane — MG Android / Terrarium Android are the first
+    remote nodes, whose provider code lives on the device, so ingest is
+    HTTP: events arrive here and flow through the SAME runtime pipeline as
+    a server-side provider's sync yields (SG-7 scope_policy labeling,
+    provider_runs bookkeeping, per-key triggered_by tagging). Unlike the
+    run endpoints this processes synchronously and answers with the FINAL
+    run state: a push batch is small (events are capped), while a
+    server-side sync can take minutes.
+
+    Auth: any authenticated principal (operator JWT or unrestricted API
+    key), or a restricted key carrying the provider_push capability. The
+    run records the authenticating key's name (triggered_by_key) —
+    attribution travels with the label.
+
+    Delivery is at-least-once: facts commit individually, so a mid-batch
+    failure leaves earlier events stored and the client redelivers the
+    batch; redelivery dedupes on File sha256 and on Event data.event_uuid
+    (events_deduped), and a contained_by parent re-links when it arrives.
+
+    Event shapes (envelope pinned by PushEventsRequest):
+      fact:   {"type", "data", "metadata", "realized_at"?, "canonical_at"?}
+      entity: {"op": "upsert_entity"|"retire_entity", "type", "key",
+               "data", "metadata"} — the provider must declare the
+               matching entity capability at registration.
+
+    Returns:
+        200: {"name", "run_id", "status": "success",
+              "detail": {facts_inserted, facts_deduped, entities_*,
+                         relations_created, events_deduped},
+              "facts": [{"uuid", "deduped"}...]}
+        400: Not a push provider, empty/oversized batch, or malformed
+             event — raised BEFORE the run is claimed (zero writes)
+        404: Unknown provider
+        409: Single-flight lock held for this (provider, account)
+    """
+    key_name, app_id = _trigger_tagging()
+    return jsonify(provider_runtime.execute_push(
+        name,
+        # Pydantic dumps optional fields as explicit nulls; the runtime
+        # contract treats absent and null alike (an explicit realized_at
+        # null must mean "now", not a NULL column), so strip top-level
+        # Nones at the boundary.
+        [
+            {key: value for key, value in event.model_dump().items()
+             if value is not None}
+            for event in data.events
+        ],
+        account_id=data.account_id,
+        triggered_by="external-app",
+        triggered_by_key=key_name,
+        external_app_id=app_id,
+    ))
+
+
+@providers_bp.post("/<name>/files")
+def upload_file(name: str):
+    """Upload file bytes to a push provider (artifact_write lane).
+
+    Remote nodes with byte custody (phone photos/recordings, Terrarium
+    Android downloads) POST raw bytes; the endpoint writes them into the
+    shared content-addressed AttachmentStore and lands a File fact through
+    the same pipeline as every other attachment lane — within-scope sha256
+    dedupe (memogarden#23), SG-7 policy labeling, run bookkeeping. Downstream
+    postprocessing (docling extract → Document + Artifact) picks the file up
+    through the same idempotence gates it applies to provider-minted files.
+
+    Auth: any authenticated principal, or a restricted key carrying the
+    artifact_write capability (distinct from provider_push — a lane that
+    may push events need not upload bytes, and vice versa).
+
+    Query params:
+        filename: required original filename (its extension feeds the
+            store's safe-extension handling; stored as data.filename/title)
+        mime_type: optional MIME type, stored as data.mime_type (the
+            request's own Content-Type is the transport's, not the file's)
+        parent_uuid: optional Soil item uuid — the File fact inherits the
+            parent's CURRENT scopes (metadata.parent_uuid ladder) and gains
+            a contained_by relation; the parent must already exist
+        account_id: optional provider account binding (RFC-012)
+
+    Body: raw bytes; over settings.max_upload_bytes is a 413 (Flask's
+    global MAX_CONTENT_LENGTH guards every route beyond that).
+
+    Returns:
+        200: {"name", "run_id", "status", "file_uuid", "sha256", "size",
+              "deduped", "detail"} — deduped=true means the bytes already
+              had a live File fact in this scope set; file_uuid is the
+              canonical (existing) id in that case
+        400: Missing filename, empty body, or not a push provider
+        404: Unknown provider
+        409: Single-flight lock held
+        413: Body over the upload/server cap
+    """
+    manifest = provider_registry.get_provider(name)  # 404 if unknown
+    if manifest.get("transport") != provider_registry.PUSH_TRANSPORT:
+        raise ValidationError(
+            f"provider '{name}' is not a push provider — file uploads are "
+            "the artifact_write lane of remote provider nodes",
+            {"name": name},
+        )
+    filename = (request.args.get("filename") or "").strip()
+    if not filename:
+        raise ValidationError(
+            "filename query parameter is required", {"name": name}
+        )
+    mime_type = (request.args.get("mime_type") or "").strip()[:120] or None
+    parent_uuid = (request.args.get("parent_uuid") or "").strip() or None
+    account_id = (request.args.get("account_id") or "").strip()
+
+    data = request.get_data(cache=False)
+    if not data:
+        raise ValidationError("empty upload body", {"name": name})
+    if len(data) > settings.max_upload_bytes:
+        raise RequestEntityTooLarge
+
+    content_path, sha256 = attachment_store().write(data, filename)
+    metadata: dict = {}
+    if parent_uuid:
+        metadata["parent_uuid"] = parent_uuid
+    if account_id:
+        metadata["account"] = account_id
+    event = {
+        "type": "File",
+        "data": {
+            "filename": filename,
+            "mime_type": mime_type,
+            "size": len(data),
+            "sha256": sha256,
+            "title": filename,
+            "content_path": content_path,
+        },
+        "metadata": metadata,
+    }
+    key_name, app_id = _trigger_tagging()
+    result = provider_runtime.execute_push(
+        name,
+        [event],
+        account_id=account_id,
+        triggered_by="external-app",
+        triggered_by_key=key_name,
+        external_app_id=app_id,
+    )
+    facts = result.get("facts") or []
+    file_uuid = facts[0]["uuid"] if facts else None
+    deduped = bool(facts and facts[0]["deduped"])
+    return jsonify({
+        "name": name,
+        "run_id": result["run_id"],
+        "status": result["status"],
+        "file_uuid": file_uuid,
+        "sha256": sha256,
+        "size": len(data),
+        "deduped": deduped,
+        "detail": result["detail"],
+    })
 
 
 # ============================================================================

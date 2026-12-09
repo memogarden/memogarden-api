@@ -8,7 +8,7 @@ stays operator-gated JWT (RFC-010 invariant); enforcement is read-only
 over the key row (auth hot-path invariant).
 """
 
-KNOWN_CAPABILITIES = frozenset({"provider_run"})
+KNOWN_CAPABILITIES = frozenset({"provider_run", "provider_push", "artifact_write"})
 
 # Endpoint names (flask endpoint = "<blueprint>.<function>") each
 # capability may call. A restricted key may call the union of its
@@ -19,12 +19,29 @@ CAPABILITY_ROUTES = {
         "api_v1.providers.run_provider",        # POST /providers/<name>/run
         "api_v1.providers.run_account",         # POST /providers/<name>/accounts/<id>/run
     }),
+    # Remote provider nodes (MG Android / Terrarium Android): push events
+    # and file uploads into the ingest lane over HTTP.
+    "provider_push": frozenset({
+        "api_v1.providers.push_events",         # POST /providers/<name>/push
+    }),
+    "artifact_write": frozenset({
+        "api_v1.providers.upload_file",         # POST /providers/<name>/files
+    }),
 }
 
 CAPABILITY_DESCRIPTIONS = {
     "provider_run": (
         "May request provider runs (POST /providers/.../run). Cannot read "
         "or write facts, entities, keys, or provider config."
+    ),
+    "provider_push": (
+        "May push ingest events to push providers (POST /providers/<name>/push). "
+        "Cannot read facts, entities, keys, or provider config."
+    ),
+    "artifact_write": (
+        "May upload file bytes to push providers (POST /providers/<name>/files) — "
+        "each upload lands as a File fact in the shared AttachmentStore. Cannot "
+        "read facts, entities, keys, or provider config."
     ),
 }
 

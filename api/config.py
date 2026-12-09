@@ -109,6 +109,15 @@ class APISettings(Settings):
             ["http://localhost:3000"]
         )
 
+        # Upload/body caps (artifact_write lane — phone photos, Terrarium
+        # Android downloads): Flask's MAX_CONTENT_LENGTH guards every
+        # request body (413 over); the artifact upload endpoint enforces
+        # the smaller per-file cap explicitly.
+        self.max_upload_bytes = api_config.get("max_upload_bytes", 26_214_400)  # 25 MiB
+        self.max_content_length = api_config.get(
+            "max_content_length", 33_554_432
+        )  # 32 MiB
+
         # JWT configuration (from [security] section for RFC 004 compliance)
         security_config = self._config.get("security", {})
         self.jwt_secret_key = security_config.get(

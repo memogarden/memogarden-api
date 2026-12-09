@@ -45,6 +45,7 @@ from .middleware.scope_access import inherit_derived_scopes
 from .search_daemon import _embed_sock
 from .series import series_key, series_members
 from .provider_registry import (
+    PUSH_TRANSPORT,
     accepts_account_cls,
     claim_run,
     finish_run,
@@ -108,6 +109,13 @@ def start_run(
             (provider-level) or (provider, account)
     """
     manifest = get_provider(name)  # 404 if unknown
+    if manifest.get("transport") == PUSH_TRANSPORT:
+        raise ValidationError(
+            f"provider '{name}' is a push provider — its code lives on the "
+            "remote node; it ingests via POST /api/v1/providers/{name}/push "
+            "and POST /api/v1/providers/{name}/files, not server-side runs",
+            {"name": name, "transport": "push"},
+        )
     account = None
     config = manifest["config"]
     interval = manifest["interval"]
@@ -242,6 +250,12 @@ def verify_account(name: str, account_id: str) -> dict:
         The updated account manifest
     """
     manifest = get_provider(name)
+    if manifest.get("transport") == PUSH_TRANSPORT:
+        raise ValidationError(
+            f"provider '{name}' is a push provider — credential verification "
+            "is a provider-class concern and push providers have no class",
+            {"name": name, "transport": "push"},
+        )
     account = provider_registry.get_account(name, account_id)
 
     mod = import_provider_module(manifest["module"])
@@ -297,6 +311,183 @@ def _ping_embed_daemon() -> None:
         logger.debug("Embed daemon ping skipped (%s): %s", sock_path, e)
 
 
+class _IngestSession:
+    """The per-yield ingest pipeline, shared by server-side runs and push
+    batches (provider_push lane).
+
+    Extracted verbatim from _execute_run (which had this logic inline) so
+    a remote provider's pushed events flow through the EXACT same ladder
+    as a local provider's sync yields — scope inheritance (derived →
+    parent) → scope policy → File sha256 dedupe → create_fact (per-fact
+    commit) → relations — and the run detail counters mean the same thing
+    on both paths.
+
+    Counters land in run detail via `counters`; `facts` records every
+    ingested fact as {"uuid", "deduped"} so push callers learn canonical
+    ids back; `process` returns the stored fact (None for entity ops) so
+    the push path can do its data-driven containment pass.
+    """
+
+    def __init__(self, name: str, run_id: str, scope_policy: dict | None,
+                 resolve_scope, capabilities: list[str],
+                 relations_fn=None):
+        self.name = name
+        self.run_id = run_id
+        self.scope_policy = scope_policy
+        self.resolve_scope = resolve_scope
+        self.capabilities = capabilities or []
+        self.relations_fn = relations_fn
+        self._soil = None
+        self._stack: ExitStack | None = None
+        self._core = None
+        self.counters = {
+            "facts_inserted": 0,
+            "facts_deduped": 0,
+            "entities_created": 0,
+            "entities_updated": 0,
+            "entities_noop": 0,
+            "entities_retired": 0,
+            "entities_retired_noop": 0,
+            "relations_created": 0,
+        }
+        self.facts: list[dict] = []
+
+    def bind(self, soil, stack: ExitStack) -> None:
+        """Attach an open Soil handle + ExitStack (lazily opens Core)."""
+        self._soil = soil
+        self._stack = stack
+
+    def _ensure_core(self):
+        """Open the Core connection lazily — only when a yield actually
+        carries an entity op (a fact-only batch pays no Core connection)."""
+        if self._core is None:
+            self._core = self._stack.enter_context(get_core())
+        return self._core
+
+    def process(self, yielded) -> Fact | None:
+        """Ingest one yielded item; returns the stored fact or None."""
+        soil = self._soil
+        if isinstance(yielded, dict) and yielded.get("op") == "upsert_entity":
+            # RFC-014 §3: providers yield, MemoGarden stores. A provider
+            # that yields entities without declaring ENTITY_UPSERTS is a
+            # contract violation — fail the run.
+            if "upsert_entities" not in self.capabilities:
+                raise ValidationError(
+                    f"provider '{self.name}' yielded an entity upsert but does "
+                    "not declare ENTITY_UPSERTS (capability "
+                    "'upsert_entities' missing from registration)",
+                    {"provider": self.name},
+                )
+            core_ctx = self._ensure_core()
+            outcome = _upsert_entity(
+                yielded, soil, core_ctx, self.name, self.run_id,
+                self.scope_policy, self.resolve_scope,
+            )
+            if outcome == "created":
+                self.counters["entities_created"] += 1
+            elif outcome == "updated":
+                self.counters["entities_updated"] += 1
+            else:
+                self.counters["entities_noop"] += 1
+            # Core-first commit ordering (RFC-008): a crash between the two
+            # commits can lose an EntityDelta (recovered on the next upsert)
+            # but must never orphan one — an EntityDelta in Soil without its
+            # entity in Core is a consistency-check failure; the reverse is
+            # not checked.
+            core_ctx._conn.commit()
+            soil.commit()
+            return None
+        if isinstance(yielded, dict) and yielded.get("op") == "retire_entity":
+            # Tada ontology (#30): the conversion complement — a provider
+            # retires an entity it previously upserted, its occurrence
+            # already landed as a fact. Same contract as upserts: an
+            # undeclared capability fails the run.
+            if "retire_entities" not in self.capabilities:
+                raise ValidationError(
+                    f"provider '{self.name}' yielded an entity retire but does "
+                    "not declare ENTITY_RETIRES (capability "
+                    "'retire_entities' missing from registration)",
+                    {"provider": self.name},
+                )
+            core_ctx = self._ensure_core()
+            outcome = _retire_entity(
+                yielded, soil, core_ctx, self.name, self.run_id,
+            )
+            if outcome == "retired":
+                self.counters["entities_retired"] += 1
+            else:
+                self.counters["entities_retired_noop"] += 1
+            # The retire writes an EntityDelta to Soil, so the RFC-008
+            # posture applies: Core first, then Soil. A crash between them
+            # drops only the audit delta — the retirement itself is durable
+            # in Core, and a replayed retire is a noop.
+            core_ctx._conn.commit()
+            soil.commit()
+            return None
+        fact = _to_fact(yielded)
+        # RFC-011 §4.6 / SG-9: a fact derived from a source item
+        # (metadata.derived_from) inherits that source's CURRENT
+        # labels verbatim — text extracted from a scoped document
+        # must not become a plaintext side-channel. Ahead of the
+        # parent rule and the policy: a decided source outranks both.
+        _inherit_derived_scopes(fact, soil)
+        # RFC-012 §4.9 addendum (2026-11-21 operator decision): a fact
+        # yielded with a parent reference (metadata.parent_uuid — the
+        # push/upload key; metadata.email_uuid — gmail) inherits the
+        # parent's CURRENT scopes when the parent has any, so a
+        # late-extracted attachment of an already-filed email lands filed
+        # instead of stranding in triage as an orphan. Undecided/unscoped
+        # parents fall through to the policy unchanged (fail-closed).
+        _inherit_parent_scopes(fact, soil)
+        # RFC-011 §4.8 (item 4): providers label at creation per the
+        # operator's policy — the framework applies it, providers
+        # cannot forget (SG-7: providers are never scope-gated).
+        _apply_scope_policy(fact, self.scope_policy, self.resolve_scope)
+        # memogarden#23: within-scope / Triage File sha256 dedupe across
+        # providers. Cross-scope copies remain separate files; within the
+        # same scope set, reuse the existing live File fact UUID so
+        # relations still attach provenance. Run check + insert under
+        # BEGIN IMMEDIATE inside the bounded SQLITE_BUSY retry loop to
+        # close the cross-provider TOCTOU race when multiple providers
+        # run concurrently.
+        deduped = False
+        for _attempt in range(3):
+            try:
+                conn = soil._get_connection()
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                dup_uuid = _find_duplicate_file_fact(soil, fact)
+                if dup_uuid is not None:
+                    conn.rollback()
+                    fact.uuid = dup_uuid
+                    deduped = True
+                    break
+                soil.create_fact(fact)
+                soil.commit()
+                break
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e).lower() or _attempt == 2:
+                    raise
+                soil._get_connection().rollback()
+                time.sleep(0.4 * (_attempt + 1))
+        if deduped:
+            self.counters["facts_deduped"] += 1
+        else:
+            # Commit before relations: providers hold their own Soil
+            # instance (get_soil() is not cached), and a separate
+            # connection cannot see this transaction's uncommitted rows —
+            # same-run relation targets (a note's task, a reply's parent)
+            # would resolve to nothing.
+            soil.commit()
+            self.counters["facts_inserted"] += 1
+        self.facts.append({"uuid": fact.uuid, "deduped": deduped})
+        if callable(self.relations_fn):
+            for relation in (self.relations_fn(fact) or []):
+                soil.create_relation(relation)
+                self.counters["relations_created"] += 1
+        return fact
+
+
 def _execute_run(
     run_id: str,
     name: str,
@@ -322,14 +513,6 @@ def _execute_run(
         else:
             provider = cls(config=config)
 
-        facts_inserted = 0
-        facts_deduped = 0
-        entities_created = 0
-        entities_updated = 0
-        entities_noop = 0
-        entities_retired = 0
-        entities_retired_noop = 0
-        relations_created = 0
         # Per-account override (RFC-012 config-override pattern): an
         # account-set scope_policy REPLACES the provider-level policy
         # entirely when set — runs are strictly per-account, so the
@@ -339,147 +522,17 @@ def _execute_run(
         scope_policy = (account or {}).get("scope_policy") or manifest.get("scope_policy")
         resolve_scope = _make_scope_resolver()
         capabilities = manifest.get("capabilities") or []
+        session = _IngestSession(
+            name=name, run_id=run_id, scope_policy=scope_policy,
+            resolve_scope=resolve_scope, capabilities=capabilities,
+            relations_fn=getattr(provider, "create_relations", None),
+        )
         with get_soil() as soil, ExitStack() as stack:
-            core = None
-
-            def ensure_core():
-                """Open the Core connection lazily — only when the provider
-                actually yields an entity upsert (a fact-only run pays no
-                Core connection)."""
-                nonlocal core
-                if core is None:
-                    core = stack.enter_context(get_core())
-                return core
-
+            session.bind(soil, stack)
             for yielded in provider.sync(since=since):
-                if isinstance(yielded, dict) and yielded.get("op") == "upsert_entity":
-                    # RFC-014 §3: providers yield, MemoGarden stores. A
-                    # provider that yields entities without declaring
-                    # ENTITY_UPSERTS is a contract violation — fail the run.
-                    if "upsert_entities" not in capabilities:
-                        raise ValidationError(
-                            f"provider '{name}' yielded an entity upsert but does "
-                            "not declare ENTITY_UPSERTS (capability "
-                            "'upsert_entities' missing from registration)",
-                            {"provider": name},
-                        )
-                    core_ctx = ensure_core()
-                    outcome = _upsert_entity(
-                        yielded, soil, core_ctx, name, run_id,
-                        scope_policy, resolve_scope,
-                    )
-                    if outcome == "created":
-                        entities_created += 1
-                    elif outcome == "updated":
-                        entities_updated += 1
-                    else:
-                        entities_noop += 1
-                    # Core-first commit ordering (RFC-008): a crash between
-                    # the two commits can lose an EntityDelta (recovered on
-                    # the next upsert) but must never orphan one — an
-                    # EntityDelta in Soil without its entity in Core is a
-                    # consistency-check failure; the reverse is not checked.
-                    core_ctx._conn.commit()
-                    soil.commit()
-                    continue
-                if isinstance(yielded, dict) and yielded.get("op") == "retire_entity":
-                    # Tada ontology (#30): the conversion complement — a
-                    # provider retires an entity it previously upserted, its
-                    # occurrence already landed as a fact. Same contract as
-                    # upserts: an undeclared capability fails the run.
-                    if "retire_entities" not in capabilities:
-                        raise ValidationError(
-                            f"provider '{name}' yielded an entity retire but does "
-                            "not declare ENTITY_RETIRES (capability "
-                            "'retire_entities' missing from registration)",
-                            {"provider": name},
-                        )
-                    core_ctx = ensure_core()
-                    outcome = _retire_entity(
-                        yielded, soil, core_ctx, name, run_id,
-                    )
-                    if outcome == "retired":
-                        entities_retired += 1
-                    else:
-                        entities_retired_noop += 1
-                    # The retire writes an EntityDelta to Soil, so the RFC-008
-                    # posture applies: Core first, then Soil. A crash between
-                    # them drops only the audit delta — the retirement itself
-                    # is durable in Core, and a replayed retire is a noop.
-                    core_ctx._conn.commit()
-                    soil.commit()
-                    continue
-                fact = _to_fact(yielded)
-                # RFC-011 §4.6 / SG-9: a fact derived from a source item
-                # (metadata.derived_from) inherits that source's CURRENT
-                # labels verbatim — text extracted from a scoped document
-                # must not become a plaintext side-channel. Ahead of the
-                # parent rule and the policy: a decided source outranks both.
-                _inherit_derived_scopes(fact, soil)
-                # RFC-012 §4.9 addendum (2026-11-21 operator decision): a
-                # fact yielded with a parent reference (metadata.email_uuid
-                # — gmail attachments) inherits the parent's CURRENT scopes
-                # when the parent has any, so a late-extracted attachment of
-                # an already-filed email lands filed instead of stranding in
-                # triage as an orphan. Undecided/unscoped parents fall
-                # through to the policy unchanged (fail-closed triage).
-                _inherit_parent_scopes(fact, soil)
-                # RFC-011 §4.8 (item 4): providers label at creation per the
-                # operator's policy — the framework applies it, providers
-                # cannot forget (SG-7: providers are never scope-gated).
-                _apply_scope_policy(fact, scope_policy, resolve_scope)
-                # memogarden#23: within-scope / Triage File sha256 dedupe
-                # across providers. Cross-scope copies remain separate files;
-                # within the same scope set, reuse the existing live File
-                # fact UUID so create_relations still attaches provenance.
-                # Run check + insert under BEGIN IMMEDIATE inside the bounded
-                # SQLITE_BUSY retry loop to close the cross-provider TOCTOU
-                # race when multiple providers run concurrently.
-                deduped = False
-                for _attempt in range(3):
-                    try:
-                        conn = soil._get_connection()
-                        if not conn.in_transaction:
-                            conn.execute("BEGIN IMMEDIATE")
-                        dup_uuid = _find_duplicate_file_fact(soil, fact)
-                        if dup_uuid is not None:
-                            conn.rollback()
-                            fact.uuid = dup_uuid
-                            deduped = True
-                            break
-                        fact_uuid = soil.create_fact(fact)
-                        soil.commit()
-                        break
-                    except sqlite3.OperationalError as e:
-                        if "locked" not in str(e).lower() or _attempt == 2:
-                            raise
-                        soil._get_connection().rollback()
-                        time.sleep(0.4 * (_attempt + 1))
-                if deduped:
-                    facts_deduped += 1
-                else:
-                    # Commit before create_relations: providers hold their own
-                    # Soil instance (get_soil() is not cached), and a separate
-                    # connection cannot see this transaction's uncommitted rows —
-                    # same-run relation targets (a note's task, a reply's parent)
-                    # would resolve to nothing.
-                    soil.commit()
-                    facts_inserted += 1
-                if callable(getattr(provider, "create_relations", None)):
-                    for relation in (provider.create_relations(fact) or []):
-                        soil.create_relation(relation)
-                        relations_created += 1
+                session.process(yielded)
 
-        detail = {
-            "facts_inserted": facts_inserted,
-            "facts_deduped": facts_deduped,
-            "entities_created": entities_created,
-            "entities_updated": entities_updated,
-            "entities_noop": entities_noop,
-            "entities_retired": entities_retired,
-            "entities_retired_noop": entities_retired_noop,
-            "relations_created": relations_created,
-        }
+        detail = session.counters
         finish_run(run_id, name, started_at, "success", detail, interval,
                    account_id=account["id"] if account else "")
         logger.info("Provider run succeeded: %s run_id=%s %s", name, run_id, detail)
@@ -852,9 +905,10 @@ def _inherit_derived_scopes(fact: Fact, soil) -> None:
 
 def _inherit_parent_scopes(fact: Fact, soil) -> None:
     """RFC-012 §4.9 addendum (2026-11-21 operator decision): a yielded fact
-    carrying a parent reference (metadata.email_uuid — gmail attachments)
-    inherits the parent email's CURRENT scopes at extraction when the parent
-    has any. Late-extracted attachments of already-filed emails then land
+    carrying a parent reference (metadata.email_uuid — gmail attachments;
+    metadata.parent_uuid — the generic push/upload lane key) inherits the
+    parent's CURRENT scopes at extraction when the parent has any.
+    Late-extracted attachments of already-filed emails then land
     filed instead of stranding in triage as orphan rows.
 
     Order of precedence: provider-set scopes win (unchanged), then the
@@ -871,7 +925,10 @@ def _inherit_parent_scopes(fact: Fact, soil) -> None:
     metadata = fact.metadata or {}
     if metadata.get("scopes"):
         return  # provider labeled it — provider wins
-    parent_ref = metadata.get("email_uuid")
+    # parent_uuid: the generic parent reference (push/upload lane — a phone
+    # upload may belong to a conversation or a page visit); email_uuid: the
+    # gmail legacy key, unchanged.
+    parent_ref = metadata.get("parent_uuid") or metadata.get("email_uuid")
     if not parent_ref:
         return
     conn = soil._get_connection()
@@ -1087,3 +1144,247 @@ def _find_duplicate_file_fact(soil, fact: Fact) -> str | None:
         if normalized_scope_set(row["scopes"]) == target_scopes:
             return row["uuid"]
     return None
+
+
+# ============================================================================
+# Push lane (remote provider nodes — MG Android / Terrarium Android)
+# ============================================================================
+
+_PUSH_EVENT_CAP = 500
+
+
+def _is_idempotent_event(event) -> bool:
+    """True for an Event-type yield carrying a stable data.event_uuid — the
+    shape the schema's unique idx_event_verdict_identity dedupes on."""
+    return (
+        isinstance(event, dict)
+        and event.get("type") == "Event"
+        and isinstance((event.get("data") or {}).get("event_uuid"), str)
+        and bool(event["data"]["event_uuid"])
+    )
+
+
+def _validate_push_events(events: list) -> None:
+    """Pre-flight every pushed event BEFORE the run is claimed, so a
+    malformed batch fails with 400 and zero writes instead of stranding a
+    half-committed run row. Envelope-level only — the deep contract stays
+    where it lives (_upsert_entity/_to_fact raise at the offending event);
+    Pydantic (PushEventsRequest) has already pinned the outer envelope.
+    """
+    for i, ev in enumerate(events):
+        if not isinstance(ev, dict):
+            raise ValidationError(
+                f"events[{i}] must be an object", {"index": i}
+            )
+        op = ev.get("op")
+        if op is None:
+            if not isinstance(ev.get("type"), str) or not ev["type"]:
+                raise ValidationError(
+                    f"events[{i}]: fact events require a type string",
+                    {"index": i},
+                )
+            continue
+        if op == "upsert_entity":
+            key = ev.get("key")
+            if not isinstance(key, dict) or not key:
+                raise ValidationError(
+                    f"events[{i}]: upsert_entity requires a non-empty key object",
+                    {"index": i},
+                )
+            collisions = sorted(
+                set(ev.get("data") or {}) & set(ev.get("metadata") or {})
+            )
+            if collisions:
+                raise ValidationError(
+                    f"events[{i}]: entity upsert data/metadata key collision: "
+                    f"{collisions}",
+                    {"index": i, "keys": collisions},
+                )
+        elif op == "retire_entity":
+            key = ev.get("key")
+            if not isinstance(key, dict) or not key:
+                raise ValidationError(
+                    f"events[{i}]: retire_entity requires a non-empty key object",
+                    {"index": i},
+                )
+        else:
+            raise ValidationError(
+                f"events[{i}]: unknown op {op!r} "
+                "(expected 'upsert_entity', 'retire_entity', or no op for a fact)",
+                {"index": i},
+            )
+
+
+def _create_push_containment(pairs: list[tuple[str, str]], soil, provider: str,
+                             run_id: str) -> int:
+    """Post-batch containment pass: facts pushed with metadata.parent_uuid
+    get a contained_by relation to their parent once the whole batch is
+    stored — children may precede parents within one flush batch, so the
+    pass runs after the loop. This is the data-driven push equivalent of a
+    provider's create_relations hook (gmail's email attachments).
+
+    A missing/superseded parent (or a parent outside the Soil item table —
+    containment targets Soil items, not Core entities) skips the relation
+    with a warning, not an error: a redelivered batch converges instead of
+    failing, and the scope ladder has already handled inheritance.
+    """
+    from system.soil.relation import SystemRelation
+
+    created = 0
+    conn = soil._get_connection()
+    for fact_uuid, parent_ref in pairs:
+        canonical = uid.add_soil_prefix(uid.strip_prefix(parent_ref))
+        row = conn.execute(
+            "SELECT uuid FROM item WHERE uuid IN (?, ?) "
+            "AND superseded_by IS NULL LIMIT 1",
+            (parent_ref, canonical),
+        ).fetchone()
+        if row is None:
+            logger.warning(
+                "push containment: parent %r not found (provider=%s run=%s) — "
+                "relation skipped", parent_ref, provider, run_id,
+            )
+            continue
+        soil.create_relation(SystemRelation(
+            uuid=generate_soil_uuid(), kind="contained_by",
+            source=fact_uuid, source_type="item",
+            target=row["uuid"], target_type="item",
+            created_at=isodatetime.now_unix() // 86400,
+            evidence=None, metadata=None,
+        ))
+        created += 1
+    return created
+
+
+def execute_push(
+    name: str,
+    events: list,
+    account_id: str = "",
+    triggered_by: str = "external-app",
+    triggered_by_key: str | None = None,
+    external_app_id: str | None = None,
+) -> dict:
+    """Ingest a remote push provider's events synchronously.
+
+    The remote complement of start_run/_execute_run (provider_push lane):
+    same claim — single-flight per (provider, account) via the partial
+    unique index — same per-yield pipeline through _IngestSession, same
+    finish_run bookkeeping (the run lands in provider_runs with
+    triggered_by='external-app' and the authenticating key's name), but
+    the events arrive on the request instead of from provider.sync(), and
+    a push batch is small enough to process inline, so the caller gets the
+    FINAL run state rather than a 202-poll contract.
+
+    Delivery contract is at-least-once: facts commit individually, so a
+    mid-batch failure leaves earlier events stored and the client may
+    redeliver the batch. File yields dedupe on sha256 (memogarden#23);
+    Event yields carrying a stable data.event_uuid dedupe via the schema's
+    unique index — a redelivered idempotent event is counted
+    events_deduped, not failed.
+
+    Containment: a fact event with metadata.parent_uuid gets a
+    contained_by relation to its parent in a post-batch pass (children may
+    precede parents in one batch); the same key drives parent scope
+    inheritance during the per-fact ladder, so send parents first when a
+    child must land pre-labeled.
+
+    Returns:
+        {"name", "run_id", "status": "success", "detail": {counters...},
+         "facts": [{"uuid", "deduped"}...]} — poll-free.
+
+    Raises:
+        ResourceNotFound: Unknown provider
+        ValidationError: Not a push provider, empty/oversized batch, or a
+            malformed event (raised BEFORE the run is claimed — zero writes)
+        LockConflictError: A run is already in flight for this (provider,
+            account)
+    """
+    manifest = get_provider(name)
+    if manifest.get("transport") != PUSH_TRANSPORT:
+        raise ValidationError(
+            f"provider '{name}' is not a push provider (transport="
+            f"{manifest.get('transport')!r}) — only push providers accept "
+            "HTTP ingest; server-side providers run via POST .../run",
+            {"name": name},
+        )
+    if not isinstance(events, list) or not events:
+        raise ValidationError(
+            "events must be a non-empty list", {"name": name}
+        )
+    if len(events) > _PUSH_EVENT_CAP:
+        raise ValidationError(
+            f"push batch exceeds the {_PUSH_EVENT_CAP}-event cap — split it "
+            "across pushes",
+            {"name": name, "count": len(events), "cap": _PUSH_EVENT_CAP},
+        )
+    _validate_push_events(events)
+
+    # Per-account override (RFC-012): account scope_policy replaces the
+    # provider-level policy entirely, same as the in-server lane.
+    scope_policy = manifest.get("scope_policy")
+    if account_id:
+        account = provider_registry.get_account(name, account_id)
+        scope_policy = account.get("scope_policy") or scope_policy
+    resolve_scope = _make_scope_resolver()
+
+    run_id = claim_run(name, triggered_by, account_id=account_id,
+                       triggered_by_key=triggered_by_key,
+                       external_app_id=external_app_id)
+    started_at = isodatetime.now()
+
+    session = _IngestSession(
+        name=name, run_id=run_id, scope_policy=scope_policy,
+        resolve_scope=resolve_scope,
+        capabilities=manifest.get("capabilities") or [],
+        relations_fn=None,  # containment is data-driven (parent_uuid)
+    )
+    events_deduped = 0
+    try:
+        with get_soil() as soil, ExitStack() as stack:
+            session.bind(soil, stack)
+            containment_pairs: list[tuple[str, str]] = []
+            for event in events:
+                try:
+                    fact = session.process(event)
+                except sqlite3.IntegrityError:
+                    if not _is_idempotent_event(event):
+                        raise
+                    # duplicate delivery of an idempotent Event: roll back
+                    # the failed insert and count it — at-least-once
+                    # redelivery is a no-op, not a batch failure.
+                    soil._get_connection().rollback()
+                    events_deduped += 1
+                    continue
+                metadata = getattr(fact, "metadata", None) or {}
+                parent = metadata.get("parent_uuid")
+                if fact is not None and parent:
+                    containment_pairs.append((fact.uuid, parent))
+            relations = _create_push_containment(
+                containment_pairs, soil, name, run_id
+            )
+            session.counters["relations_created"] += relations
+    except Exception as e:  # noqa: BLE001 — a failing push must not crash the server
+        logger.exception("Provider push failed: %s run_id=%s", name, run_id)
+        try:
+            finish_run(run_id, name, started_at, "failed",
+                       {"error": f"{type(e).__name__}: {e}"},
+                       manifest["interval"], account_id=account_id)
+        except Exception:  # noqa: BLE001 — bookkeeping must never mask the original error
+            logger.exception("Failed to record push outcome: %s run_id=%s",
+                             name, run_id)
+        raise
+
+    detail = {**session.counters, "events_deduped": events_deduped}
+    finish_run(run_id, name, started_at, "success", detail,
+               manifest["interval"], account_id=account_id)
+    # Same freshness posture as _execute_run: pushed facts join the vector
+    # index via the change_log catch-up (not success-gated, never raises).
+    _ping_embed_daemon()
+    logger.info("Provider push succeeded: %s run_id=%s %s", name, run_id, detail)
+    return {
+        "name": name,
+        "run_id": run_id,
+        "status": "success",
+        "detail": detail,
+        "facts": session.facts,
+    }

@@ -144,6 +144,10 @@ def create_app(test_config=None):
         app.config["JWT_SECRET_KEY"] = settings.jwt_secret_key
         app.config["DATABASE_PATH"] = settings.database_path
 
+    # Request-body cap (Werkzeug 413 over): the artifact_write upload lane
+    # is the first endpoint to carry big bodies; every route is guarded.
+    app.config["MAX_CONTENT_LENGTH"] = settings.max_content_length
+
     # CORS configuration
     CORS(app, origins=settings.cors_origins, supports_credentials=True)
 
@@ -288,6 +292,16 @@ def _register_error_handlers(app):
                 "message": "An internal error occurred"
             }
         }), 500
+
+    @app.errorhandler(413)
+    def handle_payload_too_large(error):
+        """Request body over MAX_CONTENT_LENGTH (artifact_write lane)."""
+        return jsonify({
+            "error": {
+                "type": "PayloadTooLarge",
+                "message": "request body exceeds the server limit",
+            }
+        }), 413
 
 
 def _register_routes(app):
