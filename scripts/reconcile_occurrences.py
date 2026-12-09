@@ -1044,11 +1044,12 @@ def apply_assignments(rows: dict, assignments: dict,
                 except Exception:
                     parsed = {}
                 ok = bool(parsed.get("ok")) and code == 200
+                result_inner = parsed.get("result")
+                result_inner = (result_inner
+                                if isinstance(result_inner, dict) else {})
                 result = {**base, "http_code": code, "ok": ok,
-                          "created": parsed.get("created"),
-                          "relation": parsed.get("result", {})
-                          .get("relation") if isinstance(
-                              parsed.get("result"), dict) else None,
+                          "created": result_inner.get("created"),
+                          "relation": result_inner.get("relation"),
                           "error": parsed.get("error"), "attempt": attempt}
                 if ok:
                     break

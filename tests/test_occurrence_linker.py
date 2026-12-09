@@ -763,10 +763,14 @@ class TestApplyPhase:
             assert p["tx"] in ("tx_oct", "tx_nov")
         assert ops[-1] == "enter"
         assert stub.requests[-1]["scope"] == roc.TRIAGE_SCOPE
-        # journal: resume keys recorded ok
+        # journal: resume keys recorded ok, created parsed from result
         entries = [json.loads(l) for l in open(journal, encoding="utf-8")]
-        ok_keys = {tuple(e["resume_key"]) for e in entries if e.get("ok")}
+        ok_entries = [e for e in entries if e.get("ok")]
+        ok_keys = {tuple(e["resume_key"]) for e in ok_entries}
         assert len(ok_keys) == 2
+        assert all(e["created"] is True for e in ok_entries)
+        assert all((e["relation"] or "").startswith("rel_stub_")
+                   for e in ok_entries)
 
     def test_resume_skips_second_run(self, tmp_path, stub_server,
                                      monkeypatch):
