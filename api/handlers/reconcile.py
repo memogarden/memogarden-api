@@ -23,8 +23,10 @@ Verbs:
   row — hard filters are the date window (row date ± 7 days; rows
   without a usable date fall back to the period ± 1 month window,
   operator ruling 2026-12-10: "rows and their transactions should not
-  be more than a week apart") and the amount tolerance; description
-  overlap only ranks and low-confidence-flags candidates, it never
+  be more than a week apart"), the amount tolerance, and the row↔tx
+  direction rule (operator ruling 2026-12-10: "debit should match debit
+  and credit should match credit"); description overlap only ranks and
+  low-confidence-flags candidates, it never
   excludes (operator ruling 2026-12-09) — NEVER links anything
 - stmt.completeness: row-centric linked/unlinked rollup for one
   statement artifact (complete = every row linked or explained)
@@ -116,6 +118,26 @@ POSTING_LAG_DAYS = 3
 # window, 0d is exact_date, ≤3d is near_date (posting lag), and the
 # remaining 4–7d band is a plain candidate with no special flag.
 DATE_WINDOW_DAYS = 7
+
+# Direction hard filter (operator ruling 2026-12-10): "debit should
+# match debit and credit should match credit." Statement rows carry a
+# two-value `direction` vocabulary — exactly 'debit' or 'credit', set
+# by the row extractor (providers/docling-extractor/row_extractor.py)
+# from the source column headers — while a Billy tx's direction IS the
+# sign of its `amount` (expenses NEGATIVE, income/credits POSITIVE). A
+# `debit` row may only match a tx with amount < 0; a `credit` row only
+# amount > 0; a row whose direction is missing or outside the
+# vocabulary is unconstrained. Prevents the night-run bug class: a
+# same-magnitude INCOME tx (e.g. a +6.00 Lazada reward) is never again
+# proposed for a DEBIT purchase row.
+#
+# NOTE (future matcher, NOT built): row↔row NULLIFICATION matching
+# pairs the OPPOSITE way — a credit row nullifies (cancels) a debit row
+# of the same magnitude (refund/reversal semantics). When that matcher
+# is built, invert this rule there: for nullification, credit pairs
+# debit. Same-direction pairing stays the rule for row↔tx matching.
+DIRECTION_DEBIT = "debit"
+DIRECTION_CREDIT = "credit"
 
 # Flood guard: candidates kept per row after the sorted hard-filter
 # pool — a repetitive statement can match hundreds of transactions on
@@ -497,7 +519,12 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         (month-prefix match; skipped entirely when the artifact has no
         period — date-less rows keep working, e.g. Cashline blanks),
     (b) match the row's amount magnitude within ± 0.011 (tx amounts are
-        signed; statement rows are magnitudes).
+        signed; statement rows are magnitudes),
+    (c) agree with the row's `direction` (operator ruling 2026-12-10:
+        "debit should match debit and credit should match credit" — a
+        `debit` row only matches txs with amount < 0, a `credit` row
+        only amount > 0; a row whose direction is missing or unknown is
+        unconstrained — see DIRECTION_DEBIT/DIRECTION_CREDIT).
 
     Descriptions never gate (operator ruling 2026-12-09): the row/tx
     description token overlap (Jaccard) is a RANKING signal only —
@@ -599,6 +626,9 @@ def handle_match_candidates(request: MatchCandidatesRequest,
             continue
         row_amount = row.get("amount")
         row_date = row.get("date")
+        # Direction hard filter input: exactly 'debit'/'credit' from the
+        # extractor; anything else (missing/unknown) passes freely.
+        row_direction = row.get("direction")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
         # Hard date window: a parseable row date switches the row to
         # the ± DATE_WINDOW_DAYS filter (operator ruling 2026-12-10);
@@ -618,8 +648,18 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                 if tx_amount is None:
                     continue
                 try:
-                    if abs(abs(float(tx_amount)) - float(row_amount)) \
+                    tx_f = float(tx_amount)
+                    if abs(abs(tx_f) - float(row_amount)) \
                             > AMOUNT_TOLERANCE:
+                        continue
+                    # Direction hard filter (operator ruling
+                    # 2026-12-10): "debit should match debit and credit
+                    # should match credit" — tx direction is the amount
+                    # SIGN (expenses negative, income/credits positive).
+                    # A zero-amount tx matches neither direction.
+                    if row_direction == DIRECTION_DEBIT and tx_f >= 0:
+                        continue
+                    if row_direction == DIRECTION_CREDIT and tx_f <= 0:
                         continue
                 except (TypeError, ValueError):
                     continue
@@ -722,8 +762,9 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     "meaning": "rank-boost",
                     "posting_lag": "3d",
                     "date_window": "row±7d (dateless: period±1mo)",
+                    "direction": "enforced",
                     "supersession": "row-level",
-                    "hard_filters": ["date_window", "amount"]},
+                    "hard_filters": ["date_window", "amount", "direction"]},
     }
 
 

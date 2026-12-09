@@ -372,8 +372,9 @@ class TestMatchCandidatesVerb:
             "meaning": "rank-boost",
             "posting_lag": "3d",
             "date_window": "row±7d (dateless: period±1mo)",
+            "direction": "enforced",
             "supersession": "row-level",
-            "hard_filters": ["date_window", "amount"],
+            "hard_filters": ["date_window", "amount", "direction"],
         }
         assert len(result["rows"]) == 1
 
@@ -1099,6 +1100,165 @@ class TestMatchCandidatesDateWindow:
 
         assert uid.add_core_prefix(near) in by_uuid
         assert uid.add_core_prefix(june) not in by_uuid
+
+
+# ---------------------------------------------------------------------------
+# match.candidates — direction hard filter (operator rule 2026-12-10)
+# ---------------------------------------------------------------------------
+
+
+class TestMatchCandidatesDirection:
+    """Direction hard filter (operator rule 2026-12-10: "debit should
+    match debit and credit should match credit"): a `debit` row is a
+    spend and only matches txs with amount < 0; a `credit` row is
+    income/a credit and only matches amount > 0; a row whose direction
+    is missing or unknown is unconstrained. The tx direction IS the
+    amount SIGN (Billy: expenses NEGATIVE, income/credits POSITIVE).
+    """
+
+    def _run(self, client, auth_headers, artifact):
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        return response.get_json()["result"]
+
+    @staticmethod
+    def _row(row_key, amount, direction, desc="lazada marketplace"):
+        row = {
+            "row_key": row_key,
+            "ord": 0,
+            "date": "2026-11-03",
+            "desc": desc,
+            "amount": amount,
+            "currency": "SGD",
+        }
+        if direction is not None:
+            row["direction"] = direction
+        return row
+
+    def _artifact(self, core, rows, period="2026-11"):
+        return _create_entity(core, "Artifact", {
+            "content": "statement of account for November 2026",
+            "doc_class": "statement",
+            "classification": {"period": period},
+            "tables": [{"table_fp": "a7k", "ord": 0, "page": 1,
+                        "rows": rows}],
+        })
+
+    def test_debit_row_rejects_income_tx(self, client, auth_headers, core):
+        """A debit (spend) row must not match a POSITIVE tx, even with
+        the same magnitude, date and description — direction violates
+        are the night-run bug class."""
+        expense = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "lazada marketplace"})
+        income = _create_transaction(core, {
+            "amount": 500.0, "transaction_date": "2026-11-03",
+            "description": "lazada marketplace"})
+        artifact = self._artifact(core, [self._row("m3p", 500.0, "debit")])
+
+        result = self._run(client, auth_headers, artifact)
+        got = {c["uuid"] for c in result["rows"][0]["candidates"]}
+        assert uid.add_core_prefix(expense) in got
+        assert uid.add_core_prefix(income) not in got
+
+    def test_credit_row_rejects_expense_tx(self, client, auth_headers, core):
+        """A credit (income) row must not match a NEGATIVE tx."""
+        income = _create_transaction(core, {
+            "amount": 500.0, "transaction_date": "2026-11-03",
+            "description": "salary credit"})
+        expense = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "salary credit"})
+        artifact = self._artifact(
+            core, [self._row("c1d", 500.0, "credit", desc="salary credit")])
+
+        result = self._run(client, auth_headers, artifact)
+        got = {c["uuid"] for c in result["rows"][0]["candidates"]}
+        assert uid.add_core_prefix(income) in got
+        assert uid.add_core_prefix(expense) not in got
+
+    def test_direction_less_row_passes_both(self, client, auth_headers,
+                                            core):
+        """A row without a direction is unconstrained: same-magnitude
+        txs of both signs stay candidates."""
+        expense = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "unlabelled line"})
+        income = _create_transaction(core, {
+            "amount": 500.0, "transaction_date": "2026-11-03",
+            "description": "unlabelled line"})
+        artifact = self._artifact(
+            core, [self._row("n1x", 500.0, None, desc="unlabelled line")])
+
+        result = self._run(client, auth_headers, artifact)
+        got = {c["uuid"] for c in result["rows"][0]["candidates"]}
+        assert got == {uid.add_core_prefix(expense),
+                       uid.add_core_prefix(income)}
+
+    def test_unknown_direction_value_passes_both(self, client,
+                                                 auth_headers, core):
+        """A direction outside the extractor's two-value vocabulary
+        ('debit'/'credit') is treated like a missing one: unconstrained
+        (a future vocabulary extension must not silently empty pools)."""
+        expense = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-03",
+            "description": "odd line"})
+        income = _create_transaction(core, {
+            "amount": 500.0, "transaction_date": "2026-11-03",
+            "description": "odd line"})
+        artifact = self._artifact(
+            core, [self._row("u1y", 500.0, "reversal", desc="odd line")])
+
+        result = self._run(client, auth_headers, artifact)
+        got = {c["uuid"] for c in result["rows"][0]["candidates"]}
+        assert got == {uid.add_core_prefix(expense),
+                       uid.add_core_prefix(income)}
+
+    def test_zero_amount_tx_matches_neither_direction(
+            self, client, auth_headers, core):
+        """A 0.00 tx is neither negative nor positive: directional rows
+        can never take it (the direction rule reads the SIGN)."""
+        _create_transaction(core, {
+            "amount": 0.0, "transaction_date": "2026-11-03",
+            "description": "lazada marketplace"})
+        artifact = self._artifact(core, [self._row("m3p", 0.0, "debit")])
+        result = self._run(client, auth_headers, artifact)
+        assert result["rows"][0]["candidates"] == []
+
+        artifact_credit = self._artifact(
+            core, [self._row("c1d", 0.0, "credit")])
+        result = self._run(client, auth_headers, artifact_credit)
+        assert result["rows"][0]["candidates"] == []
+
+    def test_lazada_income_reward_regression(self, client, auth_headers,
+                                             core):
+        """The live corpus shape that motivated the rule (night-run
+        review): a UOB-CC DEBIT Lazada purchase row must not match a
+        same-amount Billy INCOME reward entry — that direction
+        violation left 2 links unreconciled. The row keeps matching its
+        own negative expense tx."""
+        # Billy tx direction = the amount SIGN: +6.00 is the income/
+        # reward entry, -6.00 is the purchase expense.
+        reward = _create_transaction(core, {
+            "amount": 6.00, "transaction_date": "2026-11-03",
+            "description": "lazada marketplace"})
+        purchase = _create_transaction(core, {
+            "amount": -6.00, "transaction_date": "2026-11-03",
+            "description": "lazada marketplace"})
+        artifact = self._artifact(
+            core, [self._row("z9q", 6.00, "debit",
+                             desc="LAZADA FRAMEWORK PTE LTD")])
+
+        result = self._run(client, auth_headers, artifact)
+        row = result["rows"][0]
+        assert row["direction"] == "debit"
+        got = {c["uuid"] for c in row["candidates"]}
+        assert uid.add_core_prefix(reward) not in got
+        assert uid.add_core_prefix(purchase) in got
 
 
 # ---------------------------------------------------------------------------

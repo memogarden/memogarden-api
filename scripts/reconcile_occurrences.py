@@ -7,7 +7,10 @@ Replicates the deployed match.candidates hard filters exactly
 days when the row date parses — operator ruling 2026-12-10, "rows and
 their transactions should not be more than a week apart"; dateless
 rows fall back to the classification.period ±1 month window on month
-prefixes —, score = max(desc Jaccard, meaning
+prefixes —, direction hard filter — operator ruling 2026-12-10, "debit
+should match debit and credit should match credit": a 'debit' row only
+matches txs with amount < 0, a 'credit' row only amount > 0, unknown
+row direction unconstrained —, score = max(desc Jaccard, meaning
 Jaccard vs tx description), low_confidence < 0.3, exact_date = full
 date equality, near_date = ±3 posting-lag days never for exact and
 never for missing/unparseable dates) — then fixes the flaw that made
@@ -40,7 +43,10 @@ THE ALGORITHM — iterated unique-assignment to fixpoint (deterministic):
   parses (deployed hard window; a tx >7d from the row is NO edge at
   all — dateless or malformed tx dates never pass), or for dateless
   rows tx_date month within the row period ± 1 month (deployed
-  month-prefix fallback) AND confident (score >= 0.3). Per edge:
+  month-prefix fallback) AND the row↔tx direction rule (row 'debit' ->
+  tx amount < 0, row 'credit' -> tx amount > 0; missing/unknown row
+  direction unconstrained; tx direction IS the amount sign) AND
+  confident (score >= 0.3). Per edge:
   exact_date, near_date (±3d, both dates parseable, never for exact),
   date_match (DD equality; missing row day counts as match).
 
@@ -151,6 +157,12 @@ POSTING_LAG_DAYS = 3
 # further than this from the row date are not edges at all. Dateless
 # rows keep the period ± 1 month window.
 DATE_WINDOW_DAYS = 7
+# Row `direction` vocabulary (row extractor; tx direction = amount
+# sign). NOTE: the FUTURE row↔row nullification matcher (not built)
+# pairs the OPPOSITE way — credit nullifies debit — while this
+# row↔tx filter is same-direction (see reconcile.py).
+DIRECTION_DEBIT = "debit"
+DIRECTION_CREDIT = "credit"
 
 # Corpus bounds (operator ruling: statements and txs before 2021-01
 # are out of the reconciliation program's scope).
@@ -364,7 +376,9 @@ def build_edges(rows: dict, txs: dict) -> tuple[dict, dict]:
     """Candidate edges between corpus rows and unconsumable-so-far txs.
 
     rows: {row_id: row dict} with keys artifact, table_fp, row_key,
-          period (str|None), date, desc, amount (float|None), meaning.
+          period (str|None), date, desc, amount (float|None), meaning,
+          direction ('debit'/'credit'|None — the row↔tx direction hard
+          filter; None/unknown = unconstrained).
     txs:  {tx_id: tx dict} with keys transaction_date, amount
           (float|None), description.
 
@@ -413,6 +427,7 @@ def build_edges(rows: dict, txs: dict) -> tuple[dict, dict]:
                 scan.extend(by_month.get((int(m[:4]), int(m[5:7])), ()))
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
         meaning = (r.get("meaning") or "").strip()
+        row_direction = r.get("direction")
         conf, low = [], 0
         for tid in scan:
             t = txs[tid]
@@ -420,6 +435,13 @@ def build_edges(rows: dict, txs: dict) -> tuple[dict, dict]:
             if t_amount is None:
                 continue
             if abs(abs(t_amount) - abs(float(row_amount))) > AMOUNT_TOLERANCE:
+                continue
+            # Direction hard filter (deployed): debit row ↔ negative
+            # tx, credit row ↔ positive tx (tx direction IS the amount
+            # sign; missing/unknown row direction: no constraint).
+            if row_direction == DIRECTION_DEBIT and t_amount >= 0:
+                continue
+            if row_direction == DIRECTION_CREDIT and t_amount <= 0:
                 continue
             t_date = t.get("transaction_date")
             if row_d is not None:
@@ -718,6 +740,7 @@ def load_corpus(core_path: str, soil_path: str) -> tuple[dict, dict, dict, dict]
                         "desc": row.get("desc"),
                         "amount": amount_f,
                         "meaning": row.get("meaning"),
+                        "direction": row.get("direction"),
                         "pointer": "stmt_row:%s#^%s:%s" % addr,
                     }
     finally:

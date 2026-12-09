@@ -11,8 +11,8 @@ These tests run BOTH paths over a synthetic multi-month fixture:
 - old path: an inline reimplementation of the deployed matcher loop
   (entity-dict scan over the full walk, exactly the replication
   contract scripts/measure_match_candidates.py documents — updated
-  2026-12-10 to the ±7d hard row-date window, dateless rows falling
-  back to the period ± 1 month window);
+  2026-12-10 to the ±7d hard row-date window + direction hard filter,
+  dateless rows falling back to the period ± 1 month window);
 - new path: handle_match_candidates itself (index-served).
 
 and assert IDENTICAL candidate lists (uuid, score, sort order, tie
@@ -128,40 +128,47 @@ def match_fixture(core):
     "2026-03"); dated rows scan their row-date month ± 1 (r5l at
     2026-03-31 reaches the April bucket — lag_after 2026-04-02 is a
     ±7d candidate).
+
+    Corpus-shaped for the direction hard filter (2026-12-10): the rows
+    are all 'debit', so every tx amount is NEGATIVE (expenses) — the
+    direction filter passes everything here and the differential
+    keeps covering the other hard filters; the direction rule itself
+    has dedicated tests in test_reconcile.py
+    (TestMatchCandidatesDirection).
     """
     txs = {}
     # Same-amount FULL-tie pair inside one month (same date, same
     # score for a row desc "alpha") — stable-sort tie order is what
     # the differential must catch.
     txs["tie_first_scanned"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-03-05",
+        "amount": -500.0, "transaction_date": "2026-03-05",
         "description": "alpha beta", "account": "A", "category": "C",
     }, n=10)
     txs["tie_second_scanned"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-03-05",
+        "amount": -500.0, "transaction_date": "2026-03-05",
         "description": "alpha gamma", "account": "A", "category": "C",
     }, n=11)
     # Month-boundary + outside-window same-amount txs.
     txs["prev_month"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-02-28",
+        "amount": -500.0, "transaction_date": "2026-02-28",
         "description": "alpha delta", "account": "B", "category": "C",
     }, n=12)
     txs["next_month"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-04-01",
+        "amount": -500.0, "transaction_date": "2026-04-01",
         "description": "alpha eps", "account": "B", "category": "C",
     }, n=13)
     txs["far_month"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-01-15",
+        "amount": -500.0, "transaction_date": "2026-01-15",
         "description": "alpha zeta", "account": "B", "category": "C",
     }, n=14)
     # Malformed dates: len-7 "YYYY-MM" (fails the window startswith,
     # window-less scans still see it) and a missing date entirely.
     txs["short_date"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-03",
+        "amount": -500.0, "transaction_date": "2026-03",
         "description": "weird date", "account": "B", "category": "C",
     }, n=15)
     txs["no_date"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": None,
+        "amount": -500.0, "transaction_date": None,
         "description": "no date", "account": "B", "category": "C",
     }, n=18)
     # Amount holes: None (index omits; matcher skips unconditionally)
@@ -176,41 +183,41 @@ def match_fixture(core):
     }, n=17)
     # FX-ish floats at the ±0.011 tolerance edge for row 123.456.
     txs["fx_in"] = _create_tx(core, {
-        "amount": 123.45, "transaction_date": "2026-03-10",
+        "amount": -123.45, "transaction_date": "2026-03-10",
         "description": "fx euro", "account": "F", "category": "FX",
     }, n=19)
     txs["fx_edge"] = _create_tx(core, {
-        "amount": 123.446, "transaction_date": "2026-03-11",
+        "amount": -123.446, "transaction_date": "2026-03-11",
         "description": "fx edge", "account": "F", "category": "FX",
     }, n=20)
     txs["fx_out"] = _create_tx(core, {
-        "amount": 123.44, "transaction_date": "2026-03-12",
+        "amount": -123.44, "transaction_date": "2026-03-12",
         "description": "fx out", "account": "F", "category": "FX",
     }, n=21)
     # Posting-lag (near_date) spread around a 2026-03-31 row date.
     txs["lag_before"] = _create_tx(core, {
-        "amount": 77.77, "transaction_date": "2026-03-30",
+        "amount": -77.77, "transaction_date": "2026-03-30",
         "description": "lag before", "account": "L", "category": "N",
     }, n=22)
     txs["lag_after"] = _create_tx(core, {
-        "amount": 77.77, "transaction_date": "2026-04-02",
+        "amount": -77.77, "transaction_date": "2026-04-02",
         "description": "lag after", "account": "L", "category": "N",
     }, n=23)
     txs["lag_beyond"] = _create_tx(core, {
-        "amount": 77.77, "transaction_date": "2026-04-04",
+        "amount": -77.77, "transaction_date": "2026-04-04",
         "description": "lag beyond", "account": "L", "category": "N",
     }, n=24)
     # Meaning-boost fuel: a tx whose description carries the meaning
     # tokens a curated row will score against.
     txs["meaning_target"] = _create_tx(core, {
-        "amount": 500.0, "transaction_date": "2026-03-20",
+        "amount": -500.0, "transaction_date": "2026-03-20",
         "description": "grocery budget weekly", "account": "G",
         "category": "Food",
     }, n=25)
     # Unique amount for the flood rows (isolation from the set above).
     for i in range(55):
         txs[f"flood_{i:02d}"] = _create_tx(core, {
-            "amount": 66.66, "transaction_date": "2026-03-09",
+            "amount": -66.66, "transaction_date": "2026-03-09",
             "description": f"flood {i:02d}", "account": "D",
             "category": "F",
         }, n=100 + i)
@@ -253,8 +260,10 @@ def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
     (the exact enumeration _live_transactions produced, now
     matchers_tx_index.live_transactions) — hard filters (±7d row-date
     window for dated rows, period ± 1 month fallback for dateless
-    rows; amount), scoring, sort key, pool cap, min_score, limit. The
-    differential compares this against the index-served handler.
+    rows; amount; direction — debit row ↔ negative tx, credit row ↔
+    positive tx, unknown row direction unconstrained), scoring, sort
+    key, pool cap, min_score, limit. The differential compares this
+    against the index-served handler.
     """
     artifact = core.entity.get_by_id(artifact_uuid)
     data = artifact.get("data") or {}
@@ -268,6 +277,7 @@ def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
     for table, row in selected:
         row_amount = row.get("amount")
         row_date = row.get("date")
+        row_direction = row.get("direction")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
         row_d = _parse_date(row_date)
 
@@ -279,8 +289,16 @@ def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
                 if tx_amount is None:
                     continue
                 try:
-                    if abs(abs(float(tx_amount)) - float(row_amount)) \
+                    tx_f = float(tx_amount)
+                    if abs(abs(tx_f) - float(row_amount)) \
                             > AMOUNT_TOLERANCE:
+                        continue
+                    # Direction hard filter (deployed 2026-12-10): the
+                    # tx direction IS the amount sign; unknown row
+                    # direction unconstrained.
+                    if row_direction == "debit" and tx_f >= 0:
+                        continue
+                    if row_direction == "credit" and tx_f <= 0:
                         continue
                 except (TypeError, ValueError):
                     continue
@@ -547,7 +565,7 @@ class TestIndexContract:
         # — re-expectated 2026-12-10, the ±7d window must be able to
         # actually surface it.)
         new_uuid = _create_tx(core, {
-            "amount": 500.0, "transaction_date": "2026-03-10",
+            "amount": -500.0, "transaction_date": "2026-03-10",
             "description": "fresh import", "account": "N", "category": "C",
         }, n=200)
         index2 = get_month_index(core)
@@ -635,5 +653,8 @@ def test_reconcile_constants_unchanged():
     assert reconcile.MEANING_MATCH_FLOOR == 0.5
     assert reconcile.POSTING_LAG_DAYS == 3
     assert reconcile.DATE_WINDOW_DAYS == 7
+    # Direction vocabulary (row extractor; tx direction = amount sign).
+    assert reconcile.DIRECTION_DEBIT == "debit"
+    assert reconcile.DIRECTION_CREDIT == "credit"
     assert reconcile._CANDIDATE_POOL_CAP == 50
     assert REBUILD_MAX_AGE == 1800.0
