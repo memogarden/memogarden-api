@@ -596,8 +596,10 @@ class MatchCandidatesRequest(SemanticRequest):
 
     Read-only: never links anything. Candidates are live Transaction
     entities within the artifact period ± 1 month whose |amount| matches
-    the row's magnitude (± 0.011 tolerance), ranked by exact-day match
-    then description token overlap.
+    the row's magnitude (± 0.011 tolerance). Description token overlap
+    only ranks candidates (and low-confidence-flags weak ones) — it
+    never excludes. `min_score` optionally drops weak-score candidates
+    from the final list when the caller wants tightening.
     """
     op: Literal["match.candidates"] = "match.candidates"  # type: ignore[var-annotated]
     artifact: str = Field(
@@ -617,6 +619,14 @@ class MatchCandidatesRequest(SemanticRequest):
         description="Maximum candidates returned per row",
         ge=1,
         le=100
+    )
+    min_score: float = Field(
+        default=0.0,
+        description="Optional floor on candidate score (0.0-1.0); the "
+                    "final candidate list keeps only candidates scoring "
+                    ">= this (does not affect what was scanned)",
+        ge=0.0,
+        le=1.0,
     )
 
     @field_validator("table_fp", "row_key")

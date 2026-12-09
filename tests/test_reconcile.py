@@ -11,6 +11,8 @@ The artifact is seeded docling-free: a minimal `data` blob with one
 extracted table (table_fp 'a7k') holding one row (row_key 'm3p').
 """
 
+import pytest
+
 from api.artifact_spans import content_version_of
 from system.soil import get_soil
 from utils import uid
@@ -361,6 +363,10 @@ class TestMatchCandidatesVerb:
 
         assert result["artifact"] == uid.add_core_prefix(artifact)
         assert result["period"] == "2026-11"
+        assert result["matcher"] == {
+            "desc": "rank-only",
+            "hard_filters": ["period", "amount"],
+        }
         assert len(result["rows"]) == 1
 
         row = result["rows"][0]
@@ -368,31 +374,216 @@ class TestMatchCandidatesVerb:
         assert row["table_fp"] == "a7k"
         assert row["amount"] == 500.0
         assert row["direction"] == "debit"
+        assert row["truncated"] is False
 
         candidates = row["candidates"]
         got_uuids = {c["uuid"] for c in candidates}
+        # Hard filters exclude wrong_amount and far_month; descriptions
+        # RANK, they never gate — the zero-overlap desc_mismatch tx is
+        # now a low-confidence candidate instead of an exclusion.
         expected = {
             uid.add_core_prefix(uuids[name])
-            for name in ("exact", "tolerance", "next_month", "day_exact")
+            for name in ("exact", "tolerance", "next_month", "day_exact",
+                         "desc_mismatch")
         }
         assert got_uuids == expected
 
-        # date_match desc first: the same-day candidate leads.
-        assert candidates[0]["uuid"] == uid.add_core_prefix(uuids["day_exact"])
+        # Sort: low_confidence asc, date_match desc, exact_date desc,
+        # score desc, transaction_date asc — the same-day full-overlap
+        # candidate leads, the zero-overlap one trails.
+        assert [c["uuid"] for c in candidates] == [
+            uid.add_core_prefix(uuids[name])
+            for name in ("day_exact", "exact", "tolerance", "next_month",
+                         "desc_mismatch")
+        ]
         assert candidates[0]["date_match"] is True
         assert candidates[0]["exact_date"] is True
         assert candidates[0]["score"] == 1.0
-        for candidate in candidates[1:]:
+        assert candidates[0]["low_confidence"] is False
+        for candidate in candidates[1:4]:
             assert candidate["date_match"] is False
             assert candidate["exact_date"] is False
+            assert candidate["low_confidence"] is False
+        assert candidates[4]["score"] == 0.0
+        assert candidates[4]["low_confidence"] is True
+        assert candidates[4]["date_match"] is True
+        assert candidates[4]["exact_date"] is True
         assert all("score" in c and "transaction_date" in c
                    and "amount" in c and "description" in c
                    and "account" in c and "category" in c
+                   and "low_confidence" in c
                    for c in candidates)
 
         # Read-only: nothing was linked, and the linked map is present.
         assert result["linked"] == {}
         assert _reconciled_by_count() == 0
+
+    def test_candidates_zero_overlap_included_low_confidence(
+            self, client, auth_headers, core):
+        """Ruled behavior: an exact-amount, in-period candidate with
+        ZERO description overlap is proposed as low confidence —
+        descriptions shape reconciliation, they never block it."""
+        zero = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "grocery shopping",
+        })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+
+        assert len(candidates) == 1
+        candidate = candidates[0]
+        assert candidate["uuid"] == uid.add_core_prefix(zero)
+        assert candidate["score"] == 0.0
+        assert candidate["low_confidence"] is True
+        assert candidate["date_match"] is True
+        assert candidate["exact_date"] is True
+
+    def test_candidates_overlap_ranks_above_zero_overlap(
+            self, client, auth_headers, core):
+        """A merchant-name overlap candidate (low_confidence False)
+        ranks above the zero-overlap one (low_confidence True)."""
+        merchant = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "funds transfer out",
+        })
+        zero = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "grocery shopping",
+        })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+
+        assert [c["uuid"] for c in candidates] == [
+            uid.add_core_prefix(merchant),
+            uid.add_core_prefix(zero),
+        ]
+        assert candidates[0]["low_confidence"] is False
+        # row {funds, transfer} vs tx {funds, transfer, out} → 2/3.
+        assert candidates[0]["score"] == pytest.approx(2 / 3)
+        assert candidates[1]["low_confidence"] is True
+        assert candidates[1]["score"] == 0.0
+
+    def test_candidates_empty_description_low_confidence(
+            self, client, auth_headers, core):
+        """An empty tx description scores 0.0 — the candidate is still
+        proposed, flagged low confidence."""
+        empty_desc = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "",
+        })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+
+        assert len(candidates) == 1
+        assert candidates[0]["uuid"] == uid.add_core_prefix(empty_desc)
+        assert candidates[0]["score"] == 0.0
+        assert candidates[0]["low_confidence"] is True
+
+    def test_candidates_min_score_excludes_zero_overlap(
+            self, client, auth_headers, core):
+        """min_score tightens the FINAL candidate list by score without
+        affecting what was scanned."""
+        matched = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "funds transfer",
+        })
+        zero = _create_transaction(core, {
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "grocery shopping",
+        })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact),
+                  "min_score": 0.3},
+            headers=auth_headers)
+        assert response.status_code == 200
+        candidates = response.get_json()["result"]["rows"][0]["candidates"]
+
+        assert [c["uuid"] for c in candidates] \
+            == [uid.add_core_prefix(matched)]
+        assert uid.add_core_prefix(zero) not in {
+            c["uuid"] for c in candidates}
+
+    def test_candidates_pool_truncated_at_cap(self, client, auth_headers,
+                                              core):
+        """A row pool beyond the 50-candidate flood cap keeps the best
+        50 by the sort order and reports truncated: true on the row."""
+        def _date_for(index):
+            # 52 distinct in-window dates: 2026-11-01..30, 2026-12-01..22.
+            if index < 30:
+                return f"2026-11-{index + 1:02d}"
+            return f"2026-12-{index - 29:02d}"
+
+        uuids_by_date = {}
+        for index in range(52):
+            date = _date_for(index)
+            uuids_by_date[date] = _create_transaction(core, {
+                "amount": -500.0,
+                "transaction_date": date,
+                "description": "funds transfer",
+            })
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact),
+                  "limit": 50},
+            headers=auth_headers)
+        assert response.status_code == 200
+        row = response.get_json()["result"]["rows"][0]
+
+        assert row["truncated"] is True
+        candidates = row["candidates"]
+        assert len(candidates) == 50
+
+        # Best 50 by sort order: BOTH same-DAY candidates lead (the
+        # exact 2026-11-03 match, then 2026-12-03 — date_match is
+        # day-of-month, not full date), then transaction_date
+        # ascending — the two latest dates drop.
+        assert candidates[0]["uuid"] \
+            == uid.add_core_prefix(uuids_by_date["2026-11-03"])
+        assert candidates[0]["date_match"] is True
+        assert candidates[0]["exact_date"] is True
+        assert candidates[1]["uuid"] \
+            == uid.add_core_prefix(uuids_by_date["2026-12-03"])
+        assert candidates[1]["date_match"] is True
+        assert candidates[1]["exact_date"] is False
+        got_dates = [c["transaction_date"] for c in candidates[2:]]
+        assert got_dates == sorted(got_dates)
+        dropped = {uid.add_core_prefix(uuids_by_date[date])
+                   for date in ("2026-12-21", "2026-12-22")}
+        assert dropped.isdisjoint({c["uuid"] for c in candidates})
 
     def test_candidates_linked_map_reflects_edges(self, client, auth_headers, core):
         uuids = self._seed_transactions(core)
