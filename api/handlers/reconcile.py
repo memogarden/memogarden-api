@@ -52,6 +52,7 @@ from system.soil import (
 from utils import uid
 
 from ..artifact_spans import content_version_of
+from ..candidates_cache import invalidate_candidates
 from ..schemas.semantic import (
     MatchCandidatesRequest,
     ReconcileRequest,
@@ -376,6 +377,11 @@ def handle_reconcile(request: ReconcileRequest, actor: str) -> dict:
             ))
             created = True
 
+    # Console reads' candidates cache: eager invalidation for this
+    # artifact (hygiene — proposals don't depend on link state, but the
+    # write-paths keep the cache conservatively fresh).
+    invalidate_candidates(artifact_plain)
+
     return {
         "relation": relation_uuid,
         "created": created,
@@ -422,6 +428,7 @@ def handle_unreconcile(request: UnreconcileRequest, actor: str) -> dict:
         )
         soil._get_connection().commit()
 
+    invalidate_candidates(artifact_plain)
     return {"deleted": True, "relation": relation_uuid}
 
 
@@ -755,8 +762,9 @@ def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
                 created_at=current_day(),
                 metadata={"actor": actor},
             ))
-        created = True
+            created = True
 
+    invalidate_candidates(artifact_plain)
     return {
         "relation": relation_uuid,
         "note": uid.add_core_prefix(note_plain),
@@ -798,6 +806,7 @@ def handle_stmt_unexplain(request: StmtUnexplainRequest, actor: str) -> dict:
         )
         soil._get_connection().commit()
 
+    invalidate_candidates(artifact_plain)
     return {"deleted": True, "relation": relation_uuid, "target": target}
 
 
@@ -836,6 +845,12 @@ def handle_stmt_meaning(request: StmtMeaningRequest, actor: str) -> dict:
     with get_core() as core:
         core.entity.update_data(artifact["uuid"], data)
         updated = core.entity.get_by_id(artifact["uuid"])
+
+    # The meaning rides the matcher's ranking (meaning-boost): cached
+    # proposals for this artifact are stale the moment it lands. The
+    # cache key carries content_version, which the `content` field's
+    # hash does NOT see — so the eager drop is the only correct one.
+    invalidate_candidates(uid.strip_prefix(artifact["uuid"]))
 
     return {
         "artifact": uid.add_core_prefix(artifact["uuid"]),

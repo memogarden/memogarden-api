@@ -14,16 +14,21 @@ actions — this blueprint is reads only.
 - GET /api/v1/reconciliation        — statement artifacts + coverage
   (?limit/?offset page; sorted open-rows desc then period desc)
 - GET /api/v1/reconciliation/<uuid> — one artifact's rows with links
-  (tx description/date/match_method), explanations (note text), and
-  open rows marked; the screen layers ONE match.candidates call on top
-  for the open rows' proposals.
+  (tx description/date/match_method + the edge's note), explanations
+  (note text), open rows marked, and each open row's TOP-3 matcher
+  candidates inlined (the disposition queue renders them as selectable
+  options). The matcher runs in-process via handle_match_candidates —
+  ONE call per view — through a short TTL cache
+  (candidates_cache; keyed artifact + content_version, invalidated
+  eagerly by the write handlers) so paging/re-render doesn't re-pay the
+  whole-store scan.
 """
 
 import json
 import logging
 from contextlib import contextmanager
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
 
 from system.core import get_core
 from system.exceptions import ValidationError
@@ -31,11 +36,14 @@ from system.soil import get_soil
 from utils import uid
 
 from ..artifact_spans import content_version_of
+from ..candidates_cache import get_candidates, put_candidates
 from ..handlers.reconcile import (
     EXPLAIN_KIND,
     RECONCILE_KIND,
+    MatchCandidatesRequest,
     _load_artifact_with_tables,
     _stmt_row_target,
+    handle_match_candidates,
 )
 from ..middleware.decorators import _authenticate_jwt
 
@@ -46,6 +54,11 @@ reconciliation_bp = Blueprint("reconciliation", __name__)
 # List-page bounds (the artifacts list's caps pattern).
 _LIST_LIMIT_CAP = 200
 _OFFSET_CAP = 10000
+
+# Top-3 candidates per open row ride the detail payload (the
+# disposition queue's selectable options; the matcher response keeps
+# more, the payload truncates).
+_DETAIL_CANDIDATE_CAP = 3
 
 
 def _loads(value):
@@ -221,18 +234,21 @@ def reconciliation_list():
 def reconciliation_detail(uuid: str):
     """One statement artifact's rows with their full link state.
 
-    Per row: date/amount/meaning/desc plus
-    - `links`: [{tx, description, transaction_date, match_method}]
+    Per row: date/amount/meaning/desc/raw_cells plus
+    - `links`: [{tx, description, transaction_date, match_method, note}]
       from the reconciled_by edges (match_method is the candidate/manual
-      badge — the verification queue filters on it client-side),
+      badge; note is the free-text the linker recorded on the edge, when
+      present),
     - `explanation`: {note, text} from the explained_by edge's Note
       entity, when present,
     - `state`: 'linked' | 'explained' | 'open' (linked wins when a row
-      carries both).
+      carries both),
+    - OPEN rows only — `candidates`: top-3 matcher proposals (uuid,
+      tx date/amount/description/account/category, score and the
+      exact/near/date_match/low_confidence/meaning_match flags), ranked
+      by the existing matcher order. Served from the candidates TTL
+      cache when warm; one in-process matcher call per view otherwise.
 
-    The candidates for open rows are NOT resolved here — the screen
-    makes ONE match.candidates /mg call per detail view and merges by
-    (table_fp, row_key) client-side.
     """
     _authenticate_jwt()
 
@@ -240,6 +256,7 @@ def reconciliation_detail(uuid: str):
     artifact_plain = uid.strip_prefix(artifact["uuid"])
     data = artifact.get("data") or {}
     classification = data.get("classification") or {}
+    content_version = content_version_of(data.get("content") or "")
 
     links_by_artifact, explained_by_artifact = _statement_row_edges()
     links_by_target = links_by_artifact.get(artifact_plain, {})
@@ -276,6 +293,7 @@ def reconciliation_detail(uuid: str):
                         "description": tx_data.get("description"),
                         "transaction_date": tx_data.get("transaction_date"),
                         "match_method": (edge["metadata"].get("match_method") or "manual"),
+                        "note": edge["metadata"].get("note"),
                     }
                 )
             explanation = None
@@ -297,11 +315,35 @@ def reconciliation_detail(uuid: str):
                     "amount": row.get("amount"),
                     "direction": row.get("direction"),
                     "meaning": row.get("meaning"),
+                    "raw_cells": row.get("raw_cells") or [],
                     "links": links,
                     "explanation": explanation,
                     "state": state,
                 }
             )
+
+    # Top-3 candidates for the open rows (the disposition queue's
+    # selectable options). Skipped entirely when nothing is open — a
+    # completed statement's detail never pays the matcher. Cache keyed
+    # by (artifact, content_version); the write handlers invalidate
+    # eagerly, the TTL bounds the rest.
+    candidate_rows = [r for r in rows_result if r["state"] == "open"]
+    if candidate_rows:
+        cached = get_candidates(artifact_plain, content_version)
+        if cached is None:
+            matched = handle_match_candidates(
+                MatchCandidatesRequest(artifact=uid.add_core_prefix(artifact_plain), limit=100),
+                actor=getattr(g, "actor", "operator"),
+            )
+            cached = matched.get("rows") or []
+            put_candidates(artifact_plain, content_version, cached)
+        by_key = {f"{r['table_fp']}:{r['row_key']}": r for r in cached}
+        for row in candidate_rows:
+            match_row = by_key.get(f"{row['table_fp']}:{row['row_key']}")
+            if match_row:
+                row["candidates"] = (match_row.get("candidates") or [])[:_DETAIL_CANDIDATE_CAP]
+            else:
+                row["candidates"] = []
 
     return jsonify(
         {
@@ -309,7 +351,7 @@ def reconciliation_detail(uuid: str):
             "label": data.get("label") or "",
             "institution": classification.get("institution"),
             "period": classification.get("period"),
-            "content_version": content_version_of(data.get("content") or ""),
+            "content_version": content_version,
             "rows": rows_result,
             "counts": {
                 "total": len(rows_result),
