@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Corpus-wide match.candidates cohort measurement (read-only, standalone).
+
+Replicates the deployed match.candidates matcher
+(api/handlers/reconcile.py::handle_match_candidates) over EVERY live
+statement Artifact row in core.db, classifies each row into a cohort,
+and aggregates. One-shot: opens the DBs read-only, streams artifacts,
+prints a report, optionally dumps full JSON (--json-out). NEVER writes
+to any database.
+
+Cohorts (the point of the measurement):
+
+  no_candidates    hard-filter pool is empty
+  unique_exact     exactly 1 candidate, exact_date True, not
+                   low_confidence  -> the auto-linkable cohort
+  multi_confident  >= 1 confident candidate (but not unique_exact)
+  low_conf_only    candidates exist but every one is low_confidence
+
+Matcher replication contract (must match the deployed handler exactly):
+
+- Hard filter (a) date: tx `transaction_date` must start with
+  "<YYYY-MM>-" for one of period-1 / period / period+1 (month-prefix
+  comparison). `classification.period` None or unparseable -> NO date
+  filter (deployed `_month_window` returns None).
+- Hard filter (b) amount: abs(abs(float(tx.amount)) - float(row.amount))
+  <= 0.011. row.amount None -> zero candidates (deployed never enters
+  the loop); tx amount None or unparseable -> skipped.
+- score = Jaccard token overlap of row desc vs tx description
+  (empty token set on either side -> 0.0).
+- low_confidence = score < 0.3 (LOW_CONFIDENCE_FLOOR).
+- date_match = row_day is None or tx_day == row_day, where day is
+  date[8:10] when the date is present and >= 10 chars (deployed
+  semantics: an unknown row date COUNTS as a match).
+- exact_date = bool(row_date and tx_date and tx_date[:10] == row_date[:10]).
+- Sort per row: low_confidence asc, date_match desc, exact_date desc,
+  score desc, transaction_date asc (empty string first) — the deployed
+  key tuple, with the tx enumeration index appended to reproduce the
+  deployed stable-sort tie order (deployed scans transactions in
+  `ORDER BY created_at DESC`).
+- Pool cap 50 with `truncated` flag when the full pool exceeded 50
+  (deployed _CANDIDATE_POOL_CAP). Cohorts are classified on the capped
+  pool — provably identical to classifying on the full pool because
+  confident candidates sort first.
+
+Standalone: stdlib only, no repo imports. Read-only access via
+`file:...?mode=ro` URIs + `PRAGMA query_only`.
+
+Usage:
+  python3 scripts/measure_match_candidates.py [--data-dir DIR]
+                                              [--json-out PATH]
+                                              [--sample N]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+from collections import Counter
+from urllib.request import pathname2url
+
+# --- deployed constants (api/handlers/reconcile.py) ---
+AMOUNT_TOLERANCE = 0.011
+LOW_CONFIDENCE_FLOOR = 0.3
+CANDIDATE_POOL_CAP = 50
+
+DEFAULT_DATA_DIR = os.environ.get("MEMOGARDEN_DATA_DIR") or os.path.expanduser(
+    "~/.local/share/memogarden"
+)
+
+COHORTS = ("unique_exact", "multi_confident", "low_conf_only", "no_candidates")
+
+ARTIFACT_SQL = """
+SELECT uuid, data
+  FROM entity
+ WHERE type = 'Artifact'
+   AND superseded_by IS NULL
+   AND json_extract(data, '$.doc_class') = 'statement'
+   AND json_array_length(data, '$.tables') > 0
+"""
+
+# Deployed scan order is `ORDER BY created_at DESC` (system/core/entity.py
+# query_with_filters); uuid is a deterministic tiebreak for equal created_at.
+TX_SQL = """
+SELECT uuid, created_at,
+       json_extract(data, '$.transaction_date'),
+       json_extract(data, '$.amount'),
+       json_extract(data, '$.description')
+  FROM entity
+ WHERE type = 'Transaction'
+   AND superseded_by IS NULL
+ ORDER BY created_at DESC, uuid
+"""
+
+# --- product-family heuristic: strip trailing dates/numbers from the
+# artifact label stem ("Cashline Statement_201904.pdf" -> "Cashline
+# Statement", "ACU Statement Nov 2026.pdf" -> "ACU Statement"). ---
+_FAMILY_STRIP = [
+    re.compile(r"\.(pdf|csv|xls|xlsx|png|jpg|jpeg|txt)$", re.IGNORECASE),
+    re.compile(
+        r"[\s_-]+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+        r"[a-z]*[\s_-]+\d{4}$",
+        re.IGNORECASE,
+    ),
+    re.compile(r"[\s_-]+\d{4}[-_]\d{2}([-_]\d{2})?$"),
+    re.compile(r"[\s_-]+\d{6}$"),
+    re.compile(r"[\s_-]+\d{4}$"),
+    re.compile(r"[\s_-]+\d+$"),
+]
+
+
+def family_of(label: str | None) -> str:
+    """Label stem with trailing dates/numbers stripped (heuristic)."""
+    if not label:
+        return "<no-label>"
+    stem = label.strip()
+    changed = True
+    while changed and stem:
+        changed = False
+        for pat in _FAMILY_STRIP:
+            stripped = pat.sub("", stem)
+            if stripped != stem:
+                stem = stripped.rstrip()
+                changed = True
+    stem = stem.strip(" _-")
+    return stem or "<no-label>"
+
+
+def month_window(period) -> list[str] | None:
+    """Deployed `_month_window`: YYYY-MM for period-1/period/period+1.
+
+    None (or unparseable) -> no date filtering at all.
+    """
+    if not period or len(period) < 7:
+        return None
+    try:
+        year = int(period[:4])
+        month = int(period[5:7])
+    except ValueError:
+        return None
+    months = []
+    for delta in (-1, 0, 1):
+        total = year * 12 + (month - 1) + delta
+        months.append(f"{total // 12:04d}-{total % 12 + 1:02d}")
+    return months
+
+
+def desc_overlap(row_desc, tx_desc) -> float:
+    """Deployed `_desc_overlap`: Jaccard token overlap, 0.0 when either
+    side has no tokens."""
+    row_tokens = set((row_desc or "").lower().split())
+    tx_tokens = set((tx_desc or "").lower().split())
+    if not row_tokens or not tx_tokens:
+        return 0.0
+    return len(row_tokens & tx_tokens) / len(row_tokens | tx_tokens)
+
+
+def open_ro(db_path: str) -> sqlite3.Connection:
+    """Open a SQLite file strictly read-only (URI mode=ro + query_only)."""
+    if not os.path.exists(db_path):
+        sys.exit(f"error: {db_path} does not exist")
+    uri = "file:" + pathname2url(os.path.abspath(db_path)) + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def load_transactions(conn: sqlite3.Connection):
+    """Load ALL live transactions once.
+
+    Returns (full, by_month):
+      full     list of tx tuples in deployed scan order
+               (created_at DESC): (idx, uuid, tx_date, amount_f, desc)
+               amount_f is the pre-parsed float(tx.amount) or None when
+               absent/unparseable (deployed skips those).
+      by_month dict {(year, month): [tx tuples]} for the period ± 1
+               window lookup — only txs whose date is startswith-able by
+               a "YYYY-MM-" prefix are bucketed (exactly the txs that
+               can pass the deployed window filter).
+    """
+    full: list = []
+    by_month: dict = {}
+    for idx, (uuid, _created, tx_date, tx_amount, tx_desc) in enumerate(
+        conn.execute(TX_SQL)
+    ):
+        amount_f = None
+        if tx_amount is not None:
+            try:
+                amount_f = float(tx_amount)
+            except (TypeError, ValueError):
+                amount_f = None
+        tx = (idx, uuid, tx_date, amount_f, tx_desc or "")
+        full.append(tx)
+        if tx_date and len(tx_date) >= 8 and tx_date[7] == "-":
+            try:
+                key = (int(tx_date[:4]), int(tx_date[5:7]))
+            except ValueError:
+                continue
+            by_month.setdefault(key, []).append(tx)
+    return full, by_month
+
+
+def match_row(row, window, full_txs, by_month):
+    """Replicate handle_match_candidates for ONE extracted row.
+
+    Returns (full_pool_size, capped_candidates, truncated, cohort) where
+    capped_candidates is the sorted, capped list of candidate dicts.
+    """
+    row_amount = row.get("amount")
+    row_date = row.get("date")
+    row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
+
+    candidates = []
+    if row_amount is not None:
+        try:
+            row_f = float(row_amount)
+        except (TypeError, ValueError):
+            row_f = None
+        # Deployed parses float(row_amount) per tx inside the same
+        # try that gates each tx; an unparseable row amount raises for
+        # EVERY tx -> empty pool. Skip the scan entirely here.
+        if row_f is not None:
+            if window is None:
+                scan = full_txs
+            else:
+                scan = []
+                for m in window:
+                    scan.extend(by_month.get(
+                        (int(m[:4]), int(m[5:7])), ()))
+
+            for idx, t_uuid, tx_date, tx_f, tx_desc in scan:
+                if tx_f is None:
+                    continue
+                if abs(abs(tx_f) - row_f) > AMOUNT_TOLERANCE:
+                    continue
+                if window is not None:
+                    if not tx_date or not any(
+                        tx_date.startswith(f"{m}-") for m in window
+                    ):
+                        continue
+
+                score = desc_overlap(row.get("desc"), tx_desc)
+                low_confidence = score < LOW_CONFIDENCE_FLOOR
+                tx_day = (
+                    tx_date[8:10]
+                    if tx_date and len(tx_date) >= 10
+                    else None
+                )
+                date_match = row_day is None or tx_day == row_day
+                exact_date = bool(
+                    row_date and tx_date and tx_date[:10] == row_date[:10]
+                )
+                candidates.append({
+                    "uuid": t_uuid,
+                    "idx": idx,
+                    "transaction_date": tx_date,
+                    "score": score,
+                    "low_confidence": low_confidence,
+                    "date_match": date_match,
+                    "exact_date": exact_date,
+                    "desc": tx_desc,
+                })
+
+    # Deployed sort key + tx enumeration index (reproduces the deployed
+    # stable-sort tie order over the created_at DESC scan).
+    candidates.sort(key=lambda c: (
+        c["low_confidence"],
+        not c["date_match"],
+        not c["exact_date"],
+        -c["score"],
+        c["transaction_date"] or "",
+        c["idx"],
+    ))
+
+    full_pool = len(candidates)
+    truncated = False
+    if full_pool > CANDIDATE_POOL_CAP:
+        candidates = candidates[:CANDIDATE_POOL_CAP]
+        truncated = True
+
+    n = len(candidates)
+    if n == 0:
+        cohort = "no_candidates"
+    else:
+        first = candidates[0]
+        if (n == 1 and first["exact_date"]
+                and not first["low_confidence"]):
+            cohort = "unique_exact"
+        elif any(not c["low_confidence"] for c in candidates):
+            cohort = "multi_confident"
+        else:
+            cohort = "low_conf_only"
+
+    return full_pool, candidates, truncated, cohort
+
+
+def bucket_label(n: int) -> str:
+    if n == 0:
+        return "0"
+    if n == 1:
+        return "1"
+    if n <= 5:
+        return "2-5"
+    if n <= 10:
+        return "6-10"
+    if n <= 20:
+        return "11-20"
+    if n <= 50:
+        return "21-50"
+    return ">50 (truncated)"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Corpus-wide match.candidates cohort measurement "
+                    "(read-only)."
+    )
+    ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
+                    help="MemoGarden data dir holding core.db "
+                         "(default: $MEMOGARDEN_DATA_DIR or "
+                         "~/.local/share/memogarden)")
+    ap.add_argument("--json-out", default=None,
+                    help="write the full report (incl. the complete "
+                         "unique_exact listing) as formatted JSON")
+    ap.add_argument("--sample", type=int, default=40,
+                    help="unique_exact rows printed to stdout (default 40)")
+    args = ap.parse_args()
+
+    core_path = os.path.join(args.data_dir, "core.db")
+    t0 = time.perf_counter()
+
+    conn = open_ro(core_path)
+    try:
+        t1 = time.perf_counter()
+        full_txs, by_month = load_transactions(conn)
+        t2 = time.perf_counter()
+
+        rows_out = []
+        artifacts_scanned = 0
+        artifact_errors = 0
+        tables_scanned = 0
+        confident = 0
+        low_conf = 0
+
+        for artifact_uuid, data_raw in conn.execute(ARTIFACT_SQL):
+            try:
+                data = json.loads(data_raw)
+                period = (data.get("classification") or {}).get("period")
+                window = month_window(period)
+                label = data.get("label")
+                family = family_of(label)
+            except Exception:
+                artifact_errors += 1
+                print(f"warning: unparseable artifact {artifact_uuid}",
+                      file=sys.stderr)
+                continue
+            artifacts_scanned += 1
+
+            for table in data.get("tables") or []:
+                tables_scanned += 1
+                table_fp = table.get("table_fp")
+                for row in table.get("rows") or []:
+                    full_pool, cands, truncated, cohort = match_row(
+                        row, window, full_txs, by_month)
+                    confident += sum(
+                        1 for c in cands if not c["low_confidence"])
+                    low_conf += sum(1 for c in cands if c["low_confidence"])
+                    rows_out.append({
+                        "artifact": artifact_uuid,
+                        "label": label,
+                        "family": family,
+                        "period": period,
+                        "table_fp": table_fp,
+                        "row_key": row.get("row_key"),
+                        "ord": row.get("ord"),
+                        "date": row.get("date"),
+                        "desc": row.get("desc"),
+                        "amount": row.get("amount"),
+                        "direction": row.get("direction"),
+                        "cohort": cohort,
+                        "n_candidates": len(cands),
+                        "full_pool": full_pool,
+                        "truncated": truncated,
+                        "best": ({
+                            "score": cands[0]["score"],
+                            "date_match": cands[0]["date_match"],
+                            "exact_date": cands[0]["exact_date"],
+                            "tx": cands[0]["uuid"],
+                            "tx_desc": (cands[0]["desc"] or "")[:60],
+                        } if cands else None),
+                    })
+    finally:
+        conn.close()
+
+    t3 = time.perf_counter()
+    elapsed = t3 - t0
+    load_s = t2 - t1
+    scan_s = t3 - t2
+
+    # ---------------- aggregation ----------------
+    total_rows = len(rows_out)
+    cohort_counts = Counter(r["cohort"] for r in rows_out)
+
+    unique_exact_rows = [r for r in rows_out if r["cohort"] == "unique_exact"]
+    truncated_rows = sum(1 for r in rows_out if r["truncated"])
+
+    # True pool size (pre-cap) — the deployed caller sees the capped
+    # n_candidates, but the distribution is measured on the real pool.
+    pool_dist = Counter(bucket_label(r["full_pool"]) for r in rows_out)
+    pool_order = ["0", "1", "2-5", "6-10", "11-20", "21-50",
+                  ">50 (truncated)"]
+
+    by_family: dict = {}
+    for r in rows_out:
+        f = by_family.setdefault(r["family"], Counter())
+        f["rows"] += 1
+        f[r["cohort"]] += 1
+
+    by_year: dict = {}
+    for r in rows_out:
+        year = r["period"][:4] if r["period"] else "none"
+        y = by_year.setdefault(year, Counter())
+        y["rows"] += 1
+        y[r["cohort"]] += 1
+
+    top_heavy = sorted(rows_out, key=lambda r: -r["full_pool"])[:10]
+
+    ue_listing = [{
+        "artifact": r["artifact"],
+        "label": r["label"],
+        "family": r["family"],
+        "period": r["period"],
+        "table_fp": r["table_fp"],
+        "row_key": r["row_key"],
+        "date": r["date"],
+        "amount": r["amount"],
+        "desc": (r["desc"] or "")[:50],
+        "tx": r["best"]["tx"],
+        "tx_desc": r["best"]["tx_desc"],
+        "score": r["best"]["score"],
+    } for r in unique_exact_rows]
+
+    report = {
+        "meta": {
+            "data_dir": args.data_dir,
+            "core_db": core_path,
+            "access": "read-only (mode=ro URI + query_only)",
+            "elapsed_s": round(elapsed, 3),
+            "load_tx_s": round(load_s, 3),
+            "scan_s": round(scan_s, 3),
+            "transactions_loaded": len(full_txs),
+            "transactions_bucketed": sum(len(v) for v in by_month.values()),
+            "artifacts_scanned": artifacts_scanned,
+            "artifact_errors": artifact_errors,
+            "tables_scanned": tables_scanned,
+            "rows_scanned": total_rows,
+        },
+        "totals": {
+            "rows": total_rows,
+            "cohorts": {
+                c: {
+                    "count": cohort_counts.get(c, 0),
+                    "pct": round(
+                        100.0 * cohort_counts.get(c, 0) / total_rows, 2)
+                    if total_rows else 0.0,
+                }
+                for c in COHORTS
+            },
+        },
+        "confidence_split": {
+            "confident_candidates": confident,
+            "low_confidence_candidates": low_conf,
+        },
+        "pool": {
+            "truncated_rows": truncated_rows,
+            "distribution": {k: pool_dist.get(k, 0) for k in pool_order},
+        },
+        "by_family": {
+            fam: dict(cnt) for fam, cnt in sorted(
+                by_family.items(), key=lambda kv: -kv[1]["rows"])
+        },
+        "by_period_year": {
+            yr: dict(cnt) for yr, cnt in sorted(by_year.items())
+        },
+        "unique_exact": ue_listing,
+        "top_candidate_heavy": [{
+            "artifact": r["artifact"],
+            "label": r["label"],
+            "family": r["family"],
+            "period": r["period"],
+            "table_fp": r["table_fp"],
+            "row_key": r["row_key"],
+            "desc": (r["desc"] or "")[:50],
+            "full_pool": r["full_pool"],
+            "n_candidates": r["n_candidates"],
+            "truncated": r["truncated"],
+            "cohort": r["cohort"],
+        } for r in top_heavy],
+    }
+
+    # ---------------- stdout report ----------------
+    pct = lambda n: (100.0 * n / total_rows) if total_rows else 0.0
+    print("== match.candidates corpus measurement ==")
+    print(f"core.db   : {core_path}  (read-only)")
+    print(f"elapsed   : {elapsed:.2f}s  (tx load {load_s:.2f}s, "
+          f"scan {scan_s:.2f}s)")
+    print(f"transactions loaded: {len(full_txs)}  "
+          f"(month-bucketed: {sum(len(v) for v in by_month.values())})")
+    print(f"artifacts : {artifacts_scanned} scanned, "
+          f"{artifact_errors} parse errors")
+    print(f"tables    : {tables_scanned}")
+    print(f"rows      : {total_rows}")
+    print()
+    print("-- cohort totals --")
+    for c in COHORTS:
+        n = cohort_counts.get(c, 0)
+        print(f"  {c:<16} {n:>6}  {pct(n):5.1f}%")
+    print()
+    print("-- candidate pool sizes --")
+    print(f"  truncated rows (pool > {CANDIDATE_POOL_CAP}, capped): "
+          f"{truncated_rows}")
+    print("  " + " | ".join(
+        f"{k}: {pool_dist.get(k, 0)}" for k in pool_order))
+    print()
+    print("-- confidence split (capped pools) --")
+    print(f"  confident candidates: {confident}  "
+          f"low_confidence: {low_conf}")
+    print()
+    print("-- by product family (label stem heuristic) --")
+    for fam, cnt in sorted(by_family.items(),
+                           key=lambda kv: -kv[1]["rows"]):
+        print(f"  {fam:<40} rows={cnt['rows']:>5}  "
+              f"ue={cnt['unique_exact']:>4}  mc={cnt['multi_confident']:>4}  "
+              f"lc={cnt['low_conf_only']:>4}  nc={cnt['no_candidates']:>4}")
+    print()
+    print("-- by period year --")
+    for yr, cnt in sorted(by_year.items()):
+        print(f"  {yr:<8} rows={cnt['rows']:>5}  "
+              f"ue={cnt['unique_exact']:>4}  mc={cnt['multi_confident']:>4}  "
+              f"lc={cnt['low_conf_only']:>4}  nc={cnt['no_candidates']:>4}")
+    print()
+    print(f"-- unique_exact sample (first {min(args.sample, len(ue_listing))} "
+          f"of {len(ue_listing)}) --")
+    for r in ue_listing[:args.sample]:
+        print(f"  {r['artifact'][:13]} {r['family'][:24]:<24} "
+              f"{r['table_fp']}/{r['row_key']} {r['date']} "
+              f"amt={r['amount']} | tx {r['tx'][:13]} "
+              f"score={r['score']:.2f} {r['tx_desc'][:40]}")
+    print()
+    print("-- top-10 most candidate-heavy rows (full pool, pre-cap) --")
+    for r in top_heavy:
+        print(f"  pool={r['full_pool']:>5} capped={r['n_candidates']:>2} "
+              f"trunc={int(r['truncated'])} {r['cohort']:<14} "
+              f"{r['artifact'][:13]} {r['family'][:24]:<24} "
+              f"{r['table_fp']}/{r['row_key']} {(r['desc'] or '')[:36]}")
+
+    if args.json_out:
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        print(f"\nfull report -> {args.json_out}")
+
+
+if __name__ == "__main__":
+    main()
