@@ -22,13 +22,12 @@ read (§15.5 single resolver) are the only content channels.
 
 import json
 import logging
-import os
 import sqlite3
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
 
 from api.artifact_spans import content_version_of, spans_for, status_for
+from ..attachments import store_root as _store_root
 from system.core import get_core
 from system.exceptions import PermissionDenied, ResourceNotFound, ValidationError
 from system.soil import (
@@ -60,8 +59,6 @@ _OFFSET_CAP = 100_000
 _LIST_LIMIT_CAP = 500
 _SEARCH_LIMIT_CAP = 200
 
-_DEFAULT_STORE = "~/.local/share/memogarden/attachments"
-
 # The remediation-request convention (register 2026-11-29, operator
 # rulings): the request is a Message fact (its OWN type) carrying this
 # protocol + lane, related to its originator Artifact via `triggers` —
@@ -69,14 +66,6 @@ _DEFAULT_STORE = "~/.local/share/memogarden/attachments"
 REMEDIATION_PROTOCOL = "remediation.request.v1"
 REMEDIATION_LANE = "triage"
 DEFAULT_REMEDIATION_ENGINE = "glm-ocr"
-
-
-def _store_root() -> Path:
-    """The content-addressed AttachmentStore root (same resolution the
-    docling ingest uses: MEMOGARDEN_ATTACHMENT_STORE, else the data dir's
-    attachments/)."""
-    root = os.environ.get("MEMOGARDEN_ATTACHMENT_STORE") or _DEFAULT_STORE
-    return Path(root).expanduser()
 
 
 def _int_arg(name: str, default: int, cap: int) -> int:

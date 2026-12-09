@@ -48,10 +48,16 @@ RESERVED_NAMES = {"run"}
 
 # Columns selected for manifests, in row order
 _COLUMNS = (
-    "name, module, class, interval, enabled, description, config, "
+    "name, module, class, transport, interval, enabled, description, config, "
     "capabilities, scope_policy, registered_at, last_run_id, last_run_at, "
     "last_status, next_due_at"
 )
+
+# A push provider (transport='push') ingests events and file uploads over
+# HTTP instead of being imported and run in-process — its code lives on the
+# remote node (MG Android / Terrarium Android are the first). The heartbeat
+# and the manual run endpoints must never try to sync one.
+PUSH_TRANSPORT = "push"
 
 # Columns selected for account manifests (RFC-012), in row order
 _ACCOUNT_COLUMNS = (
@@ -253,6 +259,7 @@ def _row_to_manifest(row) -> dict:
         "name": row["name"],
         "module": row["module"],
         "class": row["class"],
+        "transport": row["transport"],
         "interval": row["interval"],
         "enabled": bool(row["enabled"]),
         "description": row["description"],
@@ -286,20 +293,31 @@ def register_provider(data: RegisterProviderRequest) -> dict:
             {"name": data.name, "reserved": sorted(RESERVED_NAMES)},
         )
 
-    capabilities = validate_provider_class(data.module, data.class_name)
+    if data.transport == PUSH_TRANSPORT:
+        # A push provider's code lives on the remote node — there is no
+        # module to import and no Protocol to validate. Capabilities are
+        # DECLARED at registration (fact/File ingest is the base contract;
+        # only the entity lanes opt in). The request schema already pinned
+        # the vocabulary; an empty list is the fact-only default.
+        capabilities = list(data.capabilities)
+        module = class_name = ""
+    else:
+        capabilities = validate_provider_class(data.module, data.class_name)
+        module, class_name = data.module, data.class_name
     now = isodatetime.now()
 
     try:
         with get_core() as core, core.write_txn():
             core._conn.execute(
                 """INSERT INTO providers
-                   (name, module, class, interval, enabled, description, config,
-                    capabilities, registered_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (name, module, class, transport, interval, enabled, description,
+                    config, capabilities, registered_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     data.name,
-                    data.module,
-                    data.class_name,
+                    module,
+                    class_name,
+                    data.transport,
                     data.interval,
                     1 if data.enabled else 0,
                     data.description,
@@ -314,8 +332,8 @@ def register_provider(data: RegisterProviderRequest) -> dict:
             {"name": data.name},
         ) from None
 
-    logger.info("Provider registered: %s (module=%s, capabilities=%s)",
-                data.name, data.module, capabilities)
+    logger.info("Provider registered: %s (transport=%s, capabilities=%s)",
+                data.name, data.transport, capabilities)
     return get_provider(data.name)
 
 
@@ -365,6 +383,12 @@ def update_provider(name: str, data: UpdateProviderRequest) -> dict:
     # field loop.
     if data.refresh_capabilities:
         manifest = get_provider(name)
+        if manifest.get("transport") == PUSH_TRANSPORT:
+            raise ValidationError(
+                f"provider '{name}' is a push provider — its capabilities are "
+                "declared at registration, not derived from server-side source",
+                {"name": name, "transport": "push"},
+            )
         _fresh_import(manifest["module"])
         capabilities = validate_provider_class(manifest["module"], manifest["class"])
         with get_core() as core, core.write_txn():
@@ -536,22 +560,29 @@ def register_account(provider_name: str, data: RegisterAccountRequest) -> dict:
         ValidationError: Provider not account-backed, or platform rejected
         LockConflictError: (provider, subject) already registered
     """
-    get_provider(provider_name)  # 404 if unknown
+    manifest = get_provider(provider_name)
 
-    if not provider_accepts_account(provider_name):
-        raise ValidationError(
-            f"provider '{provider_name}' is not account-backed — its class "
-            "constructor does not accept an `account` context (RFC-012 §4.5)",
-            {"provider": provider_name},
-        )
+    if manifest.get("transport") == PUSH_TRANSPORT:
+        # A push provider has no server-side class to constrain account
+        # binding: any platform is accepted, and the account exists for
+        # per-account scope_policy overrides + attribution on pushed
+        # events/files (execute_push reads the override).
+        pass
+    else:
+        if not provider_accepts_account(provider_name):
+            raise ValidationError(
+                f"provider '{provider_name}' is not account-backed — its class "
+                "constructor does not accept an `account` context (RFC-012 §4.5)",
+                {"provider": provider_name},
+            )
 
-    platforms = provider_platforms(provider_name)
-    if platforms is not None and data.platform not in platforms:
-        raise ValidationError(
-            f"provider '{provider_name}' does not accept platform '{data.platform}' "
-            f"(accepts: {', '.join(platforms)})",
-            {"provider": provider_name, "platform": data.platform, "accepted": platforms},
-        )
+        platforms = provider_platforms(provider_name)
+        if platforms is not None and data.platform not in platforms:
+            raise ValidationError(
+                f"provider '{provider_name}' does not accept platform '{data.platform}' "
+                f"(accepts: {', '.join(platforms)})",
+                {"provider": provider_name, "platform": data.platform, "accepted": platforms},
+            )
 
     account_id = str(uuid.uuid4())
     now = isodatetime.now()
@@ -754,7 +785,8 @@ def get_due_accounts(now: str | None = None) -> list[dict]:
             f"""SELECT {qual}, p.interval AS provider_interval
                 FROM provider_accounts a
                 JOIN providers p ON p.name = a.provider_name
-                WHERE p.enabled = 1 AND a.status = 'active'
+                WHERE p.enabled = 1 AND p.transport != '{PUSH_TRANSPORT}'
+                  AND a.status = 'active'
                   AND (a.next_due_at IS NULL OR a.next_due_at <= ?)
                 ORDER BY a.provider_name ASC, a.subject ASC""",
             (now,),
@@ -779,6 +811,7 @@ def get_due_providers(now: str | None = None) -> list[dict]:
         rows = core._conn.execute(
             f"""SELECT {_COLUMNS} FROM providers
                 WHERE enabled = 1 AND (next_due_at IS NULL OR next_due_at <= ?)
+                  AND transport != '{PUSH_TRANSPORT}'
                   AND NOT EXISTS (
                       SELECT 1 FROM provider_accounts
                       WHERE provider_accounts.provider_name = providers.name
@@ -964,6 +997,11 @@ def _row_to_run(row) -> dict:
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
         "triggered_by": row["triggered_by"],
+        # RFC-012 run tagging (20261128 columns), surfaced with the push
+        # lane — attribution travels with the label, so the reads must
+        # carry it.
+        "triggered_by_key": row["triggered_by_key"],
+        "external_app_id": row["external_app_id"],
         "detail": detail,
     }
 
@@ -1009,7 +1047,8 @@ def list_runs(
     with _RUNS_LOCK, get_core() as core:
         rows = core._conn.execute(
             f"""SELECT id, provider_name, account_id, status, started_at,
-                       finished_at, triggered_by, detail
+                       finished_at, triggered_by, triggered_by_key,
+                       external_app_id, detail
                 FROM provider_runs
                 WHERE {' AND '.join(clauses)}
                 ORDER BY started_at DESC
@@ -1028,7 +1067,8 @@ def get_run(run_id: str) -> dict:
     with _RUNS_LOCK, get_core() as core:
         row = core._conn.execute(
             """SELECT id, provider_name, account_id, status, started_at,
-                      finished_at, triggered_by, detail
+                      finished_at, triggered_by, triggered_by_key,
+                      external_app_id, detail
                FROM provider_runs
                WHERE id = ?""",
             (run_id,),

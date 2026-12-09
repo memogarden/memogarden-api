@@ -15,11 +15,10 @@ artifact flag route, api/v1/artifacts.py POST /<uuid>/flag).
 
 import json
 import logging
-import os
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request, send_file
 
+from ..attachments import store_root as _store_root
 from system.core import get_core
 from system.exceptions import PermissionDenied, ResourceNotFound, ValidationError
 from system.soil import get_soil
@@ -44,15 +43,6 @@ documents_bp = Blueprint("documents", __name__, url_prefix="/documents")
 _OFFSET_CAP = 100_000
 _LIST_LIMIT_CAP = 500
 _CHAIN_CAP = 50  # supersession-walk depth guard (cycles / runaway chains)
-
-_DEFAULT_STORE = "~/.local/share/memogarden/attachments"
-
-
-def _store_root() -> Path:
-    """The content-addressed AttachmentStore root (same resolution the
-    docling ingest + the artifact /file endpoint use)."""
-    root = os.environ.get("MEMOGARDEN_ATTACHMENT_STORE") or _DEFAULT_STORE
-    return Path(root).expanduser()
 
 
 def _int_arg(name: str, default: int, cap: int) -> int:
