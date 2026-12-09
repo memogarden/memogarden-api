@@ -71,6 +71,16 @@ RECONCILE_KIND = "reconciled_by"
 # same stmt_row pointer grammar reconcile uses.
 EXPLAIN_KIND = "explained_by"
 
+# Row-level supersession (operator ruling 2026-12-09, 29-Jul card
+# migration): source = the SUPERSEDED row's stmt_row pointer
+# (source_type 'stmt_row' — the first registry kind with a stmt_row
+# source; both endpoints are content addresses, not entities), target =
+# the SUPERSEDING (authoritative) row's stmt_row pointer. Reading:
+# "source row is superseded by target row". Both artifacts stay LIVE —
+# supersession is at ROW level, and the feature is live the moment such
+# relations exist in the registry (absent kind = no superseded rows).
+SUPERSEDED_BY_KIND = "superseded_by"
+
 # Amount tolerance: statement rows are display-rounded ("500.00"),
 # entities carry full precision — 1 cent of drift is the same row.
 AMOUNT_TOLERANCE = 0.011
@@ -284,6 +294,24 @@ def _row_links(relations: list, artifact_plain: str) -> dict[str, list[str]]:
     return linked
 
 
+def _superseded_rows(soil, artifact_plain: str) -> dict[str, str]:
+    """Map superseded row address → superseding row address for one artifact.
+
+    Probes `superseded_by` edges whose SOURCE is a stmt_row pointer into
+    this artifact (source_type 'stmt_row' — the superseded row; every
+    other registry kind targets rows, this one sources them). The value
+    is the SUPERSEDING (authoritative) row's full stmt_row address. An
+    empty map = no supersession data (the feature is live the moment
+    the relations exist).
+    """
+    prefix = f"stmt_row:{artifact_plain}#"
+    return {
+        rel.source: rel.target
+        for rel in soil.get_relations(kind=SUPERSEDED_BY_KIND)
+        if rel.source.startswith(prefix)
+    }
+
+
 # ============================================================================
 # Verb Handlers
 # ============================================================================
@@ -471,6 +499,12 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     carries the row's existing reconciled_by target pointers so the
     caller sees current link state, plus a `matcher` descriptor naming
     the mode. NEVER links anything.
+
+    Row-level supersession: rows carrying a `superseded_by` relation
+    (probed by SOURCE address — the superseded row) contribute nothing
+    and are EXCLUDED from `rows` (their authoritative twins live in the
+    superseding artifact and are matched there instead); the excluded
+    count rides the response as `rows_superseded_skipped`.
     """
     artifact, tables = _load_artifact_with_tables(request.artifact)
     artifact_plain = uid.strip_prefix(artifact["uuid"])
@@ -486,10 +520,20 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     with get_soil() as soil:
         linked = _row_links(
             soil.get_relations(kind=RECONCILE_KIND), artifact_plain)
+        superseded = _superseded_rows(soil, artifact_plain)
 
     rows_result = []
+    rows_superseded_skipped = 0
     for table, row in selected:
         row_key = row.get("row_key")
+
+        # Superseded rows are matched nowhere: their authoritative twin
+        # lives in the superseding artifact (operator ruling 2026-12-09).
+        row_addr = _stmt_row_target(
+            artifact_plain, table.get("table_fp"), row_key)
+        if row_addr in superseded:
+            rows_superseded_skipped += 1
+            continue
         row_amount = row.get("amount")
         row_date = row.get("date")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
@@ -593,10 +637,12 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         "artifact": uid.add_core_prefix(artifact["uuid"]),
         "period": period,
         "rows": rows_result,
+        "rows_superseded_skipped": rows_superseded_skipped,
         "linked": linked,
         "matcher": {"desc": "rank-only",
                     "meaning": "rank-boost",
                     "posting_lag": "3d",
+                    "supersession": "row-level",
                     "hard_filters": ["period", "amount"]},
     }
 
@@ -607,13 +653,21 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
     """Handle stmt.completeness verb — row-centric link rollup.
 
     Every extracted row is linked (≥ 1 reconciled_by edge), explained
-    (≥ 1 explained_by edge), or open (neither); the statement is
-    complete when zero rows are open — `linked OR explained` covers a
-    row (explained rows are NOT reconciled rows, operator ruling
-    2026-12-09). Both edge kinds are resolved from Soil edges whose
-    target points into this artifact (`stmt_row:<uuid>#` prefix); links
-    are reported as the linked tx uuids per row, and `rows_explained`
-    counts the explained rows alongside `linked_rows`.
+    (≥ 1 explained_by edge), superseded (a `superseded_by` relation
+    probed by SOURCE address — the row's authoritative twin lives in
+    the superseding artifact), or open (none of those); the statement
+    is complete when zero rows are open — `linked OR explained OR
+    superseded` covers a row (explained rows are NOT reconciled rows,
+    operator ruling 2026-12-09). Both edge kinds are resolved from Soil
+    edges whose target points into this artifact (`stmt_row:<uuid>#`
+    prefix); links are reported as the linked tx uuids per row, and
+    `rows_explained` counts the explained rows alongside `linked_rows`.
+
+    Supersession takes precedence: a superseded row counts ONLY in
+    `rows_superseded` — it is neither open nor linked nor explained for
+    the rollup (even if stale reconciled_by edges from the superseded
+    manifest still exist), and carries `"superseded": true` +
+    `"superseded_by": "<target address>"` in its row entry.
     """
     artifact, tables = _load_artifact_with_tables(request.artifact)
     artifact_plain = uid.strip_prefix(artifact["uuid"])
@@ -623,6 +677,7 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
     with get_soil() as soil:
         relations = soil.get_relations(kind=RECONCILE_KIND)
         relations += soil.get_relations(kind=EXPLAIN_KIND)
+        superseded = _superseded_rows(soil, artifact_plain)
 
     # Edges pointing into this artifact, keyed by exact row target.
     prefix = f"stmt_row:{artifact_plain}#"
@@ -639,6 +694,7 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
     rows_result = []
     linked_rows = 0
     explained_rows = 0
+    superseded_rows = 0
     for table in tables:
         for row in table.get("rows") or []:
             target = _stmt_row_target(
@@ -648,11 +704,16 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                 for src in links_by_target.get(target, [])
             ]
             is_explained = target in explained_targets
-            if link_uuids:
-                linked_rows += 1
-            if is_explained:
-                explained_rows += 1
-            rows_result.append({
+            superseded_by = superseded.get(target)
+            is_superseded = superseded_by is not None
+            if is_superseded:
+                superseded_rows += 1
+            else:
+                if link_uuids:
+                    linked_rows += 1
+                if is_explained:
+                    explained_rows += 1
+            row_entry = {
                 "table_fp": table.get("table_fp"),
                 "ord": row.get("ord"),
                 "row_key": row.get("row_key"),
@@ -662,17 +723,23 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                 "direction": row.get("direction"),
                 "links": link_uuids,
                 "explained": is_explained,
-            })
+            }
+            if is_superseded:
+                row_entry["superseded"] = True
+                row_entry["superseded_by"] = superseded_by
+            rows_result.append(row_entry)
 
     total_rows = len(rows_result)
     open_rows = sum(
-        1 for r in rows_result if not r["links"] and not r["explained"])
+        1 for r in rows_result
+        if not r["links"] and not r["explained"] and not r.get("superseded"))
     return {
         "artifact": uid.add_core_prefix(artifact["uuid"]),
         "period": period,
         "total_rows": total_rows,
         "linked_rows": linked_rows,
         "rows_explained": explained_rows,
+        "rows_superseded": superseded_rows,
         "unlinked_rows": open_rows,
         "complete": open_rows == 0,
         "rows": rows_result,
