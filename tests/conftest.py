@@ -124,6 +124,28 @@ def guard_project_dir():
 
 
 # ============================================================================
+# Matcher monthly tx index isolation
+# ============================================================================
+
+@pytest.fixture(autouse=True)
+def reset_matchers_tx_index():
+    """Reset the process-global matcher tx index around every test.
+
+    api/matchers_tx_index caches the live-Transaction walk keyed ONLY by
+    the Core change_log watermark — correct within one database, but
+    tests each get a FRESH in-memory database whose watermark counters
+    start over, so an index built against one test's DB could serve
+    another's (same watermark, different transactions). Reset both
+    sides of every test for the same isolation the per-test DB gives.
+    """
+    from api.matchers_tx_index import reset_month_index
+
+    reset_month_index()
+    yield
+    reset_month_index()
+
+
+# ============================================================================
 # SQLite Extension Functions
 # ============================================================================
 

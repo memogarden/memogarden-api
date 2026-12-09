@@ -66,6 +66,16 @@
         <span id="queueSup" class="flex-shrink-0 whitespace-nowrap"></span>
     </div>
     <div id="queueDone" class="hidden alert alert-success mt-3 text-sm"></div>
+    <!-- Loading strip: statement switch / first open flips to the queue
+         shell immediately and computes server-side — the page never sits
+         silent between navigation and cards. -->
+    <div id="queueLoading" class="hidden alert alert-info mt-3 text-sm flex items-center gap-2" role="status">
+        <svg class="animate-spin h-4 w-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 0 1 8-8v4a4 4 0 0 0-4 4H4z"></path>
+        </svg>
+        <span>computing candidates — matcher runs server-side (~seconds on first visit per statement); cached for 5 min after</span>
+    </div>
     <div id="cardsBox" class="mt-3 space-y-3"></div>
     <div class="mt-4">
         <button id="resolvedToggle" class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400" data-act="toggle-resolved">Show resolved</button>
@@ -248,19 +258,25 @@ document.getElementById('stmtBody').addEventListener('click', function(evt) {
 });
 
 // ---- Mode tabs ---------------------------------------------------------------
-function setMode(mode) {
-    MODE = (mode === 'queue' && DETAIL) ? 'queue' : 'list';
+function setModeVisual(mode) {
+    // Tab highlight + view visibility — shared by setMode (data-driven)
+    // and showQueueLoading (loading shell, DETAIL not loaded yet).
     document.querySelectorAll('.mode-tab').forEach(function(btn) {
-        const active = (btn.id === 'tabQueue') === (MODE === 'queue');
+        const active = (btn.id === 'tabQueue') === (mode === 'queue');
         btn.classList.toggle('bg-gray-200', active);
         btn.classList.toggle('dark:bg-gray-700', active);
         btn.classList.toggle('font-medium', active);
         btn.classList.toggle('text-gray-900', active);
         btn.classList.toggle('dark:text-gray-100', active);
     });
-    document.getElementById('listView').classList.toggle('hidden', MODE !== 'list');
-    document.getElementById('listStats').classList.toggle('hidden', MODE !== 'list');
-    document.getElementById('queueView').classList.toggle('hidden', MODE !== 'queue');
+    document.getElementById('listView').classList.toggle('hidden', mode !== 'list');
+    document.getElementById('listStats').classList.toggle('hidden', mode !== 'list');
+    document.getElementById('queueView').classList.toggle('hidden', mode !== 'queue');
+}
+
+function setMode(mode) {
+    MODE = (mode === 'queue' && DETAIL) ? 'queue' : 'list';
+    setModeVisual(MODE);
     if (MODE === 'list') renderList();
     else renderQueue();
     syncUrl();
@@ -279,10 +295,42 @@ async function openQueue(uuid, opts) {
     return ok;
 }
 
+// Immediate queue shell for a statement switch / first open: header from
+// the wide list + the loading strip, so the page never sits silent while
+// detail + candidates compute server-side (the matcher pays ~seconds on a
+// statement's first visit; the server cache serves repeats for ~5 min).
+function showQueueLoading(uuid) {
+    MODE = 'queue';
+    DETAIL = null;
+    setModeVisual(MODE);
+    const stmt = LIST.find(s => s.uuid === uuid);
+    document.getElementById('queueTitle').textContent =
+        stmt ? (stmt.label || '(unlabelled statement)') : '…';
+    document.getElementById('queueMeta').textContent =
+        stmt ? [stmt.institution, stmt.period].filter(x => x !== null && x !== undefined && x !== '').join(' · ') : '';
+    document.getElementById('progN').textContent = '–';
+    document.getElementById('progM').textContent = '–';
+    document.getElementById('progOpen').textContent = '–';
+    document.getElementById('queueSup').innerHTML = '';
+    document.getElementById('queueDone').classList.add('hidden');
+    document.getElementById('cardsBox').innerHTML = '';
+    document.getElementById('resolvedToggle').textContent = 'Show resolved (0)';
+    document.getElementById('resolvedBox').innerHTML = '';
+    document.getElementById('queueLoading').classList.remove('hidden');
+}
+
+function hideQueueLoading() {
+    document.getElementById('queueLoading').classList.add('hidden');
+}
+
 async function loadDetail(uuid, opts) {
     opts = opts || {};
     const keepPointer = opts.keepPointer || null;
     const scrollY = opts.keepScroll ? window.scrollY : 0;
+    // Statement switch / first open: loading strip + queue shell now.
+    // In-place reloads (unlink / un-explain: keepScroll or keepPointer)
+    // keep the current cards visible instead.
+    if (!opts.keepScroll && !opts.keepPointer) showQueueLoading(uuid);
     try {
         DETAIL = await api('/api/v1/reconciliation/' + encodeURIComponent(uuid));
         SKIPPED = new Set();
@@ -294,6 +342,7 @@ async function loadDetail(uuid, opts) {
         if (opts.keepScroll) window.scrollTo(0, scrollY);
         return true;
     } catch (error) {
+        hideQueueLoading();
         showError('Failed to load statement: ' + error.message);
         return false;
     }
@@ -444,6 +493,7 @@ function resolvedRowHtml(row) {
 
 function renderQueue() {
     if (!DETAIL) return;
+    hideQueueLoading();  // data landed — the strip's job is done
     const picker = document.getElementById('stmtPicker');
     const options = pickerStatements();
     const currentUuid = DETAIL.artifact;

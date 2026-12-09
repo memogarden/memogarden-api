@@ -53,6 +53,7 @@ from utils import uid
 
 from ..artifact_spans import content_version_of
 from ..candidates_cache import invalidate_candidates
+from ..matchers_tx_index import get_month_index
 from ..schemas.semantic import (
     MatchCandidatesRequest,
     ReconcileRequest,
@@ -109,12 +110,6 @@ POSTING_LAG_DAYS = 3
 # amount+period alone; the response keeps the best slice and reports
 # truncated: true on the row.
 _CANDIDATE_POOL_CAP = 50
-
-# Candidate scan bounds: live Transaction entities are walked in pages
-# through the Core public API (no LIKE over data JSON there); this cap
-# keeps a pathological store from scanning forever.
-_SCAN_PAGE = 500
-_SCAN_CAP = 20000
 
 
 # ============================================================================
@@ -182,24 +177,6 @@ def _month_window(period: str | None) -> list[str] | None:
         total = year * 12 + (month - 1) + delta
         months.append(f"{total // 12:04d}-{total % 12 + 1:02d}")
     return months
-
-
-def _live_transactions(core) -> list[dict]:
-    """All live Transaction entities, walked in pages (Core public API)."""
-    txs: list[dict] = []
-    offset = 0
-    while offset < _SCAN_CAP:
-        page, total = core.entity.query_with_filters(
-            entity_type="Transaction",
-            include_superseded=False,
-            limit=_SCAN_PAGE,
-            offset=offset,
-        )
-        txs.extend(page)
-        offset += len(page)
-        if len(page) < _SCAN_PAGE or offset >= total:
-            break
-    return txs
 
 
 def _desc_overlap(row_desc: str, tx_desc: str) -> float:
@@ -467,7 +444,10 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     Read-only (no audit fact — pure proposal, zero state change, and it
     may be called speculatively per row). For each requested row the
     candidates are the live Transaction entities that pass the hard
-    filters:
+    filters — served from the process-local monthly tx index
+    (api/matchers_tx_index.py: the full created_at DESC walk built once
+    per Core change_log watermark move, windowed rows scanning only
+    their period ± 1 month buckets):
 
     (a) fall inside the artifact `classification.period` month ± 1
         (month-prefix match; skipped entirely when the artifact has no
@@ -521,8 +501,26 @@ def handle_match_candidates(request: MatchCandidatesRequest,
 
     selected = _select_rows(tables, request.table_fp, request.row_key)
 
+    # Monthly tx index (api/matchers_tx_index.py): ONE full created_at
+    # DESC walk shared across calls (Core change_log watermark
+    # invalidation) instead of a reload-everything per call. The scan
+    # list is the window months' buckets — or the full ordered walk
+    # when there is no window. Cross-month concatenation order cannot
+    # change results: each windowed candidate's transaction_date
+    # starts with its month's "YYYY-MM-" prefix and the sort key below
+    # ends with `transaction_date or ""`, so candidates from different
+    # months never tie at that component and the stable sort never
+    # falls back to scan order across months; within a month, bucket
+    # order == the full walk restricted to that month (the deployed
+    # tie order). Window-less rows iterate the full walk verbatim.
     with get_core() as core:
-        transactions = _live_transactions(core)
+        month_index = get_month_index(core)
+    if window is None:
+        transactions = month_index.all_txs
+    else:
+        transactions = []
+        for m in window:
+            transactions.extend(month_index.by_month.get(m, []))
 
     with get_soil() as soil:
         linked = _row_links(
@@ -547,9 +545,13 @@ def handle_match_candidates(request: MatchCandidatesRequest,
 
         candidates = []
         if row_amount is not None:
+            # `tx` entries are the index's matcher-field dicts (uuid
+            # plain + the data fields) — same values the old per-call
+            # entity reload exposed via tx.get("data"). Amount-None
+            # entries are omitted at index build; the guard stays
+            # (dead code under the index, live correctness standalone).
             for tx in transactions:
-                tdata = tx.get("data") or {}
-                tx_amount = tdata.get("amount")
+                tx_amount = tx.get("amount")
                 if tx_amount is None:
                     continue
                 try:
@@ -559,7 +561,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                 except (TypeError, ValueError):
                     continue
 
-                tx_date = tdata.get("transaction_date")
+                tx_date = tx.get("transaction_date")
                 if window is not None:
                     if not tx_date or not any(
                             tx_date.startswith(f"{m}-") for m in window):
@@ -570,12 +572,12 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                 # candidate — weak overlap just marks low confidence
                 # (an empty description on either side scores 0.0).
                 desc_score = _desc_overlap(row.get("desc") or "",
-                                           tdata.get("description") or "")
+                                           tx.get("description") or "")
                 # Matcher v2 meaning-boost: the curated meaning scores
                 # against the tx description too; the better signal wins.
                 meaning = (row.get("meaning") or "").strip()
                 meaning_score = (
-                    _desc_overlap(meaning, tdata.get("description") or "")
+                    _desc_overlap(meaning, tx.get("description") or "")
                     if meaning else 0.0
                 )
                 score = max(desc_score, meaning_score)
@@ -594,9 +596,9 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     "uuid": uid.add_core_prefix(tx["uuid"]),
                     "transaction_date": tx_date,
                     "amount": tx_amount,
-                    "description": tdata.get("description"),
-                    "account": tdata.get("account"),
-                    "category": tdata.get("category"),
+                    "description": tx.get("description"),
+                    "account": tx.get("account"),
+                    "category": tx.get("category"),
                     "date_match": date_match,
                     "exact_date": exact_date,
                     "near_date": near_date,
