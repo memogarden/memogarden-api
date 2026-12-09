@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Corpus-wide match.candidates cohort measurement (read-only, standalone).
 
-Replicates the deployed match.candidates matcher
-(api/handlers/reconcile.py::handle_match_candidates) over EVERY live
+Replicates the deployed match.candidates matcher v2 (meaning-boost;
+api/handlers/reconcile.py::handle_match_candidates) over EVERY live
 statement Artifact row in core.db, classifies each row into a cohort,
 and aggregates. One-shot: opens the DBs read-only, streams artifacts,
 prints a report, optionally dumps full JSON (--json-out). NEVER writes
@@ -25,9 +25,17 @@ Matcher replication contract (must match the deployed handler exactly):
 - Hard filter (b) amount: abs(abs(float(tx.amount)) - float(row.amount))
   <= 0.011. row.amount None -> zero candidates (deployed never enters
   the loop); tx amount None or unparseable -> skipped.
-- score = Jaccard token overlap of row desc vs tx description
+- desc_score = Jaccard token overlap of row desc vs tx description
   (empty token set on either side -> 0.0).
-- low_confidence = score < 0.3 (LOW_CONFIDENCE_FLOOR).
+- Matcher v2 meaning-boost: when the row carries a non-empty
+  `meaning` (stripped), meaning_score = Jaccard(meaning tokens,
+  tx description tokens) via the same overlap function and
+  score = max(desc_score, meaning_score); meaning_match =
+  meaning_score >= 0.5 (MEANING_MATCH_FLOOR) AND meaning_score
+  >= desc_score. Rows without a meaning keep meaning_score 0.0 /
+  meaning_match False and rank on the raw desc score (v1 behavior).
+- low_confidence = score < 0.3 (LOW_CONFIDENCE_FLOOR), keyed off
+  the FINAL score.
 - date_match = row_day is None or tx_day == row_day, where day is
   date[8:10] when the date is present and >= 10 chars (deployed
   semantics: an unknown row date COUNTS as a match).
@@ -66,6 +74,9 @@ from urllib.request import pathname2url
 # --- deployed constants (api/handlers/reconcile.py) ---
 AMOUNT_TOLERANCE = 0.011
 LOW_CONFIDENCE_FLOOR = 0.3
+# Meaning-boost floor (matcher v2): a candidate is meaning_match only
+# when the meaning Jaccard clears this floor AND drove the final score.
+MEANING_MATCH_FLOOR = 0.5
 CANDIDATE_POOL_CAP = 50
 
 DEFAULT_DATA_DIR = os.environ.get("MEMOGARDEN_DATA_DIR") or os.path.expanduser(
@@ -243,7 +254,16 @@ def match_row(row, window, full_txs, by_month):
                     ):
                         continue
 
-                score = desc_overlap(row.get("desc"), tx_desc)
+                desc_score = desc_overlap(row.get("desc"), tx_desc)
+                # Matcher v2 meaning-boost: the curated meaning scores
+                # against the tx description too; the better signal wins.
+                meaning = (row.get("meaning") or "").strip()
+                meaning_score = (
+                    desc_overlap(meaning, tx_desc) if meaning else 0.0
+                )
+                score = max(desc_score, meaning_score)
+                meaning_match = (meaning_score >= MEANING_MATCH_FLOOR
+                                 and meaning_score >= desc_score)
                 low_confidence = score < LOW_CONFIDENCE_FLOOR
                 tx_day = (
                     tx_date[8:10]
@@ -260,6 +280,7 @@ def match_row(row, window, full_txs, by_month):
                     "transaction_date": tx_date,
                     "score": score,
                     "low_confidence": low_confidence,
+                    "meaning_match": meaning_match,
                     "date_match": date_match,
                     "exact_date": exact_date,
                     "desc": tx_desc,
@@ -345,6 +366,7 @@ def main() -> None:
         tables_scanned = 0
         confident = 0
         low_conf = 0
+        meaning_by_cohort = Counter()
 
         for artifact_uuid, data_raw in conn.execute(ARTIFACT_SQL):
             try:
@@ -369,6 +391,8 @@ def main() -> None:
                     confident += sum(
                         1 for c in cands if not c["low_confidence"])
                     low_conf += sum(1 for c in cands if c["low_confidence"])
+                    meaning_by_cohort[cohort] += sum(
+                        1 for c in cands if c["meaning_match"])
                     rows_out.append({
                         "artifact": artifact_uuid,
                         "label": label,
@@ -474,6 +498,9 @@ def main() -> None:
         "confidence_split": {
             "confident_candidates": confident,
             "low_confidence_candidates": low_conf,
+            "meaning_match_candidates": {
+                c: meaning_by_cohort.get(c, 0) for c in COHORTS
+            },
         },
         "pool": {
             "truncated_rows": truncated_rows,
@@ -529,6 +556,9 @@ def main() -> None:
     print("-- confidence split (capped pools) --")
     print(f"  confident candidates: {confident}  "
           f"low_confidence: {low_conf}")
+    print("  meaning_match candidates by cohort: "
+          + ", ".join(f"{c}={meaning_by_cohort.get(c, 0)}"
+                      for c in COHORTS))
     print()
     print("-- by product family (label stem heuristic) --")
     for fam, cnt in sorted(by_family.items(),
