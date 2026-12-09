@@ -99,6 +99,7 @@ let LIST_PAGE = 0;
 let DETAIL = null;           // the loaded detail payload (candidates inlined)
 let SKIPPED = new Set();     // keys skipped this session (local-only, server row stays open)
 let SESSION_DONE = new Set(); // keys linked/explained this visit — the trail strips
+let NOTE_SENT = new Set();   // keys this visit sent an operator note for — row stays open, trail strips
 let CURRENT = 0;             // pointer into the open-card list
 let RESOLVED_SHOWN = false;  // dimmed resolved rows behind a toggle
 let SHOW_DONE = false;       // picker: include fully-reconciled statements
@@ -286,6 +287,7 @@ async function loadDetail(uuid, opts) {
         DETAIL = await api('/api/v1/reconciliation/' + encodeURIComponent(uuid));
         SKIPPED = new Set();
         SESSION_DONE = new Set();
+        NOTE_SENT = new Set();
         CURRENT = 0;
         renderQueue();
         if (keepPointer) focusKey(keepPointer, false);
@@ -358,6 +360,7 @@ function cardHtml(row, idx) {
         '<div class="flex gap-2 flex-wrap mt-2 items-center">' +
             '<button data-act="link-sel" class="px-3 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-40" disabled>Link selected</button>' +
             (top ? '<button data-act="link-top" data-tx="' + esc(top.uuid) + '" class="px-3 py-1 text-xs border border-blue-300 dark:border-blue-700 text-blue-600 dark:text-blue-400 rounded hover:bg-blue-50 dark:hover:bg-blue-900/30" title="one-click link of the top proposal">✨ Link top</button>' : '') +
+            '<button data-act="send-note" class="px-3 py-1 text-xs border border-blue-300 dark:border-blue-700 text-blue-600 dark:text-blue-400 rounded hover:bg-blue-50 dark:hover:bg-blue-900/30 disabled:opacity-40" disabled title="append the note to the Q&A log without dispositioning the row">Send note → agent</button>' +
             '<button data-act="explain" class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400">No match → Explain</button>' +
             '<button data-act="skip" class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400">Skip</button>' +
         '</div>' +
@@ -385,6 +388,12 @@ function doneStripHtml(row) {
     if (row.state === 'explained') {
         return '<article class="rounded-lg p-2 pl-3 text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/50 border-l-4 border-amber-400" data-key="' + esc(key) + '">' +
             '✓ explained — ' + esc((row.explanation || {}).text || '') + '</article>';
+    }
+    // Note sent without dispositioning: last, so a later link/explain/skip
+    // strip takes precedence (the entry vanishes once the row resolves).
+    if (NOTE_SENT.has(key)) {
+        return '<article class="rounded-lg p-2 pl-3 text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/50 border-l-4 border-blue-400" data-key="' + esc(key) + '">' +
+            '✓ note sent → agent — <span class="text-gray-400">' + esc(row.date || '') + ' ' + esc(row.desc || '') + '</span></article>';
     }
     return '';
 }
@@ -467,7 +476,7 @@ function renderQueue() {
     // Session trail interleaved: this visit's dispositions and skips only —
     // rows resolved before this visit live in the resolved section below.
     const doneStrips = rows
-        .filter(r => SKIPPED.has(keyOf(r)) || SESSION_DONE.has(keyOf(r)))
+        .filter(r => SKIPPED.has(keyOf(r)) || SESSION_DONE.has(keyOf(r)) || NOTE_SENT.has(keyOf(r)))
         .map(doneStripHtml).join('');
     const cards = open.map((r, i) => cardHtml(r, i)).join('');
     document.getElementById('cardsBox').innerHTML = doneStrips + cards;
@@ -617,6 +626,32 @@ async function appendOperatorNote(tfp, rk, note) {
     await mg({ op: 'edit', target: QA_LOG_UUID, set: { items: items } });
 }
 
+// Send the card's note to the agent WITHOUT dispositioning: only the [NOTE]
+// append — no reconcile, no explain — so the row stays open and counted, and
+// the operator may still Link/Skip it afterwards. Same composition the
+// Link-with-note path uses.
+async function sendNote(card) {
+    const tfp = card.dataset.tfp, rk = card.dataset.rk, key = card.dataset.key;
+    const noteInput = card.querySelector('.note-input');
+    const note = noteInput ? noteInput.value.trim() : '';
+    if (!note) return;
+    card.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    clearError();
+    try {
+        await appendOperatorNote(tfp, rk, note);
+        NOTE_SENT.add(key);
+        if (noteInput) noteInput.value = '';
+        renderQueue();  // trail strip; the re-rendered card's button starts disabled (note cleared)
+        focusKey(key);  // stay on this card — Link/Skip still available
+    } catch (error) {
+        showError('note not saved — Q&A log append failed: ' + error.message);
+        card.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        const selBtn = card.querySelector('button[data-act="link-sel"]');
+        if (selBtn) selBtn.disabled = !card.querySelector('.cand-radio:checked');
+        if (noteInput) noteInput.focus();
+    }
+}
+
 // ---- Event delegation on the queue surface --------------------------------------
 document.getElementById('queueView').addEventListener('click', async function(evt) {
     const btn = evt.target.closest('button[data-act]');
@@ -643,6 +678,7 @@ document.getElementById('queueView').addEventListener('click', async function(ev
         await linkRow(holder, tx);
         return;
     }
+    if (act === 'send-note') { await sendNote(holder); return; }
     if (act === 'explain') { openExplain(holder.dataset.tfp, holder.dataset.rk); return; }
     if (act === 'unlink') { await unlinkRow(holder.dataset.tfp, holder.dataset.rk, btn.dataset.tx); return; }
     if (act === 'unexplain') { await unexplainRow(holder.dataset.tfp, holder.dataset.rk); return; }
@@ -653,6 +689,14 @@ document.getElementById('queueView').addEventListener('change', function(evt) {
     if (!card) return;
     const btn = card.querySelector('button[data-act="link-sel"]');
     if (btn) btn.disabled = false;
+});
+// Typing in a card's note field enables its Send-note button (empty → disabled).
+document.getElementById('queueView').addEventListener('input', function(evt) {
+    if (!evt.target.matches || !evt.target.matches('.note-input')) return;
+    const card = evt.target.closest('[data-key]');
+    if (!card) return;
+    const btn = card.querySelector('button[data-act="send-note"]');
+    if (btn) btn.disabled = !evt.target.value.trim();
 });
 
 // Picker + toggle wiring
