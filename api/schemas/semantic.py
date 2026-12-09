@@ -43,7 +43,7 @@ class SemanticRequest(BaseModel):
         "fold", "get_conversation",
         # Reconciliation bundle (statement rows ↔ transactions)
         "reconcile", "unreconcile", "match.candidates", "stmt.completeness",
-        "stmt.meaning"
+        "stmt.meaning", "stmt.explain", "stmt.unexplain"
     ] = Field(..., description="Operation verb")
     bypass_semantic_api: bool = Field(default=False, description="If True, skip audit logging (internal use)")
 
@@ -676,6 +676,69 @@ class StmtMeaningRequest(SemanticRequest):
         default=None,
         description="Canonical interpretation of the row in the source's "
                     "label vocabulary; None or empty clears it"
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str) -> str:
+        return _validate_base36_id(v) or v
+
+
+class StmtExplainRequest(SemanticRequest):
+    """Request to explain one extracted statement row with a free-text note.
+
+    Mints (or updates — idempotent per row) a core Note entity and links
+    it to the row with an `explained_by` system relation whose target is
+    the same stmt_row pointer grammar reconcile uses. An explained row is
+    NOT a reconciled row (operator ruling 2026-12-09): explanation is a
+    kind of link, not a transaction match.
+    """
+    op: Literal["stmt.explain"] = "stmt.explain"  # type: ignore[var-annotated]
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables "
+                    "(with or without core_ prefix)"
+    )
+    table_fp: str = Field(
+        ...,
+        description="Fingerprint of the extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str = Field(
+        ...,
+        description="Key of the extracted row inside that table (3 base36 chars)"
+    )
+    note: str = Field(
+        ...,
+        min_length=1,
+        description="Free-text explanation for the row (why no transaction "
+                    "exists, e.g. a bank fee); re-explaining a row updates "
+                    "the existing note instead of minting a second one"
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str) -> str:
+        return _validate_base36_id(v) or v
+
+
+class StmtUnexplainRequest(SemanticRequest):
+    """Request to remove the explained_by edge for one statement row.
+
+    The Note entity itself is kept — it is delta-tracked history.
+    Idempotent: removing an edge that is already absent succeeds.
+    """
+    op: Literal["stmt.unexplain"] = "stmt.unexplain"  # type: ignore[var-annotated]
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables"
+    )
+    table_fp: str = Field(
+        ...,
+        description="Fingerprint of the extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str = Field(
+        ...,
+        description="Key of the extracted row inside that table (3 base36 chars)"
     )
 
     @field_validator("table_fp", "row_key")

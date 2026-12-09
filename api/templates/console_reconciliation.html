@@ -1,0 +1,448 @@
+{% extends "console_base.html" %}
+
+{% block console_title %}Reconciliation{% endblock %}
+{% block console_page %}reconciliation{% endblock %}
+
+{% block console_content %}
+<div class="flex justify-between items-start mb-1 gap-4 flex-wrap">
+    <div class="min-w-0">
+        <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Reconciliation review</h2>
+        <p class="text-sm text-gray-600 dark:text-gray-400 mt-1 max-w-2xl">Statement rows bind to transactions as provenance; a row with no transaction is explained, not linked. Candidate links were accepted from matcher proposals — verify them; manual links were direct instructions. Every write is an attributed /mg verb.</p>
+    </div>
+    <div id="listStats" class="bg-white dark:bg-gray-900 shadow rounded-lg p-3 text-xs text-gray-600 dark:text-gray-400 space-y-1 flex-shrink-0">
+        <div><b id="statStatements">…</b> statements with rows</div>
+        <div><b id="statOpen">…</b> open rows · <b id="statCandidate">…</b> candidate links</div>
+    </div>
+</div>
+
+<!-- List view: statement artifacts -->
+<div id="listView">
+    <div class="bg-white dark:bg-gray-900 shadow rounded-lg table-scroll mt-4">
+        <table class="w-full text-sm">
+            <thead>
+                <tr>
+                    <th class="px-3 py-2 text-left">Statement</th>
+                    <th class="px-3 py-2 text-left">Institution</th>
+                    <th class="px-3 py-2 text-left">Period</th>
+                    <th class="px-3 py-2 text-left">Coverage</th>
+                    <th class="px-3 py-2 text-left">Links</th>
+                    <th class="px-3 py-2"></th>
+                </tr>
+            </thead>
+            <tbody id="stmtBody">
+                <tr><td class="px-3 py-4 text-gray-400 dark:text-gray-500" colspan="6">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+    <div class="flex items-center justify-between mt-2 text-xs text-gray-500 dark:text-gray-400">
+        <span id="pageInfo"></span>
+        <div class="flex gap-2">
+            <button id="prevPage" class="px-3 py-1 border border-gray-300 dark:border-gray-600 rounded disabled:opacity-40" disabled>← Prev</button>
+            <button id="nextPage" class="px-3 py-1 border border-gray-300 dark:border-gray-600 rounded disabled:opacity-40" disabled>Next →</button>
+        </div>
+    </div>
+</div>
+
+<!-- Detail view: one artifact's rows -->
+<div id="detailView" class="hidden">
+    <div class="flex items-center gap-3 mt-4 flex-wrap">
+        <button id="backBtn" class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400">← All statements</button>
+        <h3 id="detailTitle" class="text-base font-semibold text-gray-900 dark:text-gray-100 min-w-0 truncate"></h3>
+        <span id="detailMeta" class="text-xs text-gray-500 dark:text-gray-400"></span>
+    </div>
+    <div id="detailCounts" class="flex gap-1 flex-wrap mt-2 text-xs"></div>
+    <div id="rowFilters" class="flex gap-1 flex-wrap mt-3 text-xs" role="group" aria-label="row filter">
+        <button data-filter="all" class="filter-chip px-3 py-1 rounded-lg">All</button>
+        <button data-filter="candidate" class="filter-chip px-3 py-1 rounded-lg">Candidate links</button>
+        <button data-filter="manual" class="filter-chip px-3 py-1 rounded-lg">Manual links</button>
+        <button data-filter="explained" class="filter-chip px-3 py-1 rounded-lg">Explained</button>
+        <button data-filter="open" class="filter-chip px-3 py-1 rounded-lg">Open</button>
+    </div>
+    <div class="bg-white dark:bg-gray-900 shadow rounded-lg table-scroll mt-2">
+        <table class="w-full text-sm">
+            <thead>
+                <tr>
+                    <th class="px-3 py-2 text-left">Date</th>
+                    <th class="px-3 py-2 text-left">Amount</th>
+                    <th class="px-3 py-2 text-left">Description</th>
+                    <th class="px-3 py-2 text-left">Meaning</th>
+                    <th class="px-3 py-2 text-left">State</th>
+                    <th class="px-3 py-2 text-left">Match / actions</th>
+                </tr>
+            </thead>
+            <tbody id="rowsBody">
+                <tr><td class="px-3 py-4 text-gray-400 dark:text-gray-500" colspan="6">Loading…</td></tr>
+            </tbody>
+        </table>
+    </div>
+</div>
+
+<!-- Explain dialog (fixed overlay, triage itemModal pattern; Esc + backdrop close) -->
+<div id="explainModal" class="hidden fixed inset-0 bg-black bg-opacity-50 z-50 flex items-center justify-center px-4" role="dialog" aria-modal="true" aria-labelledby="explainHeading">
+    <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-4 w-full max-w-md">
+        <h4 id="explainHeading" class="text-sm font-medium text-gray-900 dark:text-gray-100 mb-1">Explain row</h4>
+        <p id="explainRowLine" class="text-xs text-gray-500 dark:text-gray-400 mb-2 break-words"></p>
+        <label for="explainText" class="block text-xs text-gray-600 dark:text-gray-400 mb-1">Explanation (why no transaction exists)</label>
+        <textarea id="explainText" rows="3" class="input-field text-sm" placeholder="e.g. bank fee, waived — no tx will exist"></textarea>
+        <div class="flex justify-end gap-2 mt-3">
+            <button id="explainCancel" class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400">Cancel</button>
+            <button id="explainSave" class="px-3 py-1 text-xs bg-blue-600 text-white rounded hover:bg-blue-700">Explain</button>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block console_scripts %}
+<script>
+// ---- State --------------------------------------------------------------
+const PAGE_SIZE = 50;
+let OFFSET = 0;
+let TOTAL = 0;
+let DETAIL = null;          // the loaded detail payload
+let CANDIDATES = {};        // "table_fp:row_key" -> top candidates (ONE match.candidates per view)
+let FILTER = 'all';
+let explainTarget = null;   // {table_fp, row_key, line} while the dialog is open
+
+const FILTERS = ['all', 'candidate', 'manual', 'explained', 'open'];
+
+// esc()/api()/mg()/showError()/clearError() come from console_base.html's
+// shared script block (this block renders inside the same <script>).
+
+// ---- URL as state carrier ------------------------------------------------
+function syncUrl() {
+    const params = new URLSearchParams();
+    if (DETAIL) params.set('artifact', DETAIL.artifact);
+    if (FILTER && FILTER !== 'all') params.set('filter', FILTER);
+    const qs = params.toString();
+    window.history.replaceState(null, '', '/console/reconciliation' + (qs ? '?' + qs : ''));
+}
+
+// ---- List view -----------------------------------------------------------
+async function loadList() {
+    document.getElementById('stmtBody').innerHTML =
+        '<tr><td class="px-3 py-4 text-gray-400 dark:text-gray-500" colspan="6">Loading…</td></tr>';
+    try {
+        const data = await api('/api/v1/reconciliation?limit=' + PAGE_SIZE + '&offset=' + OFFSET);
+        TOTAL = data.total || 0;
+        renderList(data.statements || []);
+        // Headline stats: recompute from the WHOLE list (fetch a wide window once).
+        const wide = await api('/api/v1/reconciliation?limit=200&offset=0');
+        const stats = (wide.statements || []).reduce((acc, s) => {
+            acc.open += s.open_rows || 0;
+            acc.candidate += s.candidate_rows || 0;
+            return acc;
+        }, { open: 0, candidate: 0 });
+        document.getElementById('statStatements').textContent = String(wide.total || 0);
+        document.getElementById('statOpen').textContent = String(stats.open);
+        document.getElementById('statCandidate').textContent = String(stats.candidate);
+    } catch (error) {
+        document.getElementById('stmtBody').innerHTML =
+            '<tr><td class="px-3 py-4 text-red-600 dark:text-red-400" colspan="6">' + esc(error.message) + '</td></tr>';
+    }
+}
+
+function renderList(statements) {
+    const body = document.getElementById('stmtBody');
+    if (!statements.length) {
+        body.innerHTML = '<tr><td class="px-3 py-8 text-center text-gray-400 dark:text-gray-500" colspan="6">No statement artifacts with extracted rows.</td></tr>';
+    } else {
+        body.innerHTML = statements.map(s => {
+            const openBadge = s.open_rows > 0
+                ? '<span class="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">' + s.open_rows + ' open</span>'
+                : '<span class="px-2 py-0.5 rounded-full bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-300">complete</span>';
+            return '<tr class="border-t border-gray-100 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-800">' +
+                '<td class="px-3 py-2"><button class="text-left text-blue-600 dark:text-blue-400 hover:underline font-medium" onclick="openDetail(\'' + esc(s.uuid) + '\')">' + esc(s.label || '(unlabelled statement)') + '</button></td>' +
+                '<td class="px-3 py-2 text-gray-600 dark:text-gray-400">' + esc(s.institution || '—') + '</td>' +
+                '<td class="px-3 py-2 whitespace-nowrap text-gray-600 dark:text-gray-400">' + esc(s.period || '—') + '</td>' +
+                '<td class="px-3 py-2 whitespace-nowrap">' + s.total_rows + ' rows · ' + s.linked_rows + ' linked · ' + s.explained_rows + ' explained ' + openBadge + '</td>' +
+                '<td class="px-3 py-2 whitespace-nowrap text-gray-600 dark:text-gray-400">' +
+                    '<span class="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300">' + s.candidate_rows + ' cand</span> ' +
+                    '<span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300">' + s.manual_rows + ' man</span></td>' +
+                '<td class="px-3 py-2 text-right whitespace-nowrap"><button class="px-3 py-1 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-600 dark:text-gray-300" onclick="openDetail(\'' + esc(s.uuid) + '\')">Review</button></td>' +
+                '</tr>';
+        }).join('');
+    }
+    const page = Math.floor(OFFSET / PAGE_SIZE) + 1;
+    const pages = Math.max(1, Math.ceil(TOTAL / PAGE_SIZE));
+    document.getElementById('pageInfo').textContent = 'page ' + page + ' of ' + pages + ' · ' + TOTAL + ' statements';
+    document.getElementById('prevPage').disabled = OFFSET <= 0;
+    document.getElementById('nextPage').disabled = OFFSET + PAGE_SIZE >= TOTAL;
+}
+
+document.getElementById('prevPage').addEventListener('click', function() {
+    OFFSET = Math.max(0, OFFSET - PAGE_SIZE);
+    loadList();
+});
+document.getElementById('nextPage').addEventListener('click', function() {
+    OFFSET = OFFSET + PAGE_SIZE;
+    loadList();
+});
+
+// ---- Detail view ----------------------------------------------------------
+async function openDetail(uuid) {
+    clearError();
+    OFFSET = 0; // returning to the list restarts at page 1
+    await loadDetail(uuid);
+}
+
+async function loadDetail(uuid, opts) {
+    opts = opts || {};
+    const scrollY = opts.keepScroll ? window.scrollY : 0;
+    try {
+        DETAIL = await api('/api/v1/reconciliation/' + encodeURIComponent(uuid));
+        document.getElementById('listView').classList.add('hidden');
+        // The headline stats box belongs to the list view (it loads with
+        // loadList) — hide it here so deep links never show "…" forever.
+        document.getElementById('listStats').classList.add('hidden');
+        document.getElementById('detailView').classList.remove('hidden');
+        renderDetail();
+        // ONE match.candidates call per detail view (O(all-txs) — seconds,
+        // acceptable here): top proposals for the open rows merge in after.
+        mg({ op: 'match.candidates', artifact: DETAIL.artifact, limit: 5 }).then(env => {
+            const result = (env && env.result) || env || {};
+            CANDIDATES = {};
+            for (const r of (result.rows || [])) {
+                CANDIDATES[r.table_fp + ':' + r.row_key] = (r.candidates || [])[0] || null;
+            }
+            CANDIDATES_LOADED = true;
+            renderRows();
+        }).catch(() => { /* proposals are additive — detail still renders */ });
+        syncUrl();
+        if (opts.keepScroll) window.scrollTo(0, scrollY);
+        return true;
+    } catch (error) {
+        showError('Failed to load statement: ' + error.message);
+        return false;
+    }
+}
+
+function renderDetail() {
+    document.getElementById('detailTitle').textContent = DETAIL.label || '(unlabelled statement)';
+    const meta = [DETAIL.institution, DETAIL.period].filter(x => x != null && x !== '').join(' · ');
+    document.getElementById('detailMeta').textContent = meta || '';
+    const c = DETAIL.counts || {};
+    document.getElementById('detailCounts').innerHTML =
+        chip(c.linked + ' linked', 'green') + ' ' +
+        chip(c.explained + ' explained', 'amber') + ' ' +
+        chip(c.open + ' open', 'gray') + ' ' +
+        chip(c.total + ' rows', 'plain');
+    renderRows();
+}
+
+function chip(text, kind) {
+    const styles = {
+        green: 'bg-green-100 dark:bg-green-900/40 text-green-700 dark:text-green-300',
+        amber: 'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300',
+        gray: 'bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200',
+        plain: 'bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400',
+    };
+    return '<span class="px-2 py-0.5 rounded-full ' + (styles[kind] || styles.plain) + '">' + esc(text) + '</span>';
+}
+
+function methodBadge(method) {
+    if (method === 'candidate') {
+        return '<span class="px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300" title="accepted from a matcher proposal — verify">candidate</span>';
+    }
+    return '<span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300" title="direct instruction">manual</span>';
+}
+
+function visibleRows() {
+    const rows = (DETAIL && DETAIL.rows) || [];
+    if (FILTER === 'all') return rows;
+    if (FILTER === 'open') return rows.filter(r => r.state === 'open');
+    if (FILTER === 'explained') return rows.filter(r => r.state === 'explained');
+    if (FILTER === 'candidate') return rows.filter(r => (r.links || []).some(l => l.match_method === 'candidate'));
+    if (FILTER === 'manual') return rows.filter(r => r.state === 'linked' && (r.links || []).every(l => l.match_method !== 'candidate'));
+    return rows;
+}
+
+function renderRows() {
+    const body = document.getElementById('rowsBody');
+    const rows = visibleRows();
+    if (!rows.length) {
+        body.innerHTML = '<tr><td class="px-3 py-8 text-center text-gray-400 dark:text-gray-500" colspan="6">No rows in this filter.</td></tr>';
+        return;
+    }
+    body.innerHTML = rows.map(row => {
+        const stateCell = row.state === 'linked'
+            ? chip('linked', 'green')
+            : (row.state === 'explained' ? chip('explained', 'amber') : chip('open', 'gray'));
+
+        // Match / actions cell content.
+        const parts = [];
+        for (const l of (row.links || [])) {
+            parts.push(
+                '<div class="flex items-center gap-2 flex-wrap mb-1">' +
+                '<span class="text-xs text-gray-700 dark:text-gray-300">' + esc(l.description || '(no description)') + '</span>' +
+                '<span class="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap">' + esc(l.transaction_date || '') + '</span>' +
+                methodBadge(l.match_method) +
+                '<button class="px-2 py-0.5 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400" onclick="unlinkRow(\'' + esc(row.table_fp) + '\',\'' + esc(row.row_key) + '\',\'' + esc(l.tx) + '\')">Unlink</button>' +
+                '</div>');
+        }
+        if (row.explanation) {
+            parts.push(
+                '<div class="flex items-start gap-2 flex-wrap mb-1">' +
+                '<span class="text-xs text-amber-700 dark:text-amber-300 flex-1 min-w-[8rem]">' + esc(row.explanation.text || '') + '</span>' +
+                '<button class="px-2 py-0.5 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400" onclick="unexplainRow(\'' + esc(row.table_fp) + '\',\'' + esc(row.row_key) + '\')">Un-explain</button>' +
+                '</div>');
+        }
+        if (row.state === 'open') {
+            const top = CANDIDATES[row.table_fp + ':' + row.row_key];
+            if (top) {
+                parts.push(
+                    '<div class="flex items-center gap-2 flex-wrap mb-1">' +
+                    '<span class="text-xs text-gray-700 dark:text-gray-300">' + esc(top.description || '(no description)') + '</span>' +
+                    '<span class="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap">' + esc(top.transaction_date || '') + '</span>' +
+                    (top.low_confidence ? '<span class="text-xs text-gray-400 dark:text-gray-500">low confidence</span>' : '') +
+                    '<button class="px-2 py-0.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700" title="proposed by the matcher" onclick="linkRow(\'' + esc(row.table_fp) + '\',\'' + esc(row.row_key) + '\',\'' + esc(top.uuid) + '\')">✨ Link</button>' +
+                    '</div>');
+            } else {
+                parts.push('<div class="text-xs text-gray-400 dark:text-gray-500 mb-1">' + (CANDIDATES_LOADED ? 'no candidates' : 'matching…') + '</div>');
+            }
+        }
+        if (row.state !== 'explained') {
+            // Explain is available on open AND linked rows (a linked row may
+            // still need a note); explained rows show Un-explain above.
+            const alreadyExplained = row.explanation != null;
+            if (row.state === 'linked' && !alreadyExplained) {
+                parts.push('<button class="px-2 py-0.5 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400" onclick="openExplain(\'' + esc(row.table_fp) + '\',\'' + esc(row.row_key) + '\')">Explain</button>');
+            }
+        }
+        if (row.state === 'open') {
+            parts.push('<button class="px-2 py-0.5 text-xs border border-gray-300 dark:border-gray-600 rounded text-gray-500 dark:text-gray-400" onclick="openExplain(\'' + esc(row.table_fp) + '\',\'' + esc(row.row_key) + '\')">Explain</button>');
+        }
+
+        const meaningCell = row.meaning
+            ? '<span class="text-xs text-gray-600 dark:text-gray-300">' + esc(row.meaning) + '</span>'
+            : '<span class="text-xs text-gray-300 dark:text-gray-600">—</span>';
+
+        return '<tr class="border-t border-gray-100 dark:border-gray-800">' +
+            '<td class="px-3 py-2 whitespace-nowrap text-gray-600 dark:text-gray-400">' + esc(row.date || '—') + '</td>' +
+            '<td class="px-3 py-2 whitespace-nowrap text-gray-900 dark:text-gray-100">' + esc(row.amount != null ? row.amount : '—') + (row.direction ? ' <span class="text-xs text-gray-400">' + esc(row.direction) + '</span>' : '') + '</td>' +
+            '<td class="px-3 py-2 text-gray-700 dark:text-gray-300 max-w-[16rem] break-words">' + esc(row.desc || '—') + '</td>' +
+            '<td class="px-3 py-2">' + meaningCell + '</td>' +
+            '<td class="px-3 py-2">' + stateCell + '</td>' +
+            '<td class="px-3 py-2 min-w-[14rem]">' + (parts.join('') || '—') + '</td>' +
+            '</tr>';
+    }).join('');
+}
+
+// ---- Filter chips ---------------------------------------------------------
+let CANDIDATES_LOADED = false;  // "matching…" placeholder flips to "no candidates"
+
+document.querySelectorAll('.filter-chip').forEach(function(btn) {
+    btn.addEventListener('click', function() { setFilter(btn.dataset.filter); });
+});
+
+function setFilter(name) {
+    if (FILTERS.indexOf(name) === -1) name = 'all';
+    FILTER = name;
+    document.querySelectorAll('.filter-chip').forEach(function(btn) {
+        const active = btn.dataset.filter === FILTER;
+        btn.classList.toggle('bg-gray-200', active);
+        btn.classList.toggle('dark:bg-gray-700', active);
+        btn.classList.toggle('font-medium', active);
+        btn.classList.toggle('text-gray-900', active);
+    });
+    renderRows();
+    syncUrl();
+}
+
+document.getElementById('backBtn').addEventListener('click', function() {
+    DETAIL = null;
+    CANDIDATES = {};
+    CANDIDATES_LOADED = false;
+    document.getElementById('detailView').classList.add('hidden');
+    document.getElementById('listStats').classList.remove('hidden');
+    document.getElementById('listView').classList.remove('hidden');
+    syncUrl();
+    loadList();
+});
+
+// ---- Row actions (every write is a /mg verb with the operator JWT) --------
+async function linkRow(tableFp, rowKey, txUuid) {
+    clearError();
+    try {
+        await mg({ op: 'reconcile', tx: txUuid, artifact: DETAIL.artifact,
+                   table_fp: tableFp, row_key: rowKey, match_method: 'manual' });
+        await loadDetail(DETAIL.artifact, { keepScroll: true });
+    } catch (error) { showError('Link failed: ' + error.message); }
+}
+
+async function unlinkRow(tableFp, rowKey, txUuid) {
+    clearError();
+    try {
+        await mg({ op: 'unreconcile', tx: txUuid, artifact: DETAIL.artifact,
+                   table_fp: tableFp, row_key: rowKey });
+        await loadDetail(DETAIL.artifact, { keepScroll: true });
+    } catch (error) { showError('Unlink failed: ' + error.message); }
+}
+
+async function unexplainRow(tableFp, rowKey) {
+    clearError();
+    try {
+        await mg({ op: 'stmt.unexplain', artifact: DETAIL.artifact,
+                   table_fp: tableFp, row_key: rowKey });
+        await loadDetail(DETAIL.artifact, { keepScroll: true });
+    } catch (error) { showError('Un-explain failed: ' + error.message); }
+}
+
+// ---- Explain dialog -------------------------------------------------------
+function openExplain(tableFp, rowKey) {
+    const row = ((DETAIL && DETAIL.rows) || []).find(
+        r => r.table_fp === tableFp && r.row_key === rowKey);
+    explainTarget = { table_fp: tableFp, row_key: rowKey };
+    document.getElementById('explainRowLine').textContent =
+        (row ? [(row.date || ''), (row.desc || ''), (row.amount != null ? String(row.amount) : '')]
+             : []).filter(x => x).join(' · ');
+    document.getElementById('explainText').value =
+        (row && row.explanation && row.explanation.text) || '';
+    document.getElementById('explainModal').classList.remove('hidden');
+    document.getElementById('explainText').focus();
+}
+
+function closeExplain() {
+    document.getElementById('explainModal').classList.add('hidden');
+    explainTarget = null;
+}
+
+document.getElementById('explainCancel').addEventListener('click', closeExplain);
+document.getElementById('explainModal').addEventListener('click', function(evt) {
+    if (evt.target === this) closeExplain();  // backdrop click
+});
+document.addEventListener('keydown', function(evt) {
+    if (evt.key === 'Escape' && !document.getElementById('explainModal').classList.contains('hidden')) {
+        closeExplain();
+    }
+});
+
+document.getElementById('explainSave').addEventListener('click', async function() {
+    if (!explainTarget) return;
+    const note = document.getElementById('explainText').value.trim();
+    if (!note) return;  // an empty explanation explains nothing
+    clearError();
+    try {
+        await mg({ op: 'stmt.explain', artifact: DETAIL.artifact,
+                   table_fp: explainTarget.table_fp, row_key: explainTarget.row_key,
+                   note: note });
+        closeExplain();
+        await loadDetail(DETAIL.artifact, { keepScroll: true });
+    } catch (error) { showError('Explain failed: ' + error.message); }
+});
+
+// ---- Boot -----------------------------------------------------------------
+(async function init() {
+    const params = new URLSearchParams(window.location.search);
+    const artifact = params.get('artifact');
+    const filter = params.get('filter');
+    if (filter) setFilter(filter); else setFilter('all');
+    // Deep link ?artifact=<uuid> opens the detail view; a dangling uuid
+    // falls back to the list (the error names itself above it).
+    if (artifact) {
+        const ok = await loadDetail(artifact);
+        if (ok) return;
+    }
+    await loadList();
+})();
+</script>
+{% endblock %}
