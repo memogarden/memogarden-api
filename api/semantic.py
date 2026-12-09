@@ -61,6 +61,7 @@ from api.schemas.semantic import (
     SemanticRequest,
     SemanticResponse,
     StmtCompletenessRequest,
+    StmtMeaningRequest,
     TrackRequest,
     UnlinkRequest,
     UnreconcileRequest,
@@ -115,6 +116,7 @@ HANDLERS = {
     "unreconcile": reconcile_handlers.handle_unreconcile,
     "match.candidates": reconcile_handlers.handle_match_candidates,
     "stmt.completeness": reconcile_handlers.handle_stmt_completeness,
+    "stmt.meaning": reconcile_handlers.handle_stmt_meaning,
 }
 
 
@@ -406,6 +408,7 @@ def _validate_request(request_json: dict, op: str) -> SemanticRequest:
         "unreconcile": UnreconcileRequest,
         "match.candidates": MatchCandidatesRequest,
         "stmt.completeness": StmtCompletenessRequest,
+        "stmt.meaning": StmtMeaningRequest,
     }
 
     schema = request_schemas.get(op)

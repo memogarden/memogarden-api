@@ -26,6 +26,9 @@ Verbs:
   links anything
 - stmt.completeness: row-centric linked/unlinked rollup for one
   statement artifact (complete = zero unlinked rows)
+- stmt.meaning: set or clear one row's agent-curated `meaning` — the
+  canonical interpretation of the statement line in the source's label
+  vocabulary; match.candidates ranks with it (meaning-boost)
 """
 
 import logging
@@ -45,6 +48,7 @@ from ..schemas.semantic import (
     MatchCandidatesRequest,
     ReconcileRequest,
     StmtCompletenessRequest,
+    StmtMeaningRequest,
     UnreconcileRequest,
 )
 from .decorators import with_audit
@@ -63,6 +67,11 @@ AMOUNT_TOLERANCE = 0.011
 # and an empty description on either side scores 0.0 → low confidence,
 # not exclusion.
 LOW_CONFIDENCE_FLOOR = 0.3
+
+# A curated row meaning only claims a candidate (meaning_match: true)
+# when its Jaccard overlap with the tx description clears this floor
+# AND it drove the final score.
+MEANING_MATCH_FLOOR = 0.5
 
 # Flood guard: candidates kept per row after the sorted hard-filter
 # pool — a repetitive statement can match hundreds of transactions on
@@ -397,6 +406,14 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     candidate carries date_match (row's DD == tx's DD; unknown row date
     counts as a match) and exact_date (full date equality).
 
+    Matcher v2 meaning-boost: when the row carries a curated `meaning`
+    (written via stmt.meaning in the source's label vocabulary), the
+    meaning/tx-description Jaccard is scored alongside the raw desc
+    overlap and the candidate ranks by the better of the two
+    (score = max(desc_score, meaning_score)). `meaning_match: true`
+    marks candidates the meaning drove (meaning_score >= 0.5 and it
+    set the final score); low_confidence keys off the FINAL score.
+
     Candidates sort by low_confidence ascending (confident first),
     date_match descending, exact_date descending, score descending,
     transaction_date ascending. A row pool larger than
@@ -454,8 +471,18 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                 # ruling 2026-12-09): every hard-filter survivor stays a
                 # candidate — weak overlap just marks low confidence
                 # (an empty description on either side scores 0.0).
-                score = _desc_overlap(row.get("desc") or "",
-                                      tdata.get("description") or "")
+                desc_score = _desc_overlap(row.get("desc") or "",
+                                           tdata.get("description") or "")
+                # Matcher v2 meaning-boost: the curated meaning scores
+                # against the tx description too; the better signal wins.
+                meaning = (row.get("meaning") or "").strip()
+                meaning_score = (
+                    _desc_overlap(meaning, tdata.get("description") or "")
+                    if meaning else 0.0
+                )
+                score = max(desc_score, meaning_score)
+                meaning_match = (meaning_score >= MEANING_MATCH_FLOOR
+                                 and meaning_score >= desc_score)
                 low_confidence = score < LOW_CONFIDENCE_FLOOR
 
                 tx_day = (tx_date[8:10]
@@ -475,6 +502,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     "exact_date": exact_date,
                     "score": score,
                     "low_confidence": low_confidence,
+                    "meaning_match": meaning_match,
                 })
 
         candidates.sort(key=lambda c: (
@@ -504,6 +532,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
             "ord": row.get("ord"),
             "date": row_date,
             "desc": row.get("desc"),
+            "meaning": row.get("meaning"),
             "amount": row_amount,
             "direction": row.get("direction"),
             "candidates": candidates,
@@ -516,6 +545,7 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         "rows": rows_result,
         "linked": linked,
         "matcher": {"desc": "rank-only",
+                    "meaning": "rank-boost",
                     "hard_filters": ["period", "amount"]},
     }
 
@@ -579,4 +609,51 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
         "unlinked_rows": unlinked_rows,
         "complete": unlinked_rows == 0,
         "rows": rows_result,
+    }
+
+
+@with_audit
+def handle_stmt_meaning(request: StmtMeaningRequest, actor: str) -> dict:
+    """Handle stmt.meaning verb — set or clear one row's curated meaning.
+
+    Resolves the row through the SAME path as reconcile (artifact exists
+    and is an Artifact, tables extracted, table_fp/row_key present —
+    loud 404/400 on any dangling reference, including a hallucinated
+    row), then mutates the row inside the artifact's stored data:
+    `meaning` is set to the given string, or popped (absent =
+    uninterpreted) when None/empty. Everything else in data is
+    preserved; the write rides core.entity.update_data so the hash
+    chain refresh and version bump land as one edit. Provenance lives
+    in the audit Action this op writes — the row itself carries only
+    the interpretation.
+    """
+    artifact, tables = _load_artifact_with_tables(request.artifact)
+
+    table = _find_table(tables, request.table_fp)
+    row = _find_row(table, request.row_key) if table is not None else None
+    if table is None or row is None:
+        raise ResourceNotFound(
+            "stmt_row not found in extracted tables",
+            {"table_fp": request.table_fp, "row_key": request.row_key},
+        )
+
+    meaning = (request.meaning or "").strip() or None
+    if meaning is None:
+        row.pop("meaning", None)
+    else:
+        row["meaning"] = meaning
+
+    data = artifact.get("data") or {}
+    with get_core() as core:
+        core.entity.update_data(artifact["uuid"], data)
+        updated = core.entity.get_by_id(artifact["uuid"])
+
+    return {
+        "artifact": uid.add_core_prefix(artifact["uuid"]),
+        "table_fp": request.table_fp,
+        "row_key": request.row_key,
+        "meaning": meaning,
+        "content_version": content_version_of(
+            (updated.get("data") or {}).get("content") or ""),
+        "artifact_version": updated["version"],
     }

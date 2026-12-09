@@ -42,7 +42,8 @@ class SemanticRequest(BaseModel):
         "commit_artifact", "get_artifact_at_commit", "diff_commits",
         "fold", "get_conversation",
         # Reconciliation bundle (statement rows ↔ transactions)
-        "reconcile", "unreconcile", "match.candidates", "stmt.completeness"
+        "reconcile", "unreconcile", "match.candidates", "stmt.completeness",
+        "stmt.meaning"
     ] = Field(..., description="Operation verb")
     bypass_semantic_api: bool = Field(default=False, description="If True, skip audit logging (internal use)")
 
@@ -646,6 +647,41 @@ class StmtCompletenessRequest(SemanticRequest):
         ...,
         description="Artifact entity uuid holding the extracted tables"
     )
+
+
+class StmtMeaningRequest(SemanticRequest):
+    """Request to set or clear one extracted row's curated meaning.
+
+    Writes the agent-curated canonical interpretation (in the transaction
+    source's label vocabulary) into the row inside the artifact's
+    extracted tables; `meaning` None or empty clears the field (absent
+    means uninterpreted). Provenance lives in the audit Action this op
+    writes — the row itself carries only the interpretation.
+    """
+    op: Literal["stmt.meaning"] = "stmt.meaning"  # type: ignore[var-annotated]
+    artifact: str = Field(
+        ...,
+        description="Artifact entity uuid holding the extracted tables "
+                    "(with or without core_ prefix)"
+    )
+    table_fp: str = Field(
+        ...,
+        description="Fingerprint of the extracted table (3 base36 chars, no '^')"
+    )
+    row_key: str = Field(
+        ...,
+        description="Key of the extracted row inside that table (3 base36 chars)"
+    )
+    meaning: str | None = Field(
+        default=None,
+        description="Canonical interpretation of the row in the source's "
+                    "label vocabulary; None or empty clears it"
+    )
+
+    @field_validator("table_fp", "row_key")
+    @classmethod
+    def validate_row_ids(cls, v: str) -> str:
+        return _validate_base36_id(v) or v
 
 
 # ============================================================================
