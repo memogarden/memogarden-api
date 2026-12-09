@@ -5,10 +5,13 @@ Split, per the script's own contract:
 
 - PURE algorithm tests exercise build_edges() + assign_occurrences()
   directly — no DB plumbing — covering the pinned win-cases from the
-  live corpus patterns:
-    (a) Zero1 14.13 cross-artifact: two same-amount monthly txs both in
-        each row's ±1-month window; occurrence-aware assigns each row
-        its OWN month (the unique date-signaled candidate), while the
+  live corpus patterns (re-based 2026-12-10 onto the deployed ±7d
+  hard row-date window, dateless rows falling back to the period ±1
+  month window):
+    (a) Zero1 14.13 cross-artifact: each dated row's ±7d window holds
+        only its OWN month's tx (the neighbours the old ±1-month
+        window offered are no longer edges at all); occurrence-aware
+        assigns each row its own occurrence, while the
         naive per-row argmax (deployed sort, oldest-first tiebreak)
         provably picks the wrong month for date-less rows.
     (b) Ya Kun 12.60 pool-of-5: a monthly same-amount pool where every
@@ -90,7 +93,8 @@ def naive_argmax_pick(row, row_edges):
 
 def zero1_fixture():
     """The live Zero1 14.13 shape: two cross-artifact rows + three
-    monthly txs (Sep tx included — it sits in the Oct row's window)."""
+    monthly txs (the Sep and Nov txs sit in the Oct row's OLD ±1-month
+    window; under the ±7d rule only tx_oct is still an edge for it)."""
     rows = {}
     rid_oct, r = make_row("art_oct", "30b", "40p", "2026-10", "2026-10-07",
                           14.13, "ZERO1 PTE LTD SINGAPORE Ref No. : 74...",
@@ -143,8 +147,11 @@ class TestZero1CrossArtifact:
     def test_occurrence_aware_assigns_own_months(self):
         rows, txs = zero1_fixture()
         edges, pool = roc.build_edges(rows, txs)
-        # The Oct row's window (Sep..Nov) holds all three txs; only its
-        # own month's tx is date-signaled (±1d posting lag).
+        # Under the ±7d window the Oct row's only edge IS its own
+        # month's tx (±1d posting lag); the Sep/Nov neighbours are
+        # ~4 weeks away and no longer edges at all.
+        oct_edges = [e["tx"] for e in edges[("art_oct", "30b", "40p")]]
+        assert oct_edges == ["tx_oct"]
         oct_signals = [e["tx"] for e in edges[("art_oct", "30b", "40p")]
                        if e["near_date"] or e["exact_date"]]
         assert oct_signals == ["tx_oct"]
@@ -177,14 +184,16 @@ class TestZero1CrossArtifact:
         assert assignments[("art_nov", "h7d", "b6z")]["tx"] == "tx_nov"
 
     def test_first_pass_policy_refused_this_pool(self):
-        """Regression anchor: under the naive per-row argmax + S4 policy
-        (recount.py pass 1), both Zero1 rows are S4 (>= 2 confident
-        candidates) and were refused outright. The linker must assign
-        them instead."""
+        """Re-expectated (±7d window, 2026-12-10): under the OLD ±1-month
+        window both Zero1 rows were S4 (>= 2 confident candidates) and
+        the naive pass-1 policy refused them outright. The ±7d window
+        shrinks each dated row's pool to exactly its own month's tx,
+        so this shape is no longer S4 — the assertion pins the new
+        pool size AND that the linker still assigns both rows."""
         rows, txs = zero1_fixture()
         edges, pool = roc.build_edges(rows, txs)
         for rid in rows:
-            assert pool[rid][0] >= 2  # S4 -> first pass left these open
+            assert pool[rid][0] == 1  # own month's tx only (was >= 2)
         assignments, _, _ = roc.assign_occurrences(rows, edges, set())
         assert len(assignments) == 2
 
@@ -196,8 +205,10 @@ class TestZero1CrossArtifact:
 class TestYaKunPoolOf5:
     def test_pool_of_5_all_get_own_occurrence(self):
         rows, txs = {}, {}
-        # 5 monthly 12.60 rows; own-month tx exact or within ±3d; the
-        # neighbours sit in the ±1-month window unsignaled.
+        # 5 monthly 12.60 rows; own-month tx exact or within ±3d. Under
+        # the ±7d window (2026-12-10) the neighbouring months' txs are
+        # no longer edges at all (the old ±1-month window held them
+        # unsignaled); each pool is a singleton.
         plan = [
             ("r1", "2026-02", "2026-02-22", "tx_0222", "2026-02-22"),
             ("r2", "2026-03", "2026-03-20", "tx_0321", "2026-03-21"),
@@ -211,7 +222,7 @@ class TestYaKunPoolOf5:
                               meaning="Ya Kun Kaya Toast")
             rows[rid] = r
             txs[tid] = make_tx(tid, tdate, -12.60, "Ya Kun")[1]
-        # a gap-month row (no txs anywhere in its ±1-month window) must
+        # a gap-month row (no txs anywhere in its ±7d window) must
         # stay open
         rid_gap, r = make_row("art_yk2", "30b", "rg", "2026-09",
                               "2026-09-04", 12.60,
@@ -220,8 +231,9 @@ class TestYaKunPoolOf5:
         rows[rid_gap] = r
 
         edges, pool = roc.build_edges(rows, txs)
-        # interior rows each hold 3 confident candidates in-window...
-        assert pool[("art_yk", "30b", "r3")] == (3, 0)
+        # each dated row holds exactly its own month's tx (was 3 under
+        # the ±1-month window — re-expectated 2026-12-10)
+        assert pool[("art_yk", "30b", "r3")] == (1, 0)
         assignments, open_rows, passes = roc.assign_occurrences(
             rows, edges, set())
         assert len(assignments) == 5
@@ -379,17 +391,68 @@ class TestNeverLink:
         assignments, _, _ = roc.assign_occurrences(rows, edges, set())
         assert not assignments
 
-    def test_window_blocks_out_of_month_tx(self):
-        """Same amount, matching desc — but the tx month is 2 months
-        away: the ±1-month window excludes it."""
+    def test_window_blocks_out_of_window_tx(self):
+        """Same amount, matching desc — but beyond ±7d of the row date:
+        NO edge at all (re-expectated 2026-12-10; the old ±1-month
+        window offered +31d and +47d txs as edges)."""
         rows = {}
         rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
                           "ACME", meaning="ACME")
         rows[rid] = r
         txs = {"tx_far": make_tx("tx_far", "2026-07-01", -9.90, "ACME")[1],
-               "tx_near": make_tx("tx_near", "2026-06-01", -9.90, "ACME")[1]}
+               "tx_old_near": make_tx("tx_old_near", "2026-06-01", -9.90,
+                                      "ACME")[1],
+               "tx_8d": make_tx("tx_8d", "2026-05-09", -9.90, "ACME")[1]}
         edges, _ = roc.build_edges(rows, txs)
-        assert [e["tx"] for e in edges[rid]] == ["tx_near"]
+        assert edges[rid] == []
+
+    def test_seven_day_boundary_edges(self):
+        """±7d is the edge boundary (operator rule 2026-12-10): a +7d
+        tx and a −6d cross-month tx are edges; an +8d tx is not."""
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
+                          "ACME", meaning="ACME")
+        rows[rid] = r
+        txs = {"tx_plus7": make_tx("tx_plus7", "2026-05-08", -9.90,
+                                   "ACME")[1],
+               "tx_minus6_crossmonth": make_tx("tx_minus6_crossmonth",
+                                               "2026-04-25", -9.90,
+                                               "ACME")[1],
+               "tx_plus8": make_tx("tx_plus8", "2026-05-09", -9.90,
+                                   "ACME")[1]}
+        edges, _ = roc.build_edges(rows, txs)
+        got = sorted(e["tx"] for e in edges[rid])
+        assert got == ["tx_minus6_crossmonth", "tx_plus7"]
+        # The cross-month edge rides the row-date month ± 1 buckets.
+        plus7 = next(e for e in edges[rid] if e["tx"] == "tx_plus7")
+        assert plus7["near_date"] is False  # 4–7d band: no signal
+
+    def test_dateless_row_falls_back_to_period_window(self):
+        """No row date → the period ± 1 month window governs edge
+        construction (the ±7d rule is for dated rows): next-month and
+        prev-month same-amount txs are confident edges with no date
+        signal, so the linker never guesses."""
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-11", None, 14.13,
+                          "ZERO1 PTE LTD", meaning="Zero1")
+        rows[rid] = r
+        txs = {"tx_oct": make_tx("tx_oct", "2026-10-08", -14.13,
+                                 "Zero1")[1],
+               "tx_nov": make_tx("tx_nov", "2026-11-08", -14.13,
+                                 "Zero1")[1],
+               "tx_dec": make_tx("tx_dec", "2026-12-20", -14.13,
+                                 "Zero1")[1],
+               "tx_jan": make_tx("tx_jan", "2027-01-08", -14.13,
+                                 "Zero1")[1]}
+        edges, pool = roc.build_edges(rows, txs)
+        got = sorted(e["tx"] for e in edges[rid])
+        # Oct..Dec in the period ± 1 window; Jan out.
+        assert got == ["tx_dec", "tx_nov", "tx_oct"]
+        assert all(not e["exact_date"] and not e["near_date"]
+                   for e in edges[rid])
+        assignments, open_rows, _ = roc.assign_occurrences(rows, edges, set())
+        assert rid not in assignments
+        assert open_rows[rid]["reason"] == "no_date_signal"
 
 
 # ============================================================================

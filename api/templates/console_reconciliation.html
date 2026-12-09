@@ -395,7 +395,7 @@ function cardHtml(row, idx) {
         : '';
     const candsHtml = cands.length
         ? cands.map((c, i) => candOption(row, c, i, key)).join('')
-        : '<div class="text-xs text-gray-400 dark:text-gray-500">no candidates — the matcher found nothing in the period ± 1 month at this amount; explain or leave open</div>';
+        : '<div class="text-xs text-gray-400 dark:text-gray-500">no candidates — the matcher found nothing within ± 7 days of the row date (dateless rows: period ± 1 month) at this amount; explain or leave open</div>';
     return '<article class="recon-card bg-white dark:bg-gray-900 shadow rounded-lg p-3 border-l-4 border-amber-400" data-key="' + esc(key) + '" data-tfp="' + esc(row.table_fp) + '" data-rk="' + esc(row.row_key) + '">' +
         '<div class="flex items-baseline gap-2 flex-wrap">' +
             '<span class="text-xs text-gray-400 dark:text-gray-500 flex-shrink-0">#' + (idx + 1) + '</span>' +

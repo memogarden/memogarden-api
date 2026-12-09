@@ -2,7 +2,8 @@
 """Corpus-wide match.candidates cohort measurement (read-only, standalone).
 
 Replicates the deployed match.candidates matcher v2 (meaning-boost +
-±3d posting-lag near_date; api/handlers/reconcile.py::
+±3d posting-lag near_date + ±7d hard row-date window, dateless rows
+period±1mo; api/handlers/reconcile.py::
 handle_match_candidates) over EVERY live
 statement Artifact row in core.db, classifies each row into a cohort,
 and aggregates. One-shot: opens the DBs read-only, streams artifacts,
@@ -19,10 +20,17 @@ Cohorts (the point of the measurement):
 
 Matcher replication contract (must match the deployed handler exactly):
 
-- Hard filter (a) date: tx `transaction_date` must start with
-  "<YYYY-MM>-" for one of period-1 / period / period+1 (month-prefix
-  comparison). `classification.period` None or unparseable -> NO date
-  filter (deployed `_month_window` returns None).
+- Hard filter (a) date: when the ROW carries a parseable date (len
+  >= 10, datetime.date.fromisoformat of the 10-char prefix — deployed
+  `_parse_date`), the tx `transaction_date` must itself parse and
+  satisfy abs(tx_date - row_date) <= 7 days (DATE_WINDOW_DAYS, hard —
+  operator ruling 2026-12-10: "rows and their transactions should not
+  be more than a week apart"; dateless or malformed tx dates never
+  pass). Rows without a parseable date fall back to the period
+  window: tx date must start with "<YYYY-MM>-" for one of period-1 /
+  period / period+1 (month-prefix comparison); `classification.period`
+  None or unparseable -> NO date filter (deployed `_month_window`
+  returns None).
 - Hard filter (b) amount: abs(abs(float(tx.amount)) - float(row.amount))
   <= 0.011. row.amount None -> zero candidates (deployed never enters
   the loop); tx amount None or unparseable -> skipped.
@@ -46,7 +54,9 @@ Matcher replication contract (must match the deployed handler exactly):
   present (>= 10 chars) and their YYYY-MM-DD prefixes parse via
   datetime.date with abs(day difference) <= 3 — "some transactions
   take up to 3 days to post" (operator ruling 2026-12-09). Missing or
-  unparseable dates are never near (deployed `_near_date`).
+  unparseable dates are never near (deployed `_near_date`). The
+  remaining 4–7d band is a valid candidate with no special flag
+  (inside the ±7d hard window, ranked below near_date).
 - Sort per row: low_confidence asc, date_match desc, exact_date desc,
   near_date desc, score desc, transaction_date asc (empty string
   first) — the deployed key tuple, with the tx enumeration index
@@ -88,6 +98,9 @@ MEANING_MATCH_FLOOR = 0.5
 # Posting-lag window (near_date): a non-exact candidate whose full
 # dates sit within ±3 days of the row date is near_date True.
 POSTING_LAG_DAYS = 3
+# Hard date window (dated rows): candidates must sit within ±7 days of
+# the row date; dateless rows fall back to the period ± 1 month window.
+DATE_WINDOW_DAYS = 7
 CANDIDATE_POOL_CAP = 50
 
 DEFAULT_DATA_DIR = os.environ.get("MEMOGARDEN_DATA_DIR") or os.path.expanduser(
@@ -171,6 +184,25 @@ def month_window(period) -> list[str] | None:
     return months
 
 
+def parse_date(value):
+    """Deployed `_parse_date`: YYYY-MM-DD prefix (len >= 10) via
+    datetime.date; None when missing/short/unparseable."""
+    if not value or len(value) < 10:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def row_month_buckets(day) -> list[tuple[int, int]]:
+    """Deployed `_adjacent_months` as (year, month) keys: the day's
+    month ± 1 — the three buckets a ±7d window can possibly touch."""
+    total = day.year * 12 + day.month - 1
+    return [((total + delta) // 12, (total + delta) % 12 + 1)
+            for delta in (-1, 0, 1)]
+
+
 def desc_overlap(row_desc, tx_desc) -> float:
     """Deployed `_desc_overlap`: Jaccard token overlap, 0.0 when either
     side has no tokens."""
@@ -199,10 +231,11 @@ def load_transactions(conn: sqlite3.Connection):
                (created_at DESC): (idx, uuid, tx_date, amount_f, desc)
                amount_f is the pre-parsed float(tx.amount) or None when
                absent/unparseable (deployed skips those).
-      by_month dict {(year, month): [tx tuples]} for the period ± 1
-               window lookup — only txs whose date is startswith-able by
-               a "YYYY-MM-" prefix are bucketed (exactly the txs that
-               can pass the deployed window filter).
+      by_month dict {(year, month): [tx tuples]} for the period ± 1 /
+               row-month ± 1 window lookup — only txs whose date is
+               startswith-able by a "YYYY-MM-" prefix are bucketed
+               (exactly the txs that can pass either deployed window
+               filter's bucket scan).
     """
     full: list = []
     by_month: dict = {}
@@ -235,6 +268,10 @@ def match_row(row, window, full_txs, by_month):
     row_amount = row.get("amount")
     row_date = row.get("date")
     row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
+    # Hard date window: a parseable row date switches the row to the
+    # ± DATE_WINDOW_DAYS filter (scan = row-date month ± 1 buckets);
+    # a missing/short/unparseable one keeps the period window.
+    row_d = parse_date(row_date)
 
     candidates = []
     if row_amount is not None:
@@ -246,7 +283,11 @@ def match_row(row, window, full_txs, by_month):
         # try that gates each tx; an unparseable row amount raises for
         # EVERY tx -> empty pool. Skip the scan entirely here.
         if row_f is not None:
-            if window is None:
+            if row_d is not None:
+                scan = []
+                for key in row_month_buckets(row_d):
+                    scan.extend(by_month.get(key, ()))
+            elif window is None:
                 scan = full_txs
             else:
                 scan = []
@@ -259,7 +300,12 @@ def match_row(row, window, full_txs, by_month):
                     continue
                 if abs(abs(tx_f) - row_f) > AMOUNT_TOLERANCE:
                     continue
-                if window is not None:
+                if row_d is not None:
+                    tx_d = parse_date(tx_date)
+                    if tx_d is None or abs(
+                            (tx_d - row_d).days) > DATE_WINDOW_DAYS:
+                        continue
+                elif window is not None:
                     if not tx_date or not any(
                         tx_date.startswith(f"{m}-") for m in window
                     ):

@@ -8,18 +8,21 @@ including the stable-sort tie order (tx enumeration order).
 
 These tests run BOTH paths over a synthetic multi-month fixture:
 
-- old path: an inline reimplementation of the pre-index deployed loop
-  (entity-dict scan, exactly as api/handlers/reconcile.py read it
-  before the index — the same replication contract
-  scripts/measure_match_candidates.py documents);
+- old path: an inline reimplementation of the deployed matcher loop
+  (entity-dict scan over the full walk, exactly the replication
+  contract scripts/measure_match_candidates.py documents — updated
+  2026-12-10 to the ±7d hard row-date window, dateless rows falling
+  back to the period ± 1 month window);
 - new path: handle_match_candidates itself (index-served).
 
 and assert IDENTICAL candidate lists (uuid, score, sort order, tie
 order, truncated flag). Edge coverage: same-amount ties within and
-across months, month-boundary dates, FX-ish float amounts at the
-tolerance edge, amount-None / unparseable amounts, missing or
-malformed transaction_date values, meaning-boost rows, a >50 pool
-(flood guard), and the window-less path (artifact without a period).
+across months, month-boundary dates, ±7d window boundaries incl.
+cross-month candidates via adjacent-month buckets, FX-ish float
+amounts at the tolerance edge, amount-None / unparseable amounts,
+missing or malformed transaction_date values, meaning-boost rows, a
+>50 pool (flood guard), and the window-less path (artifact without a
+period; dated rows still filter by their row-date window).
 
 Plus the index's own contract: watermark invalidation (new tx →
 rebuild), TTL rebuild (age expiry without a watermark move), the
@@ -33,10 +36,13 @@ from pydantic import ValidationError as PydanticValidationError
 
 from api.handlers.reconcile import (
     AMOUNT_TOLERANCE,
+    DATE_WINDOW_DAYS,
     _CANDIDATE_POOL_CAP,
+    _adjacent_months,
     _desc_overlap,
     _month_window,
     _near_date,
+    _parse_date,
     _select_rows,
     handle_match_candidates,
 )
@@ -117,8 +123,11 @@ def match_fixture(core):
     """The differential fixture: multi-month txs exercising every edge.
 
     Enumeration order is pinned via created_at (_ts): the walk is
-    created_at DESC, so later n = earlier in the scan. Window for
-    period "2026-03" is 2026-02 / 2026-03 / 2026-04.
+    created_at DESC, so later n = earlier in the scan. Dateless rows
+    scan the period ± 1 buckets ("2026-02".."2026-04" for period
+    "2026-03"); dated rows scan their row-date month ± 1 (r5l at
+    2026-03-31 reaches the April bucket — lag_after 2026-04-02 is a
+    ±7d candidate).
     """
     txs = {}
     # Same-amount FULL-tie pair inside one month (same date, same
@@ -215,6 +224,11 @@ def match_fixture(core):
         _row("r6n", None, "2026-03-05", "no row amount"),
         _row("r7n", 77.77, None, "no row date"),
         _row("r8f", 66.66, "2026-03-09", ""),
+        # Dateless 500-row: under the ±7d rule (2026-12-10) this is
+        # the only row whose no-period scan still reaches the whole
+        # walk (far_month / short_date / no_date) — dated rows now
+        # filter by their row-date window even without a period.
+        _row("r9d", 500.0, None, "alpha"),
     ]
     artifact = _artifact(core, rows, period="2026-03")
     # Same rows, NO period → the window-less path (full ordered scan;
@@ -233,13 +247,14 @@ def match_fixture(core):
 # ---------------------------------------------------------------------------
 
 def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
-    """The pre-index handle_match_candidates, verbatim in spirit.
+    """The deployed matcher loop, verbatim in spirit.
 
-    Replicates the deployed loop over the FULL entity-dict walk (the
-    exact enumeration _live_transactions produced, now
-    matchers_tx_index.live_transactions) — hard filters, scoring,
-    sort key, pool cap, min_score, limit. The differential compares
-    this against the index-served handler.
+    Replicates the deployed predicates over the FULL entity-dict walk
+    (the exact enumeration _live_transactions produced, now
+    matchers_tx_index.live_transactions) — hard filters (±7d row-date
+    window for dated rows, period ± 1 month fallback for dateless
+    rows; amount), scoring, sort key, pool cap, min_score, limit. The
+    differential compares this against the index-served handler.
     """
     artifact = core.entity.get_by_id(artifact_uuid)
     data = artifact.get("data") or {}
@@ -254,6 +269,7 @@ def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
         row_amount = row.get("amount")
         row_date = row.get("date")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
+        row_d = _parse_date(row_date)
 
         candidates = []
         if row_amount is not None:
@@ -270,7 +286,12 @@ def _reference_candidates(core, artifact_uuid, limit=100, min_score=0.0):
                     continue
 
                 tx_date = tdata.get("transaction_date")
-                if window is not None:
+                if row_d is not None:
+                    tx_d = _parse_date(tx_date)
+                    if tx_d is None \
+                            or abs((tx_d - row_d).days) > DATE_WINDOW_DAYS:
+                        continue
+                elif window is not None:
                     if not tx_date or not any(
                             tx_date.startswith(f"{m}-") for m in window):
                         continue
@@ -384,8 +405,28 @@ class TestDifferentialOldVsNew:
             uid.add_core_prefix(match_fixture["txs"]["tie_second_scanned"]),
             uid.add_core_prefix(match_fixture["txs"]["tie_first_scanned"]),
         ]
-        # Meaning-boost drove r2's top candidate.
+        # ±7d hard window: r1t (row 2026-03-05) no longer sees the
+        # +15d meaning_target or the +27d next_month tx (both inside
+        # the old period window — re-expectated 2026-12-10); the −5d
+        # prev_month tx stays (4–7d band, no flag).
+        r1t_uuids = set(tie_uuids)
+        assert uid.add_core_prefix(match_fixture["txs"]["meaning_target"]) \
+            not in r1t_uuids
+        assert uid.add_core_prefix(match_fixture["txs"]["next_month"]) \
+            not in r1t_uuids
+        assert uid.add_core_prefix(match_fixture["txs"]["prev_month"]) \
+            in r1t_uuids
+        # Meaning-boost drove r2's top candidate (2026-03-20 is +2d
+        # from the row — inside the ±7d window).
         assert by_key["r2m"]["candidates"][0]["meaning_match"] is True
+        # Cross-month ±7d via adjacent-month buckets: r5l (row
+        # 2026-03-31) sees the +2d April tx as near and the +4d one as
+        # a plain candidate.
+        r5l = {c["uuid"]: c for c in by_key["r5l"]["candidates"]}
+        lag_after = r5l[uid.add_core_prefix(match_fixture["txs"]["lag_after"])]
+        assert lag_after["near_date"] is True
+        assert r5l[uid.add_core_prefix(
+            match_fixture["txs"]["lag_beyond"])]["near_date"] is False
         # Unparseable row amount -> loud empty pool, no crash.
         assert by_key["r4b"]["candidates"] == []
         # Row without amount -> no candidates at all.
@@ -417,23 +458,36 @@ class TestDifferentialOldVsNew:
 
     def test_window_less_rows_identical(self, client, auth_headers, core,
                                         match_fixture):
-        """No classification.period → full ordered scan (no date
-        filter); short_date/no_date/far_month become reachable and
-        both paths must still agree."""
+        """No classification.period → DATELESS rows scan the full
+        ordered walk (no date filter; short_date/no_date/far_month
+        reachable) while DATED rows still filter by their ±7d row-date
+        window; both paths must agree everywhere."""
         ref = _reference_candidates(core, match_fixture["artifact_noperiod"])
         got = _handler_rows(match_fixture["artifact_noperiod"])
         _assert_identical(ref, got)
 
-        # The window-less scan really reaches the txs the window path
-        # excludes — otherwise this test is vacuous.
+        # The window-less scan really reaches the txs the windowed
+        # path excludes — r9d is the dateless 500-row whose scan is
+        # still the full walk (re-pointed from r1t, whose ±7d window
+        # now hides far_month/short_date/no_date even without a
+        # period; operator rule 2026-12-10).
         by_key = {r["row_key"]: r for r in got}
-        tie_uuids = {c["uuid"] for c in by_key["r1t"]["candidates"]}
+        r9d_uuids = {c["uuid"] for c in by_key["r9d"]["candidates"]}
         assert uid.add_core_prefix(match_fixture["txs"]["far_month"]) \
-            in tie_uuids
+            in r9d_uuids
         assert uid.add_core_prefix(match_fixture["txs"]["short_date"]) \
-            in tie_uuids
+            in r9d_uuids
         assert uid.add_core_prefix(match_fixture["txs"]["no_date"]) \
-            in tie_uuids
+            in r9d_uuids
+        # Dated row without a period: the row-date window governs —
+        # r1t (2026-03-05) must NOT see the far txs.
+        r1t_uuids = {c["uuid"] for c in by_key["r1t"]["candidates"]}
+        assert uid.add_core_prefix(match_fixture["txs"]["far_month"]) \
+            not in r1t_uuids
+        assert uid.add_core_prefix(match_fixture["txs"]["short_date"]) \
+            not in r1t_uuids
+        assert uid.add_core_prefix(match_fixture["txs"]["no_date"]) \
+            not in r1t_uuids
 
     def test_single_row_selection_identical(self, client, auth_headers,
                                             core, match_fixture):
@@ -487,11 +541,13 @@ class TestIndexContract:
                                              core, match_fixture):
         reset_month_index()
         index1 = get_month_index(core)
-        # New window-month tx (as the hourly billy-importer would land):
+        # New in-window tx (as the hourly billy-importer would land):
         # the write bumps the Core change_log watermark → next call
-        # rebuilds and sees it.
+        # rebuilds and sees it. (Date moved to +5d from r1t's row date
+        # — re-expectated 2026-12-10, the ±7d window must be able to
+        # actually surface it.)
         new_uuid = _create_tx(core, {
-            "amount": 500.0, "transaction_date": "2026-03-25",
+            "amount": 500.0, "transaction_date": "2026-03-10",
             "description": "fresh import", "account": "N", "category": "C",
         }, n=200)
         index2 = get_month_index(core)
@@ -578,5 +634,6 @@ def test_reconcile_constants_unchanged():
     assert reconcile.LOW_CONFIDENCE_FLOOR == 0.3
     assert reconcile.MEANING_MATCH_FLOOR == 0.5
     assert reconcile.POSTING_LAG_DAYS == 3
+    assert reconcile.DATE_WINDOW_DAYS == 7
     assert reconcile._CANDIDATE_POOL_CAP == 50
     assert REBUILD_MAX_AGE == 1800.0

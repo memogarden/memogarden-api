@@ -3,7 +3,9 @@
 Why: match.candidates (api/handlers/reconcile.py::handle_match_candidates)
 used to reload EVERY live Transaction entity on every call — ~19k rows
 on the real store, seconds cold each time — although a row can only
-ever match inside its period ± 1 month. This module runs the deployed
+ever match inside its period ± 1 month (dateless rows) or its
+± 7-day row-date window (dated rows, whose scan is the row-date
+month ± 1 buckets). This module runs the deployed
 full scan ONCE, buckets it by "YYYY-MM" (each bucket preserving the
 scan's created_at DESC order), and hands the handler only its window
 months' lists (or the full ordered list when the artifact has no

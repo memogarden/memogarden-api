@@ -322,12 +322,14 @@ class TestMatchCandidatesVerb:
                              "description": "funds transfer",
                              "account": "Personal",
                              "category": "Transfers"},
-            # +1 month window edge (period 2026-11 → 2026-12 allowed).
+            # In the period ±1 month window but +47d from the row date —
+            # excluded by the ±7d hard window (was a candidate under the
+            # old period-only rule; re-expectated 2026-12-10).
             "next_month": {"amount": -500.0, "transaction_date": "2026-12-20",
                            "description": "funds transfer",
                            "account": "Personal",
                            "category": "Transfers"},
-            # Outside the ±1 month window — excluded.
+            # Outside the ±7d window AND the ±1 month window — excluded.
             "far_month": {"amount": -500.0, "transaction_date": "2026-05-01",
                           "description": "funds transfer",
                           "account": "Personal",
@@ -369,8 +371,9 @@ class TestMatchCandidatesVerb:
             "desc": "rank-only",
             "meaning": "rank-boost",
             "posting_lag": "3d",
+            "date_window": "row±7d (dateless: period±1mo)",
             "supersession": "row-level",
-            "hard_filters": ["period", "amount"],
+            "hard_filters": ["date_window", "amount"],
         }
         assert len(result["rows"]) == 1
 
@@ -384,36 +387,45 @@ class TestMatchCandidatesVerb:
 
         candidates = row["candidates"]
         got_uuids = {c["uuid"] for c in candidates}
-        # Hard filters exclude wrong_amount and far_month; descriptions
+        # Hard filters exclude wrong_amount (amount), far_month (far
+        # outside every window) and next_month (+47d — inside the old
+        # period window, outside the ±7d row-date window). Descriptions
         # RANK, they never gate — the zero-overlap desc_mismatch tx is
-        # now a low-confidence candidate instead of an exclusion.
+        # a low-confidence candidate instead of an exclusion.
         expected = {
             uid.add_core_prefix(uuids[name])
-            for name in ("exact", "tolerance", "next_month", "day_exact",
-                         "desc_mismatch")
+            for name in ("exact", "tolerance", "day_exact", "desc_mismatch")
         }
         assert got_uuids == expected
+        assert uid.add_core_prefix(uuids["next_month"]) not in got_uuids
 
         # Sort: low_confidence asc, date_match desc, exact_date desc,
-        # score desc, transaction_date asc — the same-day full-overlap
-        # candidate leads, the zero-overlap one trails.
+        # near_date desc, score desc, transaction_date asc — the
+        # same-day full-overlap candidate leads, then the ±3d posting
+        # lag one, then the unflagged 4–7d band, the zero-overlap one
+        # trails.
         assert [c["uuid"] for c in candidates] == [
             uid.add_core_prefix(uuids[name])
-            for name in ("day_exact", "exact", "tolerance", "next_month",
-                         "desc_mismatch")
+            for name in ("day_exact", "exact", "tolerance", "desc_mismatch")
         ]
         assert candidates[0]["date_match"] is True
         assert candidates[0]["exact_date"] is True
         assert candidates[0]["score"] == 1.0
         assert candidates[0]["low_confidence"] is False
-        for candidate in candidates[1:4]:
-            assert candidate["date_match"] is False
-            assert candidate["exact_date"] is False
-            assert candidate["low_confidence"] is False
-        assert candidates[4]["score"] == 0.0
-        assert candidates[4]["low_confidence"] is True
-        assert candidates[4]["date_match"] is True
-        assert candidates[4]["exact_date"] is True
+        # +2d: inside the posting-lag band.
+        assert candidates[1]["date_match"] is False
+        assert candidates[1]["exact_date"] is False
+        assert candidates[1]["near_date"] is True
+        assert candidates[1]["low_confidence"] is False
+        # +4d: inside the ±7d hard window, no special flag.
+        assert candidates[2]["date_match"] is False
+        assert candidates[2]["exact_date"] is False
+        assert candidates[2]["near_date"] is False
+        assert candidates[2]["low_confidence"] is False
+        assert candidates[3]["score"] == 0.0
+        assert candidates[3]["low_confidence"] is True
+        assert candidates[3]["date_match"] is True
+        assert candidates[3]["exact_date"] is True
         assert all("score" in c and "transaction_date" in c
                    and "amount" in c and "description" in c
                    and "account" in c and "category" in c
@@ -543,21 +555,29 @@ class TestMatchCandidatesVerb:
     def test_candidates_pool_truncated_at_cap(self, client, auth_headers,
                                               core):
         """A row pool beyond the 50-candidate flood cap keeps the best
-        50 by the sort order and reports truncated: true on the row."""
-        def _date_for(index):
-            # 52 distinct in-window dates: 2026-11-01..30, 2026-12-01..22.
-            if index < 30:
-                return f"2026-11-{index + 1:02d}"
-            return f"2026-12-{index - 29:02d}"
+        50 by the sort order and reports truncated: true on the row.
 
-        uuids_by_date = {}
+        Re-expectated for the ±7d row-date window (2026-12-10): the 52
+        flood txs must all sit INSIDE the row's ±7d range now (the old
+        fixture spread them across two months, which the hard window no
+        longer reaches), so they repeat the 9 distinct in-window dates.
+        """
+        def _date_for(index):
+            # 52 txs cycling 9 distinct in-window dates: the ±7d range
+            # of row 2026-11-03 is 2026-10-27..2026-11-10.
+            return f"2026-11-{1 + (index % 9):02d}"
+
         for index in range(52):
-            date = _date_for(index)
-            uuids_by_date[date] = _create_transaction(core, {
+            _create_transaction(core, {
                 "amount": -500.0,
-                "transaction_date": date,
+                "transaction_date": _date_for(index),
                 "description": "funds transfer",
             })
+        exact = _create_transaction(core, {  # the one exact-date tx
+            "amount": -500.0,
+            "transaction_date": "2026-11-03",
+            "description": "funds transfer",
+        })
         artifact = _create_entity(core, "Artifact", _artifact_data())
 
         response = client.post(
@@ -573,23 +593,17 @@ class TestMatchCandidatesVerb:
         candidates = row["candidates"]
         assert len(candidates) == 50
 
-        # Best 50 by sort order: BOTH same-DAY candidates lead (the
-        # exact 2026-11-03 match, then 2026-12-03 — date_match is
-        # day-of-month, not full date), then transaction_date
-        # ascending — the two latest dates drop.
-        assert candidates[0]["uuid"] \
-            == uid.add_core_prefix(uuids_by_date["2026-11-03"])
+        # The exact-date candidate leads the kept slice...
+        assert candidates[0]["uuid"] == uid.add_core_prefix(exact)
         assert candidates[0]["date_match"] is True
         assert candidates[0]["exact_date"] is True
-        assert candidates[1]["uuid"] \
-            == uid.add_core_prefix(uuids_by_date["2026-12-03"])
-        assert candidates[1]["date_match"] is True
-        assert candidates[1]["exact_date"] is False
-        got_dates = [c["transaction_date"] for c in candidates[2:]]
-        assert got_dates == sorted(got_dates)
-        dropped = {uid.add_core_prefix(uuids_by_date[date])
-                   for date in ("2026-12-21", "2026-12-22")}
-        assert dropped.isdisjoint({c["uuid"] for c in candidates})
+        # ...every kept candidate sits inside the ±7d window (the
+        # flood rows only ever repeat in-window dates), and the cap
+        # dropped the sort-worst 2 of the 53-tx pool.
+        kept_dates = [c["transaction_date"] for c in candidates[1:]]
+        assert all("2026-10-27" <= d <= "2026-11-10" for d in kept_dates)
+        assert all(d <= "2026-11-10" for d in kept_dates)
+        assert len({c["uuid"] for c in candidates}) == 50
 
     def test_candidates_linked_map_reflects_edges(self, client, auth_headers, core):
         uuids = self._seed_transactions(core)
@@ -940,6 +954,151 @@ class TestMatchCandidatesPostingLag:
                 c = by_uuid[uid.add_core_prefix(tx)]
                 assert c["exact_date"] is False
                 assert c["near_date"] is False, (row_key, tx)
+
+
+# ---------------------------------------------------------------------------
+# match.candidates — ±7-day hard date window (operator rule 2026-12-10)
+# ---------------------------------------------------------------------------
+
+
+class TestMatchCandidatesDateWindow:
+    """Hard ±7d row-date window (operator rule 2026-12-10: "rows and
+    their transactions should not be more than a week apart"): a dated
+    row's candidates must sit within 7 days of the row date — the old
+    period ± 1 month hard filter applies only to rows WITHOUT a usable
+    date (e.g. Cashline blanks)."""
+
+    def _run(self, client, auth_headers, artifact):
+        response = client.post(
+            "/mg",
+            json={"op": "match.candidates",
+                  "artifact": uid.add_core_prefix(artifact)},
+            headers=auth_headers)
+        assert response.status_code == 200
+        return response.get_json()["result"]
+
+    def test_seven_day_boundary_both_directions(self, client, auth_headers,
+                                                core):
+        """7d is the last day in (plain candidate, no flag), 8d is out —
+        in both lag directions, even though the ±8d dates sit inside the
+        period ± 1 month window (proves the DATE window gates, not the
+        period)."""
+        plus7 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-10",
+            "description": "funds transfer"})
+        plus8 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-11-11",
+            "description": "funds transfer"})
+        minus7 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-10-27",
+            "description": "funds transfer"})
+        minus8 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-10-26",
+            "description": "funds transfer"})
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c for c in result["rows"][0]["candidates"]}
+
+        for tx in (plus7, minus7):
+            c = by_uuid[uid.add_core_prefix(tx)]
+            assert c["exact_date"] is False
+            assert c["near_date"] is False  # 4–7d band: no special flag
+        for tx in (plus8, minus8):
+            assert uid.add_core_prefix(tx) not in by_uuid
+
+    def test_cross_month_seven_days_via_adjacent_buckets(self, client,
+                                                         auth_headers,
+                                                         core):
+        """A ±7d range crossing a month boundary: row Jan-29 sees tx
+        Feb-02 (+4d, served from the adjacent-month bucket) and Jan-22
+        (−7d), but not Feb-06 (+8d)."""
+        feb2 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-02-02",
+            "description": "funds transfer"})
+        feb6 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-02-06",
+            "description": "funds transfer"})
+        jan22 = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-01-22",
+            "description": "funds transfer"})
+        data = copy.deepcopy(_artifact_data())
+        data["classification"]["period"] = "2026-01"
+        row = data["tables"][0]["rows"][0]
+        row["date"] = "2026-01-29"
+        artifact = _create_entity(core, "Artifact", data)
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c for c in result["rows"][0]["candidates"]}
+
+        assert uid.add_core_prefix(feb2) in by_uuid
+        assert uid.add_core_prefix(jan22) in by_uuid
+        assert uid.add_core_prefix(feb6) not in by_uuid
+
+    def test_dateless_row_still_uses_period_window(self, client,
+                                                   auth_headers, core):
+        """No row date → the period ± 1 month hard filter applies: a
+        +47d next-month tx is a candidate (it would fail any ±7d
+        check), a far-month tx is not."""
+        next_month = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-12-20",
+            "description": "funds transfer"})
+        far_month = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-05-01",
+            "description": "funds transfer"})
+        data = copy.deepcopy(_artifact_data())
+        data["tables"][0]["rows"][0]["date"] = None
+        artifact = _create_entity(core, "Artifact", data)
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c for c in result["rows"][0]["candidates"]}
+
+        assert uid.add_core_prefix(next_month) in by_uuid
+        assert uid.add_core_prefix(far_month) not in by_uuid
+        # Dateless rows never carry date flags.
+        candidate = by_uuid[uid.add_core_prefix(next_month)]
+        assert candidate["exact_date"] is False
+        assert candidate["near_date"] is False
+
+    def test_unparseable_row_date_falls_back_to_period_window(
+            self, client, auth_headers, core):
+        """A row date present but unparseable ('2026/11/03') is NOT a
+        dated row — the period ± 1 month window governs, like the
+        dateless case."""
+        next_month = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-12-20",
+            "description": "funds transfer"})
+        data = copy.deepcopy(_artifact_data())
+        data["tables"][0]["rows"][0]["date"] = "2026/11/03"
+        artifact = _create_entity(core, "Artifact", data)
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c for c in result["rows"][0]["candidates"]}
+        assert uid.add_core_prefix(next_month) in by_uuid
+
+    def test_dated_row_without_period_uses_row_window(self, client,
+                                                      auth_headers, core):
+        """THE garbage fix: with no artifact period the old matcher
+        offered EVERY same-amount tx in the corpus; a dated row now
+        filters by its own ±7d window regardless of the missing
+        period."""
+        near = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-04-15",
+            "description": "funds transfer"})
+        june = _create_transaction(core, {
+            "amount": -500.0, "transaction_date": "2026-06-01",
+            "description": "funds transfer"})
+        data = copy.deepcopy(_artifact_data())
+        data["classification"]["period"] = None
+        row = data["tables"][0]["rows"][0]
+        row["date"] = "2026-04-10"
+        artifact = _create_entity(core, "Artifact", data)
+
+        result = self._run(client, auth_headers, artifact)
+        by_uuid = {c["uuid"]: c for c in result["rows"][0]["candidates"]}
+
+        assert uid.add_core_prefix(near) in by_uuid
+        assert uid.add_core_prefix(june) not in by_uuid
 
 
 # ---------------------------------------------------------------------------

@@ -20,10 +20,12 @@ Verbs:
 - reconcile: create the edge (idempotent on the (tx, row) pair)
 - unreconcile: remove the edge
 - match.candidates: read-only proposal of candidate transactions per
-  row — hard filters are the period ± 1 month window and the amount
-  tolerance; description overlap only ranks and low-confidence-flags
-  candidates, it never excludes (operator ruling 2026-12-09) — NEVER
-  links anything
+  row — hard filters are the date window (row date ± 7 days; rows
+  without a usable date fall back to the period ± 1 month window,
+  operator ruling 2026-12-10: "rows and their transactions should not
+  be more than a week apart") and the amount tolerance; description
+  overlap only ranks and low-confidence-flags candidates, it never
+  excludes (operator ruling 2026-12-09) — NEVER links anything
 - stmt.completeness: row-centric linked/unlinked rollup for one
   statement artifact (complete = every row linked or explained)
 - stmt.meaning: set or clear one row's agent-curated `meaning` — the
@@ -104,6 +106,16 @@ MEANING_MATCH_FLOOR = 0.5
 # of the row's date is flagged near_date (never for exact-date matches;
 # missing or unparseable dates are never near).
 POSTING_LAG_DAYS = 3
+
+# Hard date window (operator ruling 2026-12-10): "rows and their
+# transactions should not be more than a week apart" — when the row
+# carries a parseable date, candidates must satisfy
+# abs(tx_date − row_date) <= 7 days (a HARD filter, replacing the
+# period-month window for dated rows). Rows without a usable date keep
+# the period ± 1 month window (e.g. Cashline blanks). Inside the
+# window, 0d is exact_date, ≤3d is near_date (posting lag), and the
+# remaining 4–7d band is a plain candidate with no special flag.
+DATE_WINDOW_DAYS = 7
 
 # Flood guard: candidates kept per row after the sorted hard-filter
 # pool — a repetitive statement can match hundreds of transactions on
@@ -188,24 +200,49 @@ def _desc_overlap(row_desc: str, tx_desc: str) -> float:
     return len(row_tokens & tx_tokens) / len(row_tokens | tx_tokens)
 
 
+def _parse_date(value: str | None) -> datetime.date | None:
+    """Parse a date's YYYY-MM-DD prefix (len >= 10, datetime.date).
+
+    None when the value is missing, shorter than a full date, or
+    unparseable — the shared gate for every date-window decision (a
+    row without a parseable date falls back to the period window; a
+    tx without one can never sit inside a row's ±7d window).
+    """
+    if not value or len(value) < 10:
+        return None
+    try:
+        return datetime.date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _adjacent_months(day: datetime.date) -> list[str]:
+    """YYYY-MM keys for the day's month ± 1.
+
+    The ±7d row window can cross at most one month boundary per side,
+    so scanning the row-date month's bucket plus its two neighbours
+    covers every in-window tx (and every tx the ±7d filter can accept
+    is, by construction, inside one of these three buckets).
+    """
+    total = day.year * 12 + day.month - 1
+    return [f"{(total + delta) // 12:04d}-{(total + delta) % 12 + 1:02d}"
+            for delta in (-1, 0, 1)]
+
+
 def _near_date(row_date: str | None, tx_date: str | None,
                exact_date: bool) -> bool:
     """± POSTING_LAG_DAYS posting-lag signal for one candidate.
 
     True only when the candidate is NOT an exact-date match and BOTH
-    dates are present (len >= 10) and parse as YYYY-MM-DD prefixes:
-    abs(day difference) <= POSTING_LAG_DAYS. Exact matches, missing
-    dates and unparseable dates are never near.
+    dates parse as YYYY-MM-DD prefixes (len >= 10): abs(day difference)
+    <= POSTING_LAG_DAYS. Exact matches, missing dates and unparseable
+    dates are never near.
     """
     if exact_date:
         return False
-    if not row_date or not tx_date \
-            or len(row_date) < 10 or len(tx_date) < 10:
-        return False
-    try:
-        row_d = datetime.date.fromisoformat(row_date[:10])
-        tx_d = datetime.date.fromisoformat(tx_date[:10])
-    except (TypeError, ValueError):
+    row_d = _parse_date(row_date)
+    tx_d = _parse_date(tx_date)
+    if row_d is None or tx_d is None:
         return False
     return abs((tx_d - row_d).days) <= POSTING_LAG_DAYS
 
@@ -446,12 +483,19 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     candidates are the live Transaction entities that pass the hard
     filters — served from the process-local monthly tx index
     (api/matchers_tx_index.py: the full created_at DESC walk built once
-    per Core change_log watermark move, windowed rows scanning only
-    their period ± 1 month buckets):
+    per Core change_log watermark move; each row scans only the three
+    month buckets its window can touch):
 
-    (a) fall inside the artifact `classification.period` month ± 1
+    (a) fall inside the row's ± 7-day date window when the row carries
+        a parseable date (operator ruling 2026-12-10: "rows and their
+        transactions should not be more than a week apart" — a HARD
+        filter; the tx date must itself be parseable, so dateless or
+        malformed tx dates never pass a dated row's window; the ±7d
+        range is always inside the row-date month ± 1, so the monthly
+        index still serves it). Rows without a usable date fall back
+        to the artifact `classification.period` month ± 1 window
         (month-prefix match; skipped entirely when the artifact has no
-        period),
+        period — date-less rows keep working, e.g. Cashline blanks),
     (b) match the row's amount magnitude within ± 0.011 (tx amounts are
         signed; statement rows are magnitudes).
 
@@ -465,7 +509,8 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     (non-exact candidates whose full dates sit within ±3 days — the
     posting-lag signal: some transactions take up to 3 days to post,
     operator ruling 2026-12-09; missing or unparseable dates are never
-    near).
+    near). The remaining 4–7d band is a valid candidate with no
+    special flag.
 
     Matcher v2 meaning-boost: when the row carries a curated `meaning`
     (written via stmt.meaning in the source's label vocabulary), the
@@ -485,7 +530,8 @@ def handle_match_candidates(request: MatchCandidatesRequest,
     was scanned), and `limit` caps the response. The response also
     carries the row's existing reconciled_by target pointers so the
     caller sees current link state, plus a `matcher` descriptor naming
-    the mode. NEVER links anything.
+    the mode (its `date_window` key spells the hard window: row±7d,
+    dateless rows period±1mo). NEVER links anything.
 
     Row-level supersession: rows carrying a `superseded_by` relation
     (probed by SOURCE address — the superseded row) contribute nothing
@@ -503,24 +549,36 @@ def handle_match_candidates(request: MatchCandidatesRequest,
 
     # Monthly tx index (api/matchers_tx_index.py): ONE full created_at
     # DESC walk shared across calls (Core change_log watermark
-    # invalidation) instead of a reload-everything per call. The scan
-    # list is the window months' buckets — or the full ordered walk
-    # when there is no window. Cross-month concatenation order cannot
-    # change results: each windowed candidate's transaction_date
-    # starts with its month's "YYYY-MM-" prefix and the sort key below
-    # ends with `transaction_date or ""`, so candidates from different
-    # months never tie at that component and the stable sort never
-    # falls back to scan order across months; within a month, bucket
-    # order == the full walk restricted to that month (the deployed
-    # tie order). Window-less rows iterate the full walk verbatim.
+    # invalidation) instead of a reload-everything per call. Each row's
+    # scan list is THREE month buckets — the row-date month ± 1 for a
+    # dated row (the ±7d window can cross at most one month boundary
+    # per side, and every tx it can accept sits in one of those
+    # buckets), or the period ± 1 buckets for a dateless row — or the
+    # full ordered walk when there is no row date and no period.
+    # Cross-month concatenation order cannot change results: each
+    # bucketed candidate's transaction_date starts with its month's
+    # "YYYY-MM-" prefix and the sort key below ends with
+    # `transaction_date or ""`, so candidates from different months
+    # never tie at that component and the stable sort never falls back
+    # to scan order across months; within a month, bucket order == the
+    # full walk restricted to that month (the deployed tie order).
+    # Window-less rows iterate the full walk verbatim.
     with get_core() as core:
         month_index = get_month_index(core)
-    if window is None:
-        transactions = month_index.all_txs
-    else:
-        transactions = []
+
+    def _scan_list(row_d: datetime.date | None) -> list[dict]:
+        """The tx entries this row's window can possibly accept."""
+        if row_d is not None:
+            scan: list[dict] = []
+            for m in _adjacent_months(row_d):
+                scan.extend(month_index.by_month.get(m, []))
+            return scan
+        if window is None:
+            return month_index.all_txs
+        scan = []
         for m in window:
-            transactions.extend(month_index.by_month.get(m, []))
+            scan.extend(month_index.by_month.get(m, []))
+        return scan
 
     with get_soil() as soil:
         linked = _row_links(
@@ -542,6 +600,11 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         row_amount = row.get("amount")
         row_date = row.get("date")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
+        # Hard date window: a parseable row date switches the row to
+        # the ± DATE_WINDOW_DAYS filter (operator ruling 2026-12-10);
+        # a missing/short/unparseable one keeps the period window.
+        row_d = _parse_date(row_date)
+        transactions = _scan_list(row_d)
 
         candidates = []
         if row_amount is not None:
@@ -562,7 +625,14 @@ def handle_match_candidates(request: MatchCandidatesRequest,
                     continue
 
                 tx_date = tx.get("transaction_date")
-                if window is not None:
+                if row_d is not None:
+                    # ±7d hard window: the tx date must parse and sit
+                    # within DATE_WINDOW_DAYS of the row's date.
+                    tx_d = _parse_date(tx_date)
+                    if tx_d is None \
+                            or abs((tx_d - row_d).days) > DATE_WINDOW_DAYS:
+                        continue
+                elif window is not None:
                     if not tx_date or not any(
                             tx_date.startswith(f"{m}-") for m in window):
                         continue
@@ -651,8 +721,9 @@ def handle_match_candidates(request: MatchCandidatesRequest,
         "matcher": {"desc": "rank-only",
                     "meaning": "rank-boost",
                     "posting_lag": "3d",
+                    "date_window": "row±7d (dateless: period±1mo)",
                     "supersession": "row-level",
-                    "hard_filters": ["period", "amount"]},
+                    "hard_filters": ["date_window", "amount"]},
     }
 
 

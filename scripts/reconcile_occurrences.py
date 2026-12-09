@@ -3,8 +3,11 @@
 plan by default, agent-attributed apply via the /mg Semantic API).
 
 Replicates the deployed match.candidates hard filters exactly
-(api/handlers/reconcile.py: amount ±0.011, classification.period ±1
-month window on month prefixes, score = max(desc Jaccard, meaning
+(api/handlers/reconcile.py: amount ±0.011, date window = row date ±7
+days when the row date parses — operator ruling 2026-12-10, "rows and
+their transactions should not be more than a week apart"; dateless
+rows fall back to the classification.period ±1 month window on month
+prefixes —, score = max(desc Jaccard, meaning
 Jaccard vs tx description), low_confidence < 0.3, exact_date = full
 date equality, near_date = ±3 posting-lag days never for exact and
 never for missing/unparseable dates) — then fixes the flaw that made
@@ -33,8 +36,11 @@ THE ALGORITHM — iterated unique-assignment to fixpoint (deterministic):
   month-prefix window and are excluded de facto, reported separately).
 
   Candidate edge (row, tx): |abs(tx.amount) - row.amount| <= 0.011
-  AND tx_date month within the row period ± 1 month (deployed
-  month-prefix window) AND confident (score >= 0.3). Per edge:
+  AND tx_date within ± 7 days of the row date when the row date
+  parses (deployed hard window; a tx >7d from the row is NO edge at
+  all — dateless or malformed tx dates never pass), or for dateless
+  rows tx_date month within the row period ± 1 month (deployed
+  month-prefix fallback) AND confident (score >= 0.3). Per edge:
   exact_date, near_date (±3d, both dates parseable, never for exact),
   date_match (DD equality; missing row day counts as match).
 
@@ -141,6 +147,10 @@ from urllib.request import pathname2url
 AMOUNT_TOLERANCE = 0.011
 LOW_CONFIDENCE_FLOOR = 0.3
 POSTING_LAG_DAYS = 3
+# Hard date window for dated rows (operator ruling 2026-12-10); txs
+# further than this from the row date are not edges at all. Dateless
+# rows keep the period ± 1 month window.
+DATE_WINDOW_DAYS = 7
 
 # Corpus bounds (operator ruling: statements and txs before 2021-01
 # are out of the reconciliation program's scope).
@@ -299,6 +309,26 @@ def month_window(period: str | None) -> list[str] | None:
     return months
 
 
+def parse_date(value: str | None) -> date | None:
+    """Deployed `_parse_date`: YYYY-MM-DD prefix (len >= 10) via
+    datetime.date; None when missing/short/unparseable."""
+    if not value or len(value) < 10:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def row_month_keys(day: date) -> list[tuple[int, int]]:
+    """Deployed `_adjacent_months` as (year, month) keys (this script's
+    by_month bucket keys): the day's month ± 1 — the three buckets a
+    ±7d window can possibly touch."""
+    total = day.year * 12 + day.month - 1
+    return [((total + delta) // 12, (total + delta) % 12 + 1)
+            for delta in (-1, 0, 1)]
+
+
 def desc_overlap(row_desc: str | None, tx_desc: str | None) -> float:
     """Deployed `_desc_overlap`: Jaccard token overlap, 0.0 when either
     side has no tokens."""
@@ -364,13 +394,23 @@ def build_edges(rows: dict, txs: dict) -> tuple[dict, dict]:
             pool_stats[rid] = (0, 0)
             continue
         window = month_window(r.get("period"))
-        if window is None:
+        row_date = r.get("date")
+        # Hard date window (deployed): a parseable row date switches
+        # the row to the ± DATE_WINDOW_DAYS filter, scanned over the
+        # row-date month ± 1 buckets; a missing/short/unparseable one
+        # keeps the period ± 1 month window (or the full tx dict when
+        # there is no period at all).
+        row_d = parse_date(row_date)
+        if row_d is not None:
+            scan: list = []
+            for key in row_month_keys(row_d):
+                scan.extend(by_month.get(key, ()))
+        elif window is None:
             scan = list(txs)
         else:
             scan = []
             for m in window:
                 scan.extend(by_month.get((int(m[:4]), int(m[5:7])), ()))
-        row_date = r.get("date")
         row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
         meaning = (r.get("meaning") or "").strip()
         conf, low = [], 0
@@ -382,7 +422,12 @@ def build_edges(rows: dict, txs: dict) -> tuple[dict, dict]:
             if abs(abs(t_amount) - abs(float(row_amount))) > AMOUNT_TOLERANCE:
                 continue
             t_date = t.get("transaction_date")
-            if window is not None:
+            if row_d is not None:
+                t_d = parse_date(t_date)
+                if t_d is None or abs(
+                        (t_d - row_d).days) > DATE_WINDOW_DAYS:
+                    continue
+            elif window is not None:
                 if not t_date or not any(
                         t_date.startswith(f"{m}-") for m in window):
                     continue
