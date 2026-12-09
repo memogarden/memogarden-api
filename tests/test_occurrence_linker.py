@@ -6,8 +6,8 @@ Split, per the script's own contract:
 - PURE algorithm tests exercise build_edges() + assign_occurrences()
   directly — no DB plumbing — covering the pinned win-cases from the
   live corpus patterns (re-based 2026-12-10 onto the deployed ±7d
-  hard row-date window, dateless rows falling back to the period ±1
-  month window):
+  hard row-date window + direction hard filter, dateless rows falling
+  back to the period ±1 month window):
     (a) Zero1 14.13 cross-artifact: each dated row's ±7d window holds
         only its OWN month's tx (the neighbours the old ±1-month
         window offered are no longer edges at all); occurrence-aware
@@ -21,6 +21,8 @@ Split, per the script's own contract:
         -> exact beats near; losers re-enter and stay open.
     (d) consumed-tx exclusion.
     (e) never link low-conf / amount-alone / pre-2021.
+    (e2) direction hard filter: debit row ↔ negative tx, credit row ↔
+        positive tx; missing/unknown row direction unconstrained.
     (f) fixpoint termination + determinism.
 - DB/HTTP tests build synthetic fixture core.db/soil.db in tmp_path
   (minimal entity + system_relation schemas) and a stub /mg HTTP
@@ -57,12 +59,12 @@ _spec.loader.exec_module(roc)
 # ============================================================================
 
 def make_row(artifact, table_fp, row_key, period, date, amount,
-             desc="X", meaning=None):
+             desc="X", meaning=None, direction=None):
     rid = (artifact, table_fp, row_key)
     return rid, {
         "artifact": artifact, "table_fp": table_fp, "row_key": row_key,
         "period": period, "date": date, "amount": amount,
-        "desc": desc, "meaning": meaning,
+        "desc": desc, "meaning": meaning, "direction": direction,
         "label": None, "family": "test", "pointer":
         f"stmt_row:{artifact}#^{table_fp}:{row_key}",
     }
@@ -98,11 +100,11 @@ def zero1_fixture():
     rows = {}
     rid_oct, r = make_row("art_oct", "30b", "40p", "2026-10", "2026-10-07",
                           14.13, "ZERO1 PTE LTD SINGAPORE Ref No. : 74...",
-                          meaning="Zero1")
+                          meaning="Zero1", direction="debit")
     rows[rid_oct] = r
     rid_nov, r = make_row("art_nov", "h7d", "b6z", "2026-11", "2026-11-07",
                           14.13, "ZERO1 PTE LTD SINGAPORE Ref No. : 74...",
-                          meaning="Zero1")
+                          meaning="Zero1", direction="debit")
     rows[rid_nov] = r
     txs = {}
     for tid, d in (("tx_sep", "2026-09-08"), ("tx_oct", "2026-10-08"),
@@ -453,6 +455,73 @@ class TestNeverLink:
         assignments, open_rows, _ = roc.assign_occurrences(rows, edges, set())
         assert rid not in assignments
         assert open_rows[rid]["reason"] == "no_date_signal"
+
+
+# ============================================================================
+# (e2) direction hard filter (operator rule 2026-12-10)
+# ============================================================================
+
+class TestDirectionFilter:
+    """build_edges replicates the deployed direction hard filter
+    (operator rule 2026-12-10: "debit should match debit and credit
+    should match credit"): a 'debit' row only edges txs with amount
+    < 0, a 'credit' row only amount > 0; missing/unknown row direction
+    is unconstrained. The tx direction IS the amount sign (expenses
+    NEGATIVE, income/credits POSITIVE)."""
+
+    def test_debit_row_rejects_income_tx(self):
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
+                          "ACME", meaning="ACME", direction="debit")
+        rows[rid] = r
+        txs = {"tx_expense": make_tx("tx_expense", "2026-05-01", -9.90,
+                                     "ACME")[1],
+               "tx_income": make_tx("tx_income", "2026-05-01", 9.90,
+                                    "ACME")[1]}
+        edges, pool = roc.build_edges(rows, txs)
+        assert [e["tx"] for e in edges[rid]] == ["tx_expense"]
+        # Direction-rejected txs are hard-filtered — never even pool
+        # hits (the low-conf counter only sees txs past the hard
+        # filters, exactly like the deployed handler).
+        assert pool[rid] == (1, 0)
+
+    def test_credit_row_rejects_expense_tx(self):
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
+                          "ACME", meaning="ACME", direction="credit")
+        rows[rid] = r
+        txs = {"tx_income": make_tx("tx_income", "2026-05-01", 9.90,
+                                    "ACME")[1],
+               "tx_expense": make_tx("tx_expense", "2026-05-01", -9.90,
+                                     "ACME")[1]}
+        edges, _ = roc.build_edges(rows, txs)
+        assert [e["tx"] for e in edges[rid]] == ["tx_income"]
+
+    def test_direction_less_row_edges_both_signs(self):
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
+                          "ACME", meaning="ACME")
+        rows[rid] = r
+        txs = {"tx_expense": make_tx("tx_expense", "2026-05-01", -9.90,
+                                     "ACME")[1],
+               "tx_income": make_tx("tx_income", "2026-05-01", 9.90,
+                                    "ACME")[1]}
+        edges, _ = roc.build_edges(rows, txs)
+        assert sorted(e["tx"] for e in edges[rid]) == \
+            ["tx_expense", "tx_income"]
+
+    def test_unknown_direction_value_unconstrained(self):
+        rows = {}
+        rid, r = make_row("art", "t", "rk", "2026-05", "2026-05-01", 9.90,
+                          "ACME", meaning="ACME", direction="reversal")
+        rows[rid] = r
+        txs = {"tx_expense": make_tx("tx_expense", "2026-05-01", -9.90,
+                                     "ACME")[1],
+               "tx_income": make_tx("tx_income", "2026-05-01", 9.90,
+                                    "ACME")[1]}
+        edges, _ = roc.build_edges(rows, txs)
+        assert sorted(e["tx"] for e in edges[rid]) == \
+            ["tx_expense", "tx_income"]
 
 
 # ============================================================================

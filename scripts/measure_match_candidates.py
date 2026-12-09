@@ -3,7 +3,7 @@
 
 Replicates the deployed match.candidates matcher v2 (meaning-boost +
 ±3d posting-lag near_date + ±7d hard row-date window, dateless rows
-period±1mo; api/handlers/reconcile.py::
+period±1mo + row↔tx direction hard filter; api/handlers/reconcile.py::
 handle_match_candidates) over EVERY live
 statement Artifact row in core.db, classifies each row into a cohort,
 and aggregates. One-shot: opens the DBs read-only, streams artifacts,
@@ -34,6 +34,14 @@ Matcher replication contract (must match the deployed handler exactly):
 - Hard filter (b) amount: abs(abs(float(tx.amount)) - float(row.amount))
   <= 0.011. row.amount None -> zero candidates (deployed never enters
   the loop); tx amount None or unparseable -> skipped.
+- Hard filter (c) direction (operator ruling 2026-12-10: "debit should
+  match debit and credit should match credit"): the row's `direction`
+  vocabulary is exactly 'debit'/'credit' (set by the row extractor
+  from the source column headers) and the tx direction IS the amount
+  SIGN (expenses negative, income/credits positive). Row 'debit' ->
+  tx amount must be < 0; row 'credit' -> tx amount must be > 0; a row
+  whose direction is missing or outside the vocabulary is
+  unconstrained. A zero-amount tx matches neither direction.
 - desc_score = Jaccard token overlap of row desc vs tx description
   (empty token set on either side -> 0.0).
 - Matcher v2 meaning-boost: when the row carries a non-empty
@@ -267,6 +275,7 @@ def match_row(row, window, full_txs, by_month):
     """
     row_amount = row.get("amount")
     row_date = row.get("date")
+    row_direction = row.get("direction")
     row_day = row_date[8:10] if row_date and len(row_date) >= 10 else None
     # Hard date window: a parseable row date switches the row to the
     # ± DATE_WINDOW_DAYS filter (scan = row-date month ± 1 buckets);
@@ -299,6 +308,13 @@ def match_row(row, window, full_txs, by_month):
                 if tx_f is None:
                     continue
                 if abs(abs(tx_f) - row_f) > AMOUNT_TOLERANCE:
+                    continue
+                # Hard filter (c) direction: debit row ↔ negative tx,
+                # credit row ↔ positive tx (missing/unknown row
+                # direction: no constraint).
+                if row_direction == "debit" and tx_f >= 0:
+                    continue
+                if row_direction == "credit" and tx_f <= 0:
                     continue
                 if row_d is not None:
                     tx_d = parse_date(tx_date)
