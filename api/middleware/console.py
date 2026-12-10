@@ -121,6 +121,15 @@ def console_providers():
     return render_template("console_providers.html")
 
 
+@console_bp.route("/console/enrollments", methods=["GET"])
+def console_enrollments():
+    """App enrollment review screen (RFC-018 §8): pending requests,
+    approve/reject. The review card sits next to Providers — enrolled
+    apps BECOME providers (push transport), so their governance lives
+    alongside the rows they mint."""
+    return render_template("console_enrollments.html")
+
+
 @console_bp.route("/console/occurrences", methods=["GET"])
 def console_occurrences():
     """Occurrence review screen (RFC-015 §4.1)."""

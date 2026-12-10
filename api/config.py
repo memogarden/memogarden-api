@@ -118,6 +118,24 @@ class APISettings(Settings):
             "max_content_length", 33_554_432
         )  # 32 MiB
 
+        # App enrollment (RFC-018): the public intake's abuse posture is
+        # queue hygiene — a bounded pending TTL, a bounded approved-unclaimed
+        # (claim) TTL, a depth-bounded pending queue, and a per-source-IP
+        # intake rate limit. Overflow fails closed (429), expired rows go
+        # terminal ('expired') via the startup sweep + lazy checks.
+        self.enrollment_pending_ttl_minutes = api_config.get(
+            "enrollment_pending_ttl_minutes", 60
+        )
+        self.enrollment_claim_ttl_minutes = api_config.get(
+            "enrollment_claim_ttl_minutes", 60
+        )
+        self.enrollment_max_pending = api_config.get(
+            "enrollment_max_pending", 10
+        )
+        self.enrollment_rate_limit_per_hour = api_config.get(
+            "enrollment_rate_limit_per_hour", 20
+        )
+
         # JWT configuration (from [security] section for RFC 004 compliance)
         security_config = self._config.get("security", {})
         self.jwt_secret_key = security_config.get(
