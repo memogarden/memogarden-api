@@ -42,7 +42,10 @@ THE ALGORITHM — deterministic single pass, unique-subset rule:
   the row date must parse (a same-day constraint is meaningless
   without a row date -> skipped_dateless) and row direction must be
   'debit' or 'credit' (an unconstrained direction is too risky for
-  subset-sum -> skipped_no_direction).
+  subset-sum -> skipped_no_direction). The --direction CLI flag
+  additionally restricts the scan to rows of ONE direction; rows of
+  the other direction are counted (skipped_direction_filter), not
+  scanned.
 
   Per row (iterated in (period desc, artifact, table_fp, row_key)
   order — the same ordering the apply path uses; newest first):
@@ -131,7 +134,8 @@ the dry plan.
 Usage:
   python3 scripts/reconcile_split_charges.py [--data-dir DIR]
           [--dry | --apply] [--lag-days INT] [--max-parts INT]
-          [--json-out PATH] [--journal PATH]
+          [--direction {debit,credit}] [--json-out PATH]
+          [--journal PATH]
 """
 
 from __future__ import annotations
@@ -290,9 +294,16 @@ def _plan_order_key(period: str | None, artifact: str, table_fp: str,
 # ============================================================================
 
 def find_split_charges(rows: dict, txs: dict, lag_days: int = 0,
-                       max_parts: int = 3) -> tuple[dict, dict]:
+                       max_parts: int = 3,
+                       direction: str | None = None) -> tuple[dict, dict]:
     """Subset-sum assignment over same-day unconsumed pools. Pure —
     no DB, no network.
+
+    direction: optional CLI direction filter (--direction debit|credit);
+          when set, only rows of THAT direction are scanned — rows of
+          the other direction go to open_rows with reason
+          skipped_direction_filter (counted, never scanned). None
+          (default) = both directions, the historical behavior.
 
     rows: {row_id: row dict} shaped exactly like load_corpus() returns
           (keys artifact, label, period, table_fp, row_key, date, desc,
@@ -327,10 +338,16 @@ def find_split_charges(rows: dict, txs: dict, lag_days: int = 0,
             open_rows[rid] = {"reason": "skipped_dateless", "pool": None,
                               "n_subsets": 0}
             continue
-        direction = row.get("direction")
-        if direction not in (DIRECTION_DEBIT, DIRECTION_CREDIT):
+        row_direction = row.get("direction")
+        if row_direction not in (DIRECTION_DEBIT, DIRECTION_CREDIT):
             # Unconstrained direction is too risky for subset-sum.
             open_rows[rid] = {"reason": "skipped_no_direction",
+                              "pool": None, "n_subsets": 0}
+            continue
+        if direction is not None and row_direction != direction:
+            # --direction CLI filter: rows of the OTHER direction are
+            # eligible but not scanned — counted, never guessed at.
+            open_rows[rid] = {"reason": "skipped_direction_filter",
                               "pool": None, "n_subsets": 0}
             continue
         row_cents = abs(_cents(row["amount"]))
@@ -347,9 +364,9 @@ def find_split_charges(rows: dict, txs: dict, lag_days: int = 0,
             # Direction hard filter (deployed, ruling 2026-12-10):
             # debit row <-> negative tx, credit row <-> positive tx
             # (tx direction IS the amount sign).
-            if direction == DIRECTION_DEBIT and t_amount >= 0:
+            if row_direction == DIRECTION_DEBIT and t_amount >= 0:
                 continue
-            if direction == DIRECTION_CREDIT and t_amount <= 0:
+            if row_direction == DIRECTION_CREDIT and t_amount <= 0:
                 continue
             t_d = parse_date(t.get("transaction_date"))
             if t_d is None:
@@ -395,7 +412,7 @@ def find_split_charges(rows: dict, txs: dict, lag_days: int = 0,
                 "period": row.get("period"),
                 "row_date": row["date"],
                 "row_amount": row["amount"],
-                "direction": direction,
+                "direction": row_direction,
                 "txs": tx_ids,
                 "tx_amounts": tx_amounts,
                 "tx_dates": tx_dates,
@@ -610,7 +627,8 @@ def cmd_dry(args, stats, rows, txs, assignments, open_rows) -> None:
     reason_counts = Counter(o["reason"] for o in open_rows.values())
     skips = (reason_counts.get("skipped_dateless", 0)
              + reason_counts.get("skipped_no_direction", 0)
-             + reason_counts.get("skipped_pool_too_big", 0))
+             + reason_counts.get("skipped_pool_too_big", 0)
+             + reason_counts.get("skipped_direction_filter", 0))
     contention = cross_row_contentions(assignments)
 
     def plan_sorted(rids):
@@ -625,7 +643,8 @@ def cmd_dry(args, stats, rows, txs, assignments, open_rows) -> None:
     print(f"elapsed   : {stats['elapsed_s']:.2f}s")
     print(f"params    : --lag-days {args.lag_days} "
           f"(0 = same calendar day, cap {POSTING_LAG_DAYS}) | "
-          f"--max-parts {args.max_parts}")
+          f"--max-parts {args.max_parts} | "
+          f"--direction {args.direction or 'both'}")
     print()
     print("-- corpus --")
     print(f"  statement artifacts scanned      : {stats['artifacts_scanned']}"
@@ -640,7 +659,9 @@ def cmd_dry(args, stats, rows, txs, assignments, open_rows) -> None:
     print(f"  split-charge skips               :"
           f" dateless {reason_counts.get('skipped_dateless', 0)}"
           f" | no-direction {reason_counts.get('skipped_no_direction', 0)}"
-          f" | pool-too-big {reason_counts.get('skipped_pool_too_big', 0)}")
+          f" | pool-too-big {reason_counts.get('skipped_pool_too_big', 0)}"
+          f" | direction-filter "
+          f"{reason_counts.get('skipped_direction_filter', 0)}")
     print(f"  ELIGIBLE ROWS (subset-sum scan)  : {total - skips}")
     print(f"  txs live                         : {stats['txs_live']}"
           f"  (consumed by reconciled_by: {stats['txs_consumed']},"
@@ -695,6 +716,7 @@ def cmd_dry(args, stats, rows, txs, assignments, open_rows) -> None:
                 "elapsed_s": round(stats["elapsed_s"], 3),
                 "lag_days": args.lag_days,
                 "max_parts": args.max_parts,
+                "direction": args.direction,
                 "algorithm": "unique subset-sum over same-day "
                              "unconsumed tx pools",
             },
@@ -1005,7 +1027,8 @@ def compute_plan(args) -> dict:
         os.path.join(args.data_dir, "core.db"),
         os.path.join(args.data_dir, "soil.db"))
     assignments, open_rows = find_split_charges(
-        rows, txs, lag_days=args.lag_days, max_parts=args.max_parts)
+        rows, txs, lag_days=args.lag_days, max_parts=args.max_parts,
+        direction=args.direction)
     stats["elapsed_s"] = time.perf_counter() - t0
     return {"rows": rows, "txs": txs, "snapshot": snapshot,
             "stats": stats, "assignments": assignments,
@@ -1029,6 +1052,11 @@ def main(argv: list | None = None) -> None:
                          "posting-lag ruling)" % POSTING_LAG_DAYS)
     ap.add_argument("--max-parts", type=int, default=3,
                     help="largest subset size to enumerate (>= 2)")
+    ap.add_argument("--direction",
+                    choices=(DIRECTION_DEBIT, DIRECTION_CREDIT),
+                    default=None,
+                    help="only scan rows of this direction "
+                         "(default: both)")
     ap.add_argument("--json-out", default=None,
                     help="dump the full dry plan as JSON")
     ap.add_argument("--journal",

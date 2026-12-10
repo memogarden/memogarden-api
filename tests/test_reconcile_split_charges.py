@@ -27,8 +27,10 @@ Split, per the script's own contract:
     (g) max-parts: a sum needing 4 parts stays open at max-parts=3.
     (h) deterministic output ordering (repeated calls, equal plans).
     plus: pool cap (40 -> scans, 41 -> skipped_pool_too_big), lone
-    exact singleton is no_subset (a 1:1 match is not a split), and
-    cross-row contention reporting.
+    exact singleton is no_subset (a 1:1 match is not a split),
+    cross-row contention reporting, and the --direction CLI filter
+    (rows of the other direction -> skipped_direction_filter;
+    default None scans both directions).
 - DB/HTTP tests build synthetic fixture core.db/soil.db in tmp_path
   (minimal entity + system_relation schemas) and a stub /mg HTTP
   server, mirroring test_occurrence_linker.py's DB/HTTP suite:
@@ -214,6 +216,54 @@ class TestDirectionFilter:
             assignments, open_rows = rsc.find_split_charges(rows, txs)
             assert rid not in assignments, direction
             assert open_rows[rid]["reason"] == "skipped_no_direction"
+
+
+# ============================================================================
+# --direction CLI filter (skipped_direction_filter)
+# ============================================================================
+
+class TestCLIDirectionFilter:
+    """The --direction flag restricts the SCAN to rows of one
+    direction; rows of the other direction stay in open_rows with
+    reason skipped_direction_filter (counted, never scanned)."""
+
+    def two_direction_fixture(self):
+        """One debit split row and one credit split row, each on its
+        OWN day so their pools stay independent."""
+        rows = {}
+        rid_d, r_d = make_row("art_d", "t", "rd", "2026-10", "2026-10-16",
+                              3.60, "DEBIT SPLIT", direction="debit")
+        rows[rid_d] = r_d
+        rid_c, r_c = make_row("art_c", "t", "rc", "2026-10", "2026-10-23",
+                              3.60, "CREDIT SPLIT", direction="credit")
+        rows[rid_c] = r_c
+        txs = dict([make_tx("tx_dd1", "2026-10-16", -1.80),
+                    make_tx("tx_dd2", "2026-10-16", -1.80),
+                    make_tx("tx_cc1", "2026-10-23", 1.80),
+                    make_tx("tx_cc2", "2026-10-23", 1.80)])
+        return rid_d, rid_c, rows, txs
+
+    def test_direction_debit_leaves_credit_rows_open(self):
+        rid_d, rid_c, rows, txs = self.two_direction_fixture()
+        assignments, open_rows = rsc.find_split_charges(rows, txs,
+                                                        direction="debit")
+        assert assignments[rid_d]["txs"] == ["tx_dd1", "tx_dd2"]
+        assert rid_c not in assignments
+        assert open_rows[rid_c]["reason"] == "skipped_direction_filter"
+        # and the mirror: --direction credit keeps only the credit row
+        assignments, open_rows = rsc.find_split_charges(rows, txs,
+                                                        direction="credit")
+        assert assignments[rid_c]["txs"] == ["tx_cc1", "tx_cc2"]
+        assert rid_d not in assignments
+        assert open_rows[rid_d]["reason"] == "skipped_direction_filter"
+
+    def test_default_none_assigns_both(self):
+        rid_d, rid_c, rows, txs = self.two_direction_fixture()
+        assignments, open_rows = rsc.find_split_charges(rows, txs)
+        assert set(assignments) == {rid_d, rid_c}
+        assert assignments[rid_d]["txs"] == ["tx_dd1", "tx_dd2"]
+        assert assignments[rid_c]["txs"] == ["tx_cc1", "tx_cc2"]
+        assert not open_rows
 
 
 # ============================================================================
@@ -584,7 +634,7 @@ def load_with(core_p, soil_p):
 
 def make_args(data_dir, **kw):
     base = {"data_dir": str(data_dir), "json_out": None,
-            "lag_days": 0, "max_parts": 3}
+            "lag_days": 0, "max_parts": 3, "direction": None}
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -939,6 +989,7 @@ class TestDryReport:
         out = capsys.readouterr().out
         assert "== split-charge reconciliation linker — DRY PLAN ==" in out
         assert "--lag-days 0" in out and "--max-parts 3" in out
+        assert "--direction both" in out
         assert "ELIGIBLE ROWS (subset-sum scan)  : 1" in out
         assert "split-charge 2026-10-16" in out
 
