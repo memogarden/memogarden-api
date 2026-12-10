@@ -52,6 +52,7 @@ from system.exceptions import (
     ResourceNotFound,
     LockConflictError,
     PermissionDenied,
+    ServiceUnavailable,
 )
 
 
@@ -69,15 +70,28 @@ def _current_actor_type() -> str | None:
 # Audit Decorator (Session 6)
 # ============================================================================
 
-def _write_audit_with_retry(write: Callable[[object], None]) -> None:
+def _write_audit_with_retry(write: Callable[[object], None],
+                            phase: str | None = None) -> None:
     """One audit write with bounded retry on SQLITE_BUSY (system#15).
 
     Under concurrent writer bursts the single WAL write lock can stay
     contested past busy_timeout, and a lost audit write would 500 a user
     request whose actual operation was fine. 3 attempts with linear
     backoff; each attempt runs `write(soil)` inside its own soil context
-    (commit on exit, so a multi-write attempt stays atomic). A final
-    failure re-raises.
+    (commit on exit, so a multi-write attempt stays atomic).
+
+    On final exhaustion the raw `sqlite3.OperationalError: database is
+    locked` is NOT re-raised (it surfaced as a transient deterministic
+    500 — api#109, 2026-12-09 meaning pass); it raises
+    ServiceUnavailable (503 + Retry-After — the canonical
+    transient-contention status; 409 would claim a conflict where
+    nothing is in conflict) chained via `raise ... from`. `phase`
+    selects an honest per-call-site message:
+    - "action": the start-Action write failed, so the operation NEVER
+      ran — the client may simply retry.
+    - "action_result": the handler's own writes committed, only the
+      success audit was lost — the success response is lost; retry of
+      an idempotent verb is safe.
     """
     last = None
     for attempt in range(1, 4):
@@ -90,7 +104,16 @@ def _write_audit_with_retry(write: Callable[[object], None]) -> None:
                 raise
             last = e
             time.sleep(0.4 * attempt)
-    raise last
+    if phase == "action":
+        msg = ("soil audit write contended; operation was NOT executed — "
+               "retry the request")
+    elif phase == "action_result":
+        msg = ("soil audit write contended after the operation committed — "
+               "the success response was lost; retry is safe (idempotent "
+               "verbs)")
+    else:
+        msg = "soil audit write contended; retry the request"
+    raise ServiceUnavailable(msg) from last
 
 
 def with_audit(handler_func):
@@ -162,8 +185,10 @@ def with_audit(handler_func):
         )
 
         # Separate context for Action (immediate commit so other agents see
-        # "in progress"); retried on lock contention (system#15)
-        _write_audit_with_retry(lambda soil: soil.create_fact(action_item))
+        # "in progress"); retried on lock contention (system#15) — on final
+        # exhaustion ServiceUnavailable 503s BEFORE the handler runs (api#109)
+        _write_audit_with_retry(lambda soil: soil.create_fact(action_item),
+                                phase="action")
 
         try:
             # Call the actual handler
@@ -188,7 +213,9 @@ def with_audit(handler_func):
             )
 
             # ActionResult and relation in one transaction; retried on lock
-            # contention (system#15)
+            # contention (system#15) — on final exhaustion ServiceUnavailable
+            # 503s AFTER the handler committed (api#109: the operation is
+            # done, only the success response is lost)
             def _success_audit(soil):
                 soil.create_fact(actionresult_item)
 
@@ -209,7 +236,7 @@ def with_audit(handler_func):
                 soil.create_relation(relation)
                 # Commits on context exit
 
-            _write_audit_with_retry(_success_audit)
+            _write_audit_with_retry(_success_audit, phase="action_result")
 
             return result
 
