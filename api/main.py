@@ -165,6 +165,14 @@ def create_app(test_config=None):
 
             cleanup_orphaned_runs()
 
+            # App enrollment hygiene (RFC-018 §10): pending requests past
+            # their TTL and approved-unclaimed past the claim TTL expire
+            # at startup — decision records, never orphaned live keys
+            # (unclaimed approvals revoke their minted key here).
+            from .enrollments import expire_stale_enrollments
+
+            expire_stale_enrollments()
+
     # Register error handlers
     _register_error_handlers(app)
 
@@ -413,6 +421,15 @@ def _register_blueprints(app):
 
     # Register API blueprints
     app.register_blueprint(api_v1_bp)
+
+    # App enrollment endpoints (RFC-018): registered DIRECTLY, not nested
+    # under api_v1_bp — its blueprint-level before_request authenticates
+    # all of /api/v1/*, and the flow's intake/status/claim must be
+    # reachable by an app with no credential yet. Review verbs
+    # self-gate with _authenticate_jwt() at handler top.
+    from .v1.enrollments import enrollments_bp
+
+    app.register_blueprint(enrollments_bp)
 
     # Auth API endpoints (JSON responses, top-level routes)
     app.register_blueprint(auth_api.auth_bp)
