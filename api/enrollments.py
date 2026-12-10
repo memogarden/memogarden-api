@@ -20,11 +20,15 @@ stored. It is DERIVED: HMAC(server secret, key id + claim-token hash), a
 pure function the claim verb recomputes once from the stored hash. This
 reconciles "approval atomically mints" with the single-show discipline
 (plaintext exists only in the claim response; at rest there is only
-bcrypt). A leaked claim token pre-claim is the standing risk either way —
-it redeems once, then status='claimed' locks the row. Unclaimed approvals
-expire as decision records: the sweep and the lazy claim-path expiry
-revoke the minted key row alongside flipping the enrollment to 'expired'
-(RFC-018 §6 step 5 / §10: never a live key nobody picked up).
+bcrypt). The claim NULLs the stored claim-token hash, so post-claim the
+key is unreconstructable even with the server secret — the derivation
+window is exactly approve→claim, bounded by the claim TTL and the
+sweep's revoke. A leaked claim token pre-claim is the standing risk
+either way — it redeems once, then status='claimed' locks the row.
+Unclaimed approvals expire as decision records: the sweep and the lazy
+claim-path expiry revoke the minted key row alongside flipping the
+enrollment to 'expired' (RFC-018 §6 step 5 / §10: never a live key
+nobody picked up).
 
 Audit posture (RFC-008 audit-after-state): the operator-attributed Action
 fact is written AFTER the core txn commits — a crash between them loses
@@ -775,8 +779,13 @@ def claim_enrollment(enrollment_id: str, claim_token: str) -> dict:
     approved_set = _parse_json(row["approved"])
     with get_core() as core, core.write_txn():
         cursor = core._conn.execute(
-            "UPDATE enrollments SET status = 'claimed', updated_at = ? "
-            "WHERE id = ? AND status = 'approved'",
+            # claim_token_hash NULLed with the flip: post-claim, the derived
+            # key must be UNRECONSTRUCTABLE even given the server secret —
+            # otherwise jwt_secret + the stored hash would re-derive every
+            # enrolled key forever. The claim window (bounded by the claim
+            # TTL + revocation) remains the only exposure.
+            "UPDATE enrollments SET status = 'claimed', claim_token_hash = NULL, "
+            "updated_at = ? WHERE id = ? AND status = 'approved'",
             (now, enrollment_id),
         )
         if cursor.rowcount == 0:

@@ -94,7 +94,10 @@ curl -s -X POST https://host.example/api/v1/enrollments/<id>/reject \
 - **Single-show key**: plaintext key material exists only in the claim
   response; at rest only bcrypt hashes. The minted key is derived
   (HMAC over the claim-token hash + server secret), so approval can mint
-  atomically while the plaintext exists nowhere.
+  atomically while the plaintext exists nowhere — and the claim NULLs the
+  stored claim-token hash, so post-claim the key is unreconstructable
+  even given the server secret (the derivation window is exactly
+  approve→claim, bounded by the claim TTL and the sweep's revoke).
 - **Claim token**: minted at intake, hashed at rest (bcrypt), redeemable
   once; `claimed` locks the row.
 - **Nothing but approval creates authority** — RFC-010 INV-1's carve-out

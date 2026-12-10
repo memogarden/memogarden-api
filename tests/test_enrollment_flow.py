@@ -453,6 +453,21 @@ class TestFullArc:
         poll = client.get(f"/api/v1/enrollments/{enrollment_id}").get_json()
         assert poll["status"] == "claimed"
 
+        # post-claim the stored hash is gone: the derived key is
+        # unreconstructable even given the server secret (parent review —
+        # the derivation window must close at claim)
+        from system.core import _create_connection as _cc
+
+        conn = _cc()
+        try:
+            hash_row = conn.execute(
+                "SELECT claim_token_hash FROM enrollments WHERE id = ?",
+                (enrollment_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert hash_row["claim_token_hash"] is None
+
         # the claimed key pushes — enrolled authority is indistinguishable
         # from hand-registered authority in enforcement
         push = client.post(
