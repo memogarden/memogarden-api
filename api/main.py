@@ -20,6 +20,7 @@ from system.exceptions import (
     MemoGardenError,
     PermissionDenied,
     ResourceNotFound,
+    ServiceUnavailable,
     ValidationError,
 )
 from .config import _get_default_verb
@@ -268,6 +269,28 @@ def _register_error_handlers(app):
         if error.details:
             response["error"]["details"] = error.details
         return jsonify(response), 403
+
+    @app.errorhandler(ServiceUnavailable)
+    def handle_service_unavailable(error):
+        """Handle ServiceUnavailable as 503 + Retry-After (api#109).
+
+        Transient soil write-lock contention (e.g. the @with_audit
+        audit-fact write exhausting its bounded retry on
+        `database is locked` during concurrent importer/drain bundles)
+        is NOT a conflict — 409 would claim something is in conflict
+        when nothing is — so it maps to 503, the canonical
+        transient-contention status, with Retry-After telling
+        idempotent-verb clients to retry after a short backoff.
+        """
+        response = {
+            "error": {
+                "type": "ServiceUnavailable",
+                "message": error.message
+            }
+        }
+        if error.details:
+            response["error"]["details"] = error.details
+        return jsonify(response), 503, {"Retry-After": "2"}
 
     @app.errorhandler(MemoGardenError)
     def handle_memo_garden_error(error):
