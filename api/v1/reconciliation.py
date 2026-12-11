@@ -28,6 +28,7 @@ actions — this blueprint is reads only.
 
 import json
 import logging
+import re
 from contextlib import contextmanager
 
 from flask import Blueprint, g, jsonify, request
@@ -84,6 +85,21 @@ def _int_arg(name: str, default: int, cap: int) -> int:
     return max(0, min(value, cap))
 
 
+def _short_row_ref(addr: str) -> str:
+    """Console shortRowRef() mirror for one stmt_row address.
+
+    Mirrors api/templates/console_reconciliation.html shortRowRef()
+    exactly: the `^<table_fp>:<row_key>` fragment plus the last 6 chars
+    of the row's artifact uuid (core_ prefix stripped first, like the
+    JS) — e.g. 'a7k:m3p · …4f2e01'. Unparseable addresses pass through
+    (the JS returns the input or '?').
+    """
+    m = re.match(r"^stmt_row:([^#]+)#\^(.+)$", addr or "")
+    if not m:
+        return addr or "?"
+    return m.group(2) + " · …" + m.group(1).removeprefix("core_")[-6:]
+
+
 @contextmanager
 def _core_conn():
     """An open core connection (single-read convenience)."""
@@ -96,7 +112,9 @@ def _statement_row_edges():
 
     Returns (links, explained, superseded):
     - links: {artifact_plain: {row_target: [edge dicts]}} — each edge
-      dict carries `source` (tx uuid) and `metadata` (match_method...);
+      dict carries `source` (tx uuid, or a stmt_row address for row↔row
+      edges — operator ruling 2026-12-11) and `metadata`
+      (match_method...);
     - explained: {artifact_plain: {row_target: note_uuid}};
     - superseded: {artifact_plain: {row_addr: superseding_addr}} —
       `superseded_by` edges are keyed by their SOURCE (the superseded
@@ -270,7 +288,13 @@ def reconciliation_detail(uuid: str):
     - `links`: [{tx, description, transaction_date, match_method, note}]
       from the reconciled_by edges (match_method is the candidate/manual
       badge; note is the free-text the linker recorded on the edge, when
-      present),
+      present). Row↔row edges (operator ruling 2026-12-11) carry a
+      stmt_row SOURCE instead of a tx: `tx`/`counterpart_row` ride the
+      source address verbatim (the console's unlink posts it back as the
+      unreconcile `tx`), `description` renders "↔ statement row
+      <shortRowRef()>", `transaction_date` is None — the address is a
+      content address, NOT an entity, so it is excluded from the batch
+      entity-resolution set,
     - `explanation`: {note, text} from the explained_by edge's Note
       entity, when present,
     - `state`: 'linked' | 'explained' | 'open' | 'superseded' (linked
@@ -303,9 +327,16 @@ def reconciliation_detail(uuid: str):
     superseded_by_source = superseded_by_artifact.get(artifact_plain, {})
 
     # Batch-resolve every edge endpoint (tx entities + Note entities —
-    # both core entities) in one query.
+    # both core entities) in one query. Row↔row sources (stmt_row
+    # addresses, operator ruling 2026-12-11) are content addresses, not
+    # entities — excluded here, enriched inline below.
     endpoint_plain = sorted(
-        {uid.strip_prefix(edge["source"]) for edges in links_by_target.values() for edge in edges}
+        {
+            uid.strip_prefix(edge["source"])
+            for edges in links_by_target.values()
+            for edge in edges
+            if not edge["source"].startswith("stmt_row:")
+        }
         | {uid.strip_prefix(src) for src in explained_by_target.values()}
     )
     entities: dict[str, dict] = {}
@@ -325,7 +356,26 @@ def reconciliation_detail(uuid: str):
             target = _stmt_row_target(artifact_plain, table_fp, row.get("row_key"))
             links = []
             for edge in links_by_target.get(target, []):
-                tx_plain = uid.strip_prefix(edge["source"])
+                source_ref = edge["source"]
+                if source_ref.startswith("stmt_row:"):
+                    # Row↔row edge (operator ruling 2026-12-11): the
+                    # counterpart is a row, not an entity — no entity
+                    # fields; the console renders the address through
+                    # the shortRowRef() mirror, and its unlink button
+                    # posts `tx` (the address) straight back to
+                    # unreconcile, which accepts row sources verbatim.
+                    links.append(
+                        {
+                            "tx": source_ref,
+                            "counterpart_row": source_ref,
+                            "description": f"↔ statement row {_short_row_ref(source_ref)}",
+                            "transaction_date": None,
+                            "match_method": (edge["metadata"].get("match_method") or "manual"),
+                            "note": edge["metadata"].get("note"),
+                        }
+                    )
+                    continue
+                tx_plain = uid.strip_prefix(source_ref)
                 tx_data = entities.get(tx_plain, {})
                 links.append(
                     {
