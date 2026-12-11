@@ -531,11 +531,19 @@ class ReconcileRequest(SemanticRequest):
     `stmt_row:<artifact uuid>#^<table_fp>:<row_key>` (stmt_row).
     Idempotent — re-reconciling the same (tx, row) pair returns the
     existing relation with created: False.
+
+    Row↔row (operator ruling 2026-12-11): transfer rails have no
+    Transaction entities — `tx` also accepts a statement-row source
+    address in the grammar above; the row then reconciles to its
+    COUNTERPART row (the sibling account statement's extracted row).
     """
     op: Literal["reconcile"] = "reconcile"  # type: ignore[var-annotated]
     tx: str = Field(
         ...,
-        description="Transaction entity uuid (with or without core_ prefix)"
+        description="Transaction entity uuid (with or without core_ "
+                    "prefix), or a statement-row source address "
+                    "stmt_row:<artifact uuid>#^<table_fp>:<row_key> "
+                    "for row↔row reconciliation"
     )
     artifact: str = Field(
         ...,
@@ -567,11 +575,18 @@ class ReconcileRequest(SemanticRequest):
 
 
 class UnreconcileRequest(SemanticRequest):
-    """Request to remove the reconciled_by edge for one statement row."""
+    """Request to remove the reconciled_by edge for one statement row.
+
+    `tx` mirrors ReconcileRequest: a Transaction uuid — or, for row↔row
+    edges (operator ruling 2026-12-11), the stmt_row source address the
+    edge rides from (used verbatim).
+    """
     op: Literal["unreconcile"] = "unreconcile"  # type: ignore[var-annotated]
     tx: str = Field(
         ...,
-        description="Transaction entity uuid the edge points from"
+        description="Transaction entity uuid the edge points from, or "
+                    "the statement-row source address "
+                    "stmt_row:<artifact uuid>#^<table_fp>:<row_key>"
     )
     artifact: str = Field(
         ...,

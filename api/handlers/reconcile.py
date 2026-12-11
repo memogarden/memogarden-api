@@ -16,6 +16,14 @@ versions the human/agent saw when deciding (content_version,
 artifact_version, tx_version) plus match_method and actor, so a later
 re-extraction (new content_version) can be detected as stale evidence.
 
+Row↔row (operator ruling 2026-12-11): transfer rails have no
+Transaction entities — a row reconciles to its COUNTERPART row (the
+sibling account statement's extracted row). Those edges ride
+BIDIRECTIONALLY, one edge per direction per pair: source AND target
+are both stmt_row addresses (source_type = target_type = 'stmt_row'),
+so each direction is its own idempotent (source, kind, target)
+triple and carries both sides' version pins in metadata.
+
 Verbs:
 - reconcile: create the edge (idempotent on the (tx, row) pair)
 - unreconcile: remove the edge
@@ -44,6 +52,7 @@ Verbs:
 
 import datetime
 import logging
+import re
 
 from system.core import get_core
 from system.exceptions import ResourceNotFound, ValidationError
@@ -86,6 +95,16 @@ EXPLAIN_KIND = "explained_by"
 # supersession is at ROW level, and the feature is live the moment such
 # relations exist in the registry (absent kind = no superseded rows).
 SUPERSEDED_BY_KIND = "superseded_by"
+
+# Row↔row reconcile source grammar (operator ruling 2026-12-11): the
+# counterpart row's stmt_row address rides the SAME pointer grammar the
+# tx path uses as target — `stmt_row:<artifact uuid>#^<table_fp>:<row_key>`
+# with a PLAIN 36-char artifact uuid (the address is a content address,
+# not a prefixed entity ref). Matched strictly; anything else is a loud
+# 400 (a malformed source must fail, not silently look like a tx uuid).
+ROW_SOURCE_RE = re.compile(
+    r"^stmt_row:([0-9a-f-]{36})#\^([0-9a-z]+):([0-9a-z]+)$"
+)
 
 # Amount tolerance: statement rows are display-rounded ("500.00"),
 # entities carry full precision — 1 cent of drift is the same row.
@@ -191,6 +210,46 @@ def _load_artifact_with_tables(artifact_ref: str) -> tuple[dict, list]:
             {"uuid": uid.add_core_prefix(artifact["uuid"])},
         )
     return artifact, tables
+
+
+def _resolve_stmt_row_endpoint(core, artifact_plain: str, error_ref: str,
+                               table_fp: str, row_key: str) -> tuple:
+    """Resolve one statement-row endpoint inside an OPEN Core session.
+
+    The row↔row branch's shared loud path (operator ruling 2026-12-11):
+    the SAME failures as the tx branch's target side — not an Artifact
+    → 404 "Entity 'X' is not an Artifact"; no tables → 400 "artifact
+    has no extracted tables (unextracted)"; missing table_fp/row_key →
+    404 "stmt_row not found in extracted tables". Runs in the CALLER's
+    session so both endpoints of the edge read one Core snapshot
+    (`_load_artifact_with_tables` would open its own). `error_ref` is
+    what the not-an-Artifact message names — the caller's verbatim
+    reference (row address for the source side, artifact ref for the
+    target side). Returns (artifact entity, data, artifact_version,
+    content_version).
+    """
+    artifact = core.entity.get_by_id(artifact_plain)
+    if artifact.get("type") != "Artifact":
+        raise ResourceNotFound(
+            f"Entity '{error_ref}' is not an Artifact",
+            {"uuid": error_ref, "type": artifact.get("type")},
+        )
+    data = artifact.get("data") or {}
+    tables = data.get("tables")
+    if not tables:
+        raise ValidationError(
+            "artifact has no extracted tables (unextracted)",
+            {"uuid": uid.add_core_prefix(artifact["uuid"])},
+        )
+    table = _find_table(tables, table_fp)
+    row = _find_row(table, row_key) if table is not None else None
+    if table is None or row is None:
+        raise ResourceNotFound(
+            "stmt_row not found in extracted tables",
+            {"table_fp": table_fp, "row_key": row_key},
+        )
+    return (artifact, data, artifact["version"],
+            content_version_of(data.get("content") or ""))
 
 
 def _month_window(period: str | None) -> list[str] | None:
@@ -353,20 +412,142 @@ def _superseded_rows(soil, artifact_plain: str) -> dict[str, str]:
 # Verb Handlers
 # ============================================================================
 
+def _reconcile_row_row(request: ReconcileRequest, actor: str) -> dict:
+    """row↔row reconcile — link one statement row to its COUNTERPART row.
+
+    Operator ruling 2026-12-11: transfer rails have no Transaction
+    entities — the row reconciles to its counterpart row (the sibling
+    account statement's extracted row). `request.tx` carries the SOURCE
+    row's stmt_row address (ROW_SOURCE_RE grammar, loud 400 when
+    malformed); `request.artifact`/`table_fp`/`row_key` address the
+    TARGET row exactly like the tx path.
+
+    Both rows resolve through Core in ONE session with the SAME loud
+    failures as the target side (not an Artifact → 404 "Entity 'X' is
+    not an Artifact"; no tables → 400 "artifact has no extracted tables
+    (unextracted)"; missing table_fp/row_key → 404 "stmt_row not found
+    in extracted tables" — a reconcile against a hallucinated row must
+    fail). A self-link (source address == target address) is a loud 400.
+
+    metadata pins BOTH sides' versions: content_version /
+    artifact_version of the SOURCE artifact and
+    counterpart_content_version / counterpart_artifact_version of the
+    TARGET artifact — either side's re-extraction (new content_version)
+    stales the evidence, plus match_method, actor and note when present.
+
+    The edge rides BIDIRECTIONALLY by convention (operator ruling
+    2026-12-11): one edge per direction per pair, so the counterpart
+    direction is a separate reconcile call whose (source, kind, target)
+    triple is idempotent independently.
+    """
+    match = ROW_SOURCE_RE.match(request.tx)
+    if not match:
+        raise ValidationError(
+            "malformed stmt_row source address",
+            {"tx": request.tx,
+             "grammar": "stmt_row:<artifact uuid>#^<table_fp>:<row_key>"},
+        )
+    source_artifact_plain, source_table_fp, source_row_key = match.groups()
+
+    # --- Core reads (one session; closes before any Soil write) ---
+    with get_core() as core:
+        source_artifact, source_data, source_version, source_cv = \
+            _resolve_stmt_row_endpoint(
+                core, source_artifact_plain, request.tx,
+                source_table_fp, source_row_key)
+        target_artifact_plain = uid.strip_prefix(request.artifact)
+        _target_artifact, target_data, target_version, target_cv = \
+            _resolve_stmt_row_endpoint(
+                core, target_artifact_plain, request.artifact,
+                request.table_fp, request.row_key)
+
+    source_addr = request.tx  # grammar-validated: already canonical
+    target_addr = _stmt_row_target(
+        target_artifact_plain, request.table_fp, request.row_key)
+    if source_addr == target_addr:
+        raise ValidationError(
+            "a statement row cannot reconcile to itself",
+            {"source": source_addr, "target": target_addr},
+        )
+
+    metadata = {
+        "content_version": source_cv,
+        "artifact_version": source_version,
+        "counterpart_content_version": target_cv,
+        "counterpart_artifact_version": target_version,
+        "match_method": request.match_method,
+        "actor": actor,
+    }
+    if request.note:
+        metadata["note"] = request.note
+
+    # --- Soil write (own context; commits on exit) ---
+    with get_soil() as soil:
+        existing = [
+            rel for rel in soil.get_relations(source=source_addr,
+                                              kind=RECONCILE_KIND)
+            if rel.target == target_addr
+        ]
+        if existing:
+            relation_uuid = existing[0].uuid
+            created = False
+        else:
+            relation_uuid = soil.create_relation(SystemRelation(
+                uuid=generate_soil_uuid(),
+                kind=RECONCILE_KIND,
+                source=source_addr,
+                source_type="stmt_row",
+                target=target_addr,
+                target_type="stmt_row",
+                created_at=current_day(),
+                metadata=metadata,
+            ))
+            created = True
+
+    # Console reads' candidates cache: eager invalidation for BOTH
+    # artifacts (the tx branch's hygiene, extended to the pair).
+    invalidate_candidates(source_artifact_plain)
+    invalidate_candidates(target_artifact_plain)
+
+    return {
+        "relation": relation_uuid,
+        "created": created,
+        "source": source_addr,
+        "source_type": "stmt_row",
+        "target": target_addr,
+        "target_type": "stmt_row",
+        "content_version": source_cv,
+        "artifact_version": source_version,
+        "counterpart_content_version": target_cv,
+        "counterpart_artifact_version": target_version,
+        "tx_version": None,
+        "match_method": request.match_method,
+    }
+
+
 @with_audit
 def handle_reconcile(request: ReconcileRequest, actor: str) -> dict:
     """Handle reconcile verb — link one statement row to a Transaction.
 
-    Resolves both endpoints through Core (loud 404/400 on any dangling
-    reference — including a row_key absent from the extracted tables:
-    the dangle is by design, a reconcile against a hallucinated row
-    must fail), then writes the `reconciled_by` edge in its own Soil
+    Row↔row (operator ruling 2026-12-11): transfer rails have no
+    Transaction entities — when `tx` carries a stmt_row source address,
+    the row reconciles to its COUNTERPART row via _reconcile_row_row
+    (same edge kind, stmt_row source, both sides' version pins); the tx
+    path below is unchanged (regression surface).
+
+    Tx path: resolves both endpoints through Core (loud 404/400 on any
+    dangling reference — including a row_key absent from the extracted
+    tables: the dangle is by design, a reconcile against a hallucinated
+    row must fail), then writes the `reconciled_by` edge in its own Soil
     context after the Core session has closed (split-store pattern).
 
     Idempotent: re-reconciling an existing (tx, row) pair returns the
     existing relation uuid with created: False instead of duplicating
     (the UNIQUE(kind, source, target) constraint backs this up).
     """
+    if request.tx.startswith("stmt_row:"):
+        return _reconcile_row_row(request, actor)
+
     tx_plain = uid.strip_prefix(request.tx)
     artifact_plain = uid.strip_prefix(request.artifact)
 
@@ -467,32 +648,46 @@ def handle_unreconcile(request: UnreconcileRequest, actor: str) -> dict:
     Looks the edge up by its (kind, source, target) triple; 404 when
     absent. There is no Soil delete helper yet, so the removal is a raw
     DELETE over the soil connection (committed on context exit).
+
+    Row↔row sources (operator ruling 2026-12-11) ride verbatim — a
+    stmt_row source address is a content address, not a prefixed entity
+    ref, so no strip_prefix; the lookup triple is unchanged. The cache
+    drop covers BOTH artifacts (the write path's hygiene, mirrored).
     """
-    tx_plain = uid.strip_prefix(request.tx)
+    if request.tx.startswith("stmt_row:"):
+        source_ref = request.tx
+        cache_plains = [
+            request.tx.split("#", 1)[0][len("stmt_row:"):],
+            uid.strip_prefix(request.artifact),
+        ]
+    else:
+        source_ref = uid.strip_prefix(request.tx)
+        cache_plains = [uid.strip_prefix(request.artifact)]
     artifact_plain = uid.strip_prefix(request.artifact)
     target = _stmt_row_target(artifact_plain, request.table_fp,
                               request.row_key)
 
     with get_soil() as soil:
         existing = [
-            rel for rel in soil.get_relations(source=tx_plain,
+            rel for rel in soil.get_relations(source=source_ref,
                                               kind=RECONCILE_KIND)
             if rel.target == target
         ]
         if not existing:
             raise ResourceNotFound(
                 "reconciled_by relation not found",
-                {"source": tx_plain, "target": target},
+                {"source": source_ref, "target": target},
             )
         relation_uuid = existing[0].uuid
         soil._get_connection().execute(
             "DELETE FROM system_relation WHERE kind = ? AND source = ? "
             "AND target = ?",
-            (RECONCILE_KIND, tx_plain, target),
+            (RECONCILE_KIND, source_ref, target),
         )
         soil._get_connection().commit()
 
-    invalidate_candidates(artifact_plain)
+    for plain in cache_plains:
+        invalidate_candidates(plain)
     return {"deleted": True, "relation": relation_uuid}
 
 
@@ -820,8 +1015,13 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
         for row in table.get("rows") or []:
             target = _stmt_row_target(
                 artifact_plain, table.get("table_fp"), row.get("row_key"))
-            link_uuids = [
-                uid.add_core_prefix(src)
+            # Row↔row sources (operator ruling 2026-12-11) ride verbatim
+            # — stmt_row addresses are content addresses, not entities,
+            # so they never take the core_ prefix; entity (tx) sources
+            # keep it.
+            link_refs = [
+                src if src.startswith("stmt_row:")
+                else uid.add_core_prefix(src)
                 for src in links_by_target.get(target, [])
             ]
             is_explained = target in explained_targets
@@ -830,7 +1030,7 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
             if is_superseded:
                 superseded_rows += 1
             else:
-                if link_uuids:
+                if link_refs:
                     linked_rows += 1
                 if is_explained:
                     explained_rows += 1
@@ -842,7 +1042,7 @@ def handle_stmt_completeness(request: StmtCompletenessRequest,
                 "desc": row.get("desc"),
                 "amount": row.get("amount"),
                 "direction": row.get("direction"),
-                "links": link_uuids,
+                "links": link_refs,
                 "explained": is_explained,
             }
             if is_superseded:
