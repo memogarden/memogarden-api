@@ -78,6 +78,11 @@ api_v1_bp.register_blueprint(chains_bp)
 from .events import calendar_events_bp  # noqa: E402 (blueprint wiring)
 api_v1_bp.register_blueprint(calendar_events_bp)
 
+# Register notification lifecycle actions (withdrawal: the attention
+# object's terminal state — schemas/types/entities/notification.schema.json)
+from .notifications import notifications_bp  # noqa: E402 (blueprint wiring)
+api_v1_bp.register_blueprint(notifications_bp)
+
 # Register reconciliation console reads (statement coverage + row link
 # state; the writes stay on the /mg reconciliation verbs)
 from .reconciliation import reconciliation_bp  # noqa: E402 (blueprint wiring)
