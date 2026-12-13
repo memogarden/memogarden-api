@@ -34,10 +34,10 @@ CAPABILITY_ROUTES = {
     # enrolled client_app's capability-scoped key may call.
     "mg_api": frozenset({"semantic.semantic_api"}),   # POST /mg (RFC-005 verb dispatcher)
     "sse": frozenset({"events.events_stream"}),       # GET /mg/events (SSE stream)
-    # spec §7.3 drain endpoint is phase 3; the capability name exists so
-    # apps can request it (§10.2) — until the endpoint lands, a key with
-    # only app_drain is 403 everywhere (fail-closed).
-    "app_drain": frozenset(),
+    # spec §7.3 drain endpoint (phase 3): POST /mg/drain — the /mg path
+    # family hosts all three client-app data-plane capabilities
+    # (mg_api → POST /mg, sse → GET /mg/events, app_drain → POST /mg/drain).
+    "app_drain": frozenset({"semantic.drain"}),
 }
 
 CAPABILITY_DESCRIPTIONS = {
@@ -63,8 +63,10 @@ CAPABILITY_DESCRIPTIONS = {
         "key's scope grants."
     ),
     "app_drain": (
-        "Reserved for the client-platform drain endpoint (spec §7.3, "
-        "phase 3). No endpoints mapped yet — fail-closed."
+        "May drain the app's local store into Core (POST /mg/drain, "
+        "client-platform spec §7.3). One-way local→Core batches keyed "
+        "on the app's internal uuids; cannot read facts, entities, "
+        "keys, or provider config."
     ),
 }
 
