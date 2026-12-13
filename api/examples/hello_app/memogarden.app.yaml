@@ -1,0 +1,12 @@
+slug: hello
+name: Hello MemoGarden
+version: 1.0.0
+description: Minimal example webapp served by the MemoGarden platform surface (client-platform spec §3.1 phase 1)
+modes: [webapp]
+grants:
+  request:
+    grants: []
+    capabilities: [mg_api, sse]
+store: false
+entry:
+  webapp: dist/
