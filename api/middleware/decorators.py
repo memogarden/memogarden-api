@@ -11,6 +11,7 @@ and can be composed together for multiple constraints.
 
 import logging
 from functools import wraps
+from types import SimpleNamespace
 
 import jwt
 from flask import g, request
@@ -149,6 +150,38 @@ def _authenticate_request():
     # BFF session cookie lane (client-platform spec §11.4): platform
     # surface only. On the legacy listener the cookie is never consulted —
     # CLI/api-key/Bearer behavior is byte-identical to pre-platform builds.
+    if _authenticate_web_session() is not None:
+        return  # Authentication succeeded
+
+    # No authentication provided
+    logger.warning("Unauthenticated request to protected endpoint")
+    raise AuthenticationError(
+        "Authentication required",
+        {"code": "missing_auth"}
+    )
+
+
+def _authenticate_web_session():
+    """BFF-cookie authentication lane (client-platform spec §11.4):
+    validate the mg_app_session cookie, enforce CSRF on unsafe methods,
+    resolve the session user, and set the flask.g identity — the same
+    behavior and g.* assignments as when this lane lived inline in
+    _authenticate_request (extracted verbatim, phase 2).
+
+    Returns:
+        dict: The validated session claims, when the lane applies (a
+        session cookie is present AND the request is on the platform
+        surface) and validates.
+
+        None: When the lane does not apply (no session cookie, or the
+        request is off the platform surface) — the caller falls through
+        to its own no-credential handling.
+
+    Raises:
+        AuthenticationError: A present-but-invalid session (expired,
+            malformed, or the session user no longer exists), or a CSRF
+            failure on an unsafe method.
+    """
     # Lazy imports: decorators.py is imported early (events.py imports it)
     # and the platform modules pull more of the package; importing inside
     # the branch keeps module-load order unaffected.
@@ -209,41 +242,62 @@ def _authenticate_request():
             g._mg_session_renew = (mint_session_renewal(claims), claims["csrf"])
 
         logger.debug(f"Web session authentication successful for user {g.username}")
-        return  # Authentication succeeded
+        return claims  # lane applied and validated
 
-    # No authentication provided
-    logger.warning("Unauthenticated request to protected endpoint")
-    raise AuthenticationError(
-        "Authentication required",
-        {"code": "missing_auth"}
-    )
+    return None  # lane does not apply
 
 
 def _authenticate_jwt():
     """
-    JWT-only authentication for sensitive operations.
+    Operator authentication for sensitive operations — the operator
+    credential in ANY format (client-platform spec §10.3/§10.6): a
+    password-derived Bearer JWT (the v1 format) or, on the platform
+    surface only, the BFF web session cookie (RFC-019 §3.4: a password-
+    minted session is an operator credential). API keys are never
+    accepted here.
 
-    Similar to _authenticate_request() but only accepts JWT tokens,
-    not API keys. Used for endpoints that manage API keys themselves,
-    to prevent API keys from creating or revoking other API keys.
+    Phase 2 makes exactly the enrollment review verbs cookie-reachable on
+    the platform surface (the /auth/enrollments twin); phase 6 will
+    consolidate this widening when the console re-homes off the legacy
+    lane.
 
     Stores authenticated user information in flask.g:
     - g.user_id: User ID (UUID)
     - g.username: Username
     - g.is_admin: Admin status
-    - g.auth_method: "jwt"
+    - g.auth_method: "jwt" (Bearer lane) or "web_session" (cookie lane)
     - g.actor / g.actor_type: RFC-010 attribution (username / "operator")
 
     Returns:
-        TokenPayload: The validated JWT token payload
+        TokenPayload: The validated JWT token payload (Bearer lane), or a
+        types.SimpleNamespace(sub=..., username=..., is_admin=...) built
+        from the cookie lane's flask.g values (the only attributes any
+        caller reads; payload.exp is read only inside token.py itself).
 
     Raises:
-        AuthenticationError: If no valid JWT token provided
+        AuthenticationError: If no valid operator credential provided. A
+            PRESENT-but-invalid Bearer header fails as itself (no cookie
+            fallback — a presented credential fails as its own format).
     """
     auth_header = request.headers.get("Authorization")
 
     # Check for missing header
     if auth_header is None:
+        # Operator credential widening (client-platform spec §10.3): no
+        # Bearer presented — on the platform surface a BFF session cookie
+        # is also an operator credential. Off the platform surface the
+        # cookie is never consulted (legacy lane sealing, spec §11.4).
+        from .platform import is_platform_request
+        from .web_session import SESSION_COOKIE
+
+        cookie_token = request.cookies.get(SESSION_COOKIE)
+        if cookie_token and is_platform_request():
+            _authenticate_web_session()
+            return SimpleNamespace(
+                sub=g.user_id,
+                username=g.username,
+                is_admin=g.is_admin,
+            )
         raise AuthenticationError(
             "Missing authorization header",
             {"expected": "Authorization: Bearer <token>"}

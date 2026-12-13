@@ -59,7 +59,7 @@ from system.exceptions import (
     ResourceNotFound,
     ValidationError,
 )
-from utils import hash_chain, isodatetime, secret
+from utils import hash_chain, isodatetime, secret, uid
 from utils.scope import resolve_scope_ref
 
 from .config import settings
@@ -82,6 +82,10 @@ _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 ENROLLABLE_CAPABILITIES = frozenset({"provider_push", "artifact_write"})
 # Push provider row's declared entity-lane vocabulary (registry's).
 ENROLLABLE_PROVIDER_CAPABILITIES = frozenset({"upsert_entities", "retire_entities"})
+# Client-app capability vocabulary (client-platform spec §10.2): what the
+# client_app class asks for. Mint-time class-consistency is defense in
+# depth — the Pydantic Literals pin the union vocabulary.
+CLIENT_APP_CAPABILITIES = frozenset({"mg_api", "sse", "app_drain"})
 
 _COLUMNS = (
     "id, provider_name, display_name, device_fingerprint, status, requested, "
@@ -220,6 +224,11 @@ def _review_manifest(row) -> dict:
         "device_fingerprint": row["device_fingerprint"],
         "source_ip": row["source_ip"],
         "requested": _parse_json(row["requested"]),
+        # Enrollment class discriminator (client-platform spec §10.5):
+        # the review card renders it; legacy rows read back as provider.
+        "target_class": _parse_json(row["requested"]).get(
+            "target_class", "provider_node"
+        ),
         "decided_at": row["decided_at"],
         "decided_by": row["decided_by"],
         "api_key_id": row["api_key_id"],
@@ -296,20 +305,50 @@ def create_enrollment(payload: EnrollRequest, source_ip: str | None) -> dict:
         )
 
     wants = payload.wants
-    unknown_caps = set(wants.capabilities) - ENROLLABLE_CAPABILITIES
-    unknown_pcaps = set(wants.provider_capabilities) - ENROLLABLE_PROVIDER_CAPABILITIES
-    if unknown_caps or unknown_pcaps:
-        raise ValidationError(
-            "unknown capabilities requested",
-            {
-                "capabilities": sorted(unknown_caps),
-                "provider_capabilities": sorted(unknown_pcaps),
-                "allowed": sorted(ENROLLABLE_CAPABILITIES),
-                "allowed_provider_capabilities": sorted(
-                    ENROLLABLE_PROVIDER_CAPABILITIES
-                ),
-            },
+    if payload.target_class == "client_app":
+        # client_app class consistency (client-platform spec §10.2): the
+        # vocabulary is the client-app set, at least one capability is
+        # required (client-app keys are capability-scoped, never
+        # unrestricted), and the provider entity-lane vocabulary does not
+        # apply — a client_app mints an Agent, not a providers row.
+        unknown_caps = set(wants.capabilities) - CLIENT_APP_CAPABILITIES
+        if unknown_caps:
+            raise ValidationError(
+                "unknown capabilities requested",
+                {
+                    "capabilities": sorted(unknown_caps),
+                    "allowed": sorted(CLIENT_APP_CAPABILITIES),
+                },
+            )
+        if not wants.capabilities:
+            raise ValidationError(
+                "client_app enrollment must request at least one capability — "
+                "client-app keys are capability-scoped",
+                {"target_class": "client_app"},
+            )
+        if wants.provider_capabilities:
+            raise ValidationError(
+                "provider_capabilities apply only to provider_node enrollments",
+                {"target_class": "client_app"},
+            )
+    else:
+        # provider_node (the default class): the existing check, unchanged.
+        unknown_caps = set(wants.capabilities) - ENROLLABLE_CAPABILITIES
+        unknown_pcaps = (
+            set(wants.provider_capabilities) - ENROLLABLE_PROVIDER_CAPABILITIES
         )
+        if unknown_caps or unknown_pcaps:
+            raise ValidationError(
+                "unknown capabilities requested",
+                {
+                    "capabilities": sorted(unknown_caps),
+                    "provider_capabilities": sorted(unknown_pcaps),
+                    "allowed": sorted(ENROLLABLE_CAPABILITIES),
+                    "allowed_provider_capabilities": sorted(
+                        ENROLLABLE_PROVIDER_CAPABILITIES
+                    ),
+                },
+            )
 
     now = _now()
     pending_depth = _pending_depth()
@@ -339,6 +378,11 @@ def create_enrollment(payload: EnrollRequest, source_ip: str | None) -> dict:
                     "capabilities": list(wants.capabilities),
                     "provider_capabilities": list(wants.provider_capabilities),
                     "scope_grants": list(wants.scope_grants),
+                    # Enrollment class (client-platform spec §10.5) rides in
+                    # the requested JSON — no schema change; legacy rows
+                    # without the key read back as "provider_node" via
+                    # .get("target_class", "provider_node").
+                    "target_class": payload.target_class,
                 }),
                 expires_at,
                 hash_api_key(claim_token),
@@ -492,21 +536,24 @@ def approve_enrollment(
     # the audit line. Attribution: the approving operator (g.username set
     # by the route's JWT auth) — the request → decision → credential chain
     # in one Action fact (RFC-010 INV-2).
-    _record_identity_action(
-        "enrollment_approve",
-        {
-            "resource": "enrollment",
-            "enrollment_id": enrollment_id,
-            "provider_name": approved_set.get("provider_name"),
-            "api_key_id": minted["api_key_id"],
-            "capabilities": approved_set.get("capabilities", []),
-            "provider_capabilities": approved_set.get(
-                "provider_capabilities", []
-            ),
-            "scope_grants": approved_set.get("scope_grants", []),
-            "requested": _parse_json(minted["requested"]),
-        },
-    )
+    action_details = {
+        "resource": "enrollment",
+        "enrollment_id": enrollment_id,
+        "provider_name": approved_set.get("provider_name"),
+        "api_key_id": minted["api_key_id"],
+        "capabilities": approved_set.get("capabilities", []),
+        "provider_capabilities": approved_set.get(
+            "provider_capabilities", []
+        ),
+        "scope_grants": approved_set.get("scope_grants", []),
+        "requested": _parse_json(minted["requested"]),
+    }
+    # client_app mints (client-platform spec §10.5): record the Agent
+    # identity the approval created/reused. provider_node details are
+    # unchanged.
+    if approved_set.get("target_class") == "client_app":
+        action_details["agent_id"] = approved_set.get("agent_entity_id")
+    _record_identity_action("enrollment_approve", action_details)
     logger.info(
         "Enrollment approved: %s (provider=%s, key=%s) by %s",
         enrollment_id,
@@ -517,14 +564,59 @@ def approve_enrollment(
     return _review_manifest(minted)
 
 
+def _resolve_or_mint_app_agent(conn, row, decided_by: str, mint_name: str,
+                               now: str) -> str:
+    """The client_app identity leg (client-platform spec §10.5 mint):
+    idempotently resolve the Agent entity for app ``mint_name`` —
+    ``data.app_id`` is the lookup key (json_extract; thin storage, no new
+    unique index — the query IS the mechanism). Found → reuse the uuid
+    untouched (the Agent and its grants persist across re-enrollments);
+    not found → mint (check-then-insert; single sync worker makes TOCTOU
+    moot — same accepted posture as create_agent's label check, RFC-010
+    OQ1). INSERT shape replicates create_agent's (core_-prefixed uuid,
+    hash-chained entity row)."""
+    existing = conn.execute(
+        "SELECT uuid FROM entity "
+        "WHERE type = 'Agent' AND json_extract(data, '$.app_id') = ?",
+        (mint_name,),
+    ).fetchone()
+    if existing:
+        return existing["uuid"]
+
+    agent_data = {
+        "label": row["display_name"] or mint_name,
+        "owner": decided_by,
+        "description": f"client-app enrollment {row['id']} ({mint_name})",
+        "app_id": mint_name,
+    }
+    agent_id = uid.add_core_prefix(secret.generate_uuid())
+    entity_hash = hash_chain.compute_entity_hash(
+        entity_type="Agent", created_at=now, updated_at=now, previous_hash=None,
+    )
+    conn.execute(
+        """INSERT INTO entity (uuid, type, hash, version,
+               created_at, updated_at, data)
+           VALUES (?, 'Agent', ?, 1, ?, ?, ?)""",
+        (agent_id, entity_hash, now, now, json.dumps(agent_data)),
+    )
+    return agent_id
+
+
 def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
                    now: str) -> None:
     """The mint half of approval, inside the caller's write_txn: resolve
     the approved set, then INSERT providers + ApiKey entity + api_keys and
     flip the enrollment row to 'approved'. Any raise rolls the whole mint
-    back and the row stays pending."""
+    back and the row stays pending.
+
+    Class discriminator (client-platform spec §10.2/§10.5): provider_node
+    rows mint the providers row + key exactly as RFC-018 landed;
+    client_app rows mint Agent (idempotent, agent = the app) +
+    capability-scoped api key bound to it — apps are clients, not
+    provider nodes, so the providers INSERT is skipped."""
 
     requested = _parse_json(row["requested"])
+    target_class = requested.get("target_class", "provider_node")
     key_caps = (approved.capabilities if approved is not None
                 and approved.capabilities is not None
                 else requested.get("capabilities", []))
@@ -548,6 +640,52 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
             f"provider name '{mint_name}' must match ^[a-z][a-z0-9_-]{{0,63}}$",
             {"provider_name": mint_name},
         )
+
+    # Mint-time class consistency (defense in depth — intake validation
+    # and the Pydantic Literals are the first gates): the effective
+    # approved capability set must belong to the row's class AND, for a
+    # client_app row, be non-empty (an empty set would mint an
+    # UNRESTRICTED key — empty capabilities skip the E3 gate everywhere —
+    # while the client_app mint shape is capability-scoped by normative
+    # definition, spec §10.2/§10.5; an operator who truly wants an
+    # unrestricted key for a client uses the /api-keys lane). A
+    # provider_capabilities override never applies to a client_app row.
+    if target_class == "client_app":
+        off_class = set(key_caps) - CLIENT_APP_CAPABILITIES
+        if off_class:
+            raise ValidationError(
+                "approved capabilities are not valid for a client_app "
+                "enrollment",
+                {
+                    "target_class": "client_app",
+                    "capabilities": sorted(off_class),
+                    "allowed": sorted(CLIENT_APP_CAPABILITIES),
+                },
+            )
+        if not key_caps:
+            raise ValidationError(
+                "client_app approval must carry at least one capability — "
+                "client-app keys are capability-scoped",
+                {"target_class": "client_app", "enrollment_id": row["id"]},
+            )
+        if approved is not None and approved.provider_capabilities is not None:
+            raise ValidationError(
+                "provider_capabilities apply only to provider_node "
+                "enrollments",
+                {"target_class": "client_app"},
+            )
+    else:
+        off_class = set(key_caps) - ENROLLABLE_CAPABILITIES
+        if off_class:
+            raise ValidationError(
+                "approved capabilities are not valid for a provider_node "
+                "enrollment",
+                {
+                    "target_class": "provider_node",
+                    "capabilities": sorted(off_class),
+                    "allowed": sorted(ENROLLABLE_CAPABILITIES),
+                },
+            )
 
     # Scope refs resolve INSIDE the txn: an unknown ref fails the approval
     # (rollback) and the row stays pending.
@@ -574,6 +712,31 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
             f"provider '{mint_name}' is already registered — "
             "approve with a provider_name override",
             {"enrollment_id": row["id"], "name": mint_name},
+        )
+
+    # ---- client_app identity leg (spec §10.2/§10.5): before the new key
+    # INSERT, inside this same txn — revoke the prior key for this device
+    # label (re-enrollment: reinstall/key rotation; the SHOULD of §10.2
+    # implemented as always-revoke at mint), then resolve-or-mint the app
+    # Agent (idempotent per app; the Agent and its grants persist).
+    # api_key_id is only ever set on approved/claimed rows, so the
+    # IS NOT NULL filter selects exactly prior live-credential decisions. ----
+    agent_entity_id = None
+    if target_class == "client_app":
+        prior = conn.execute(
+            """SELECT DISTINCT api_key_id FROM enrollments
+               WHERE provider_name = ? AND device_fingerprint = ?
+                 AND id != ? AND api_key_id IS NOT NULL""",
+            (mint_name, row["device_fingerprint"], row["id"]),
+        ).fetchall()
+        for p in prior:
+            conn.execute(
+                "UPDATE api_keys SET revoked_at = ? WHERE id = ? "
+                "AND revoked_at IS NULL",
+                (now, p["api_key_id"]),
+            )
+        agent_entity_id = _resolve_or_mint_app_agent(
+            conn, row, decided_by, mint_name, now
         )
 
     # ---- mint the credential (create_api_key INSERT shapes) ----
@@ -615,7 +778,7 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
            (id, user_id, name, description, key_hash, key_prefix,
             agent_entity_id, grants, capabilities, expires_at,
             created_at)
-           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)""",
         (
             key_id,
             decided_by,
@@ -624,28 +787,52 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
             f"({row['display_name'] or mint_name})",
             key_hash,
             key_prefix,
+            # provider_node: NULL (unchanged RFC-018 shape — unbound key);
+            # client_app: the app Agent's core_-prefixed uuid (the
+            # capability-scoped key is bound to its identity).
+            agent_entity_id,
             json.dumps(grant_entries),
             json.dumps(list(key_caps)),
             now,
         ),
     )
 
-    # ---- mint the provider row (register_provider push shape) ----
-    conn.execute(
-        """INSERT INTO providers
-           (name, module, class, transport, interval, enabled,
-            description, config, capabilities, registered_at)
-           VALUES (?, '', '', 'push', 3600, 1, ?, '{}', ?, ?)""",
-        (
-            mint_name,
-            f"RFC-018 enrolled app '{row['display_name'] or mint_name}' "
-            f"(enrollment {row['id']})",
-            json.dumps(list(provider_caps)),
-            now,
-        ),
-    )
+    # ---- mint the provider row (register_provider push shape) —
+    # provider_node only: a client_app mints NO providers row (apps are
+    # clients, not provider nodes — client-platform spec §10.5). ----
+    if target_class != "client_app":
+        conn.execute(
+            """INSERT INTO providers
+               (name, module, class, transport, interval, enabled,
+                description, config, capabilities, registered_at)
+               VALUES (?, '', '', 'push', 3600, 1, ?, '{}', ?, ?)""",
+            (
+                mint_name,
+                f"RFC-018 enrolled app '{row['display_name'] or mint_name}' "
+                f"(enrollment {row['id']})",
+                json.dumps(list(provider_caps)),
+                now,
+            ),
+        )
 
     # ---- decide the enrollment row ----
+    if target_class == "client_app":
+        approved_json = json.dumps({
+            "provider_name": mint_name,
+            "target_class": "client_app",
+            "capabilities": list(key_caps),
+            "provider_capabilities": [],
+            "scope_grants": resolved_scopes,
+            "agent_entity_id": agent_entity_id,
+        })
+    else:
+        # provider_node approved JSON is UNCHANGED (Android wire compat).
+        approved_json = json.dumps({
+            "provider_name": mint_name,
+            "capabilities": list(key_caps),
+            "provider_capabilities": list(provider_caps),
+            "scope_grants": resolved_scopes,
+        })
     conn.execute(
         """UPDATE enrollments
            SET status = 'approved', approved = ?, decided_at = ?,
@@ -653,12 +840,7 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
                updated_at = ?
            WHERE id = ?""",
         (
-            json.dumps({
-                "provider_name": mint_name,
-                "capabilities": list(key_caps),
-                "provider_capabilities": list(provider_caps),
-                "scope_grants": resolved_scopes,
-            }),
+            approved_json,
             now,
             decided_by,
             _now_plus(settings.enrollment_claim_ttl_minutes),
@@ -799,13 +981,19 @@ def claim_enrollment(enrollment_id: str, claim_token: str) -> dict:
         "Enrollment claimed: %s (provider=%s, key=%s)",
         enrollment_id, approved_set.get("provider_name"), row["api_key_id"],
     )
-    return {
+    result = {
         "api_key": _derive_enrolled_key(row["claim_token_hash"], row["api_key_id"]),
         "key_id": row["api_key_id"],
         "provider_name": approved_set.get("provider_name", row["provider_name"]),
         "capabilities": approved_set.get("capabilities", []),
         "scope_grants": approved_set.get("scope_grants", []),
     }
+    # client_app only (client-platform spec §10.5): the app learns the
+    # Agent identity its key is bound to. The provider_node claim dict
+    # stays byte-identical (the landed Android app parses it).
+    if approved_set.get("target_class") == "client_app":
+        result["agent_id"] = approved_set.get("agent_entity_id")
+    return result
 
 
 def _expire_approved(row) -> None:

@@ -37,7 +37,7 @@ enrollments_bp = Blueprint(
 )
 
 
-def _gone_response(error: EnrollmentGone):
+def gone_response(error: EnrollmentGone):
     """410 Expired envelope (terminal-ish states: pending TTL out,
     approved-unclaimed past claim TTL)."""
     return jsonify({
@@ -49,7 +49,7 @@ def _gone_response(error: EnrollmentGone):
     }), 410
 
 
-def _rate_limited_response(error: EnrollmentRateLimited):
+def rate_limited_response(error: EnrollmentRateLimited):
     return jsonify({
         "error": {
             "type": "RateLimited",
@@ -59,7 +59,7 @@ def _rate_limited_response(error: EnrollmentRateLimited):
     }), 429
 
 
-def _queue_full_response(error: EnrollmentQueueFull):
+def queue_full_response(error: EnrollmentQueueFull):
     return jsonify({
         "error": {
             "type": "QueueFull",
@@ -93,11 +93,11 @@ def enroll(data: EnrollRequest):
     try:
         enforce_rate_limit(request.remote_addr)
     except EnrollmentRateLimited as error:
-        return _rate_limited_response(error)
+        return rate_limited_response(error)
     try:
         manifest = enrollments_service.create_enrollment(data, request.remote_addr)
     except EnrollmentQueueFull as error:
-        return _queue_full_response(error)
+        return queue_full_response(error)
     return jsonify(manifest), 201
 
 
@@ -133,7 +133,7 @@ def claim(enrollment_id: str, data: ClaimRequest):
     try:
         result = enrollments_service.claim_enrollment(enrollment_id, data.claim_token)
     except EnrollmentGone as error:
-        return _gone_response(error)
+        return gone_response(error)
     return jsonify(result), 200
 
 
@@ -182,7 +182,7 @@ def approve(enrollment_id: str, data: ApproveRequest):
             enrollment_id, payload.sub, data
         )
     except EnrollmentGone as error:
-        return _gone_response(error)
+        return gone_response(error)
     return jsonify({"enrollment": manifest}), 200
 
 
@@ -201,5 +201,5 @@ def reject(enrollment_id: str):
     try:
         manifest = enrollments_service.reject_enrollment(enrollment_id, payload.sub)
     except EnrollmentGone as error:
-        return _gone_response(error)
+        return gone_response(error)
     return jsonify({"enrollment": manifest}), 200

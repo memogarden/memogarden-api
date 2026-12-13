@@ -440,6 +440,17 @@ def _register_blueprints(app):
 
     app.register_blueprint(enrollments_bp)
 
+    # Platform-surface enrollment twin (client-platform spec §10.3, phase
+    # 2): the same service layer at /auth/enrollments — the served-
+    # reserved identity lane (RFC-019 §11.1) — where the review verbs
+    # accept the operator credential in any format (Bearer JWT or BFF
+    # session cookie via the widened _authenticate_jwt). The legacy
+    # /api/v1/enrollments blueprint above stays byte-identical
+    # break-glass.
+    from .platform_enrollments import platform_enrollments_bp
+
+    app.register_blueprint(platform_enrollments_bp)
+
     # Auth API endpoints (JSON responses, top-level routes)
     app.register_blueprint(auth_api.auth_bp)
 
