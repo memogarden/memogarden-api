@@ -17,6 +17,7 @@ from flask import g, request
 
 from system.core import get_core
 from system.exceptions import AuthenticationError, PermissionDenied
+from utils import isodatetime
 
 from . import api_keys, service, token
 from .capabilities import CAPABILITY_ROUTES
@@ -33,15 +34,18 @@ def _authenticate_request():
     """
     Shared authentication logic for requests.
 
-    Supports two authentication methods:
+    Supports three authentication methods:
     1. JWT Token via Authorization: Bearer <token>
     2. API Key via X-API-Key: <api_key>
+    3. BFF web session cookie (mg_app_session, client-platform spec
+       §11.4) — platform-surface requests only; RFC-019 §3.4: a
+       password-minted session is an operator credential
 
     Stores authenticated user information in flask.g:
     - g.user_id: User ID (UUID)
     - g.username: Username
     - g.is_admin: Admin status
-    - g.auth_method: "jwt" or "api_key"
+    - g.auth_method: "jwt", "api_key", or "web_session"
     - g.actor: Audit identity (RFC-010) — Agent entity uuid for
       bound-key requests, username otherwise
     - g.actor_type: "agent" (bound key), "api_key" (unbound key),
@@ -141,6 +145,71 @@ def _authenticate_request():
 
         logger.warning("Invalid API key")
         raise AuthenticationError("Invalid API key", {"code": "invalid_api_key"})
+
+    # BFF session cookie lane (client-platform spec §11.4): platform
+    # surface only. On the legacy listener the cookie is never consulted —
+    # CLI/api-key/Bearer behavior is byte-identical to pre-platform builds.
+    # Lazy imports: decorators.py is imported early (events.py imports it)
+    # and the platform modules pull more of the package; importing inside
+    # the branch keeps module-load order unaffected.
+    from .platform import is_platform_request
+    from .web_session import (
+        SESSION_COOKIE,
+        SESSION_ROLLOVER_THRESHOLD_DAYS,
+        enforce_session_csrf,
+        mint_session_renewal,
+        validate_session,
+    )
+
+    cookie_token = request.cookies.get(SESSION_COOKIE)
+    if cookie_token and is_platform_request():
+        try:
+            claims = validate_session(cookie_token)
+        except jwt.ExpiredSignatureError:
+            logger.warning("Web session cookie expired")
+            raise AuthenticationError(  # noqa: B904
+                "Session has expired", {"code": "session_expired"}
+            )
+        except jwt.InvalidTokenError as e:
+            logger.warning(f"Invalid web session cookie: {e}")
+            raise AuthenticationError(  # noqa: B904
+                "Invalid session", {"code": "invalid_session"}
+            )
+
+        # CSRF (spec §11.4: same-origin enforcement + token) gates every
+        # cookie-authenticated unsafe-method request.
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            enforce_session_csrf()
+
+        with get_core() as core:
+            user = service.get_user_by_id(core._conn, claims["sub"])
+        if user is None:
+            raise AuthenticationError(
+                "Session user no longer exists",
+                {"user_id": claims["sub"]},
+            )
+
+        # The Core users row is THE principal (RFC-019 §3.4): a password-
+        # minted BFF session is an operator credential — authorization
+        # NEVER branches on this lane's locality.
+        g.user_id = user.id
+        g.username = user.username
+        g.is_admin = user.is_admin
+        g.auth_method = "web_session"
+        g.actor = user.username
+        g.actor_type = "operator"
+        g.grants = None  # operator sovereignty, same as JWT
+
+        # Rolling renewal (RFC-019 §7, provisional: 30d rolling / 90d
+        # absolute): less than half the rolling window left → re-mint
+        # with the anchor (absolute cap) and CSRF token preserved; the
+        # after_request hook in platform.py sets the new cookie.
+        remaining = claims["exp"] - isodatetime.now_unix()
+        if remaining < SESSION_ROLLOVER_THRESHOLD_DAYS * 24 * 60 * 60:
+            g._mg_session_renew = (mint_session_renewal(claims), claims["csrf"])
+
+        logger.debug(f"Web session authentication successful for user {g.username}")
+        return  # Authentication succeeded
 
     # No authentication provided
     logger.warning("Unauthenticated request to protected endpoint")
