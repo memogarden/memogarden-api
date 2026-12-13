@@ -35,8 +35,11 @@ from pydantic import ValidationError
 from api.handlers import artifact as artifact_handlers
 from api.handlers import conversation as conversation_handlers
 from api.handlers import core as core_handlers
+from api.handlers import drain as drain_handlers
 from api.handlers import reconcile as reconcile_handlers
 from api.handlers import soil as soil_handlers
+from api.schemas.drain import DrainRequest
+from api.validation import validate_request
 from api.schemas.semantic import (
     AddRequest,
     AmendRequest,
@@ -174,6 +177,26 @@ def authenticate():
 # ============================================================================
 # Main Dispatcher
 # ============================================================================
+
+@semantic_bp.route("/drain", methods=["POST"])
+@validate_request
+def drain(data: DrainRequest):
+    """
+    Drain protocol batch ingest (client-platform spec §7.3, phase 3).
+
+    One-way transfer of a client app's local JSON store into Core.
+    App-key-only: X-API-Key with the ``app_drain`` capability, bound to
+    a client-app Agent whose ``data.app_id`` matches the request's
+    ``app_id`` (the handler enforces the binding — JWT/cookie sessions
+    are rejected here even though they skip the capability gate).
+
+    Response is the spec §7.3 report shape (NOT the /mg verb envelope):
+    ``{"batch_id": ..., "results": [{internal_uuid, status,
+    global_uuid?, reason?}]}`` — per-record statuses
+    mapped/duplicate/deferred/rejected, in request order.
+    """
+    return jsonify(drain_handlers.handle_drain(data)), 200
+
 
 @semantic_bp.route("", methods=["POST"])
 def semantic_api():
