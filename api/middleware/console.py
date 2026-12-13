@@ -124,9 +124,9 @@ def console_providers():
 @console_bp.route("/console/enrollments", methods=["GET"])
 def console_enrollments():
     """App enrollment review screen (RFC-018 §8): pending requests,
-    approve/reject. The review card sits next to Providers — enrolled
-    apps BECOME providers (push transport), so their governance lives
-    alongside the rows they mint."""
+    approve/reject. The review card sits next to Providers — provider-node
+    enrollments BECOME providers; client-app enrollments become Agents
+    (client-platform spec §10.5)."""
     return render_template("console_enrollments.html")
 
 

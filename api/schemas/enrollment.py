@@ -29,9 +29,13 @@ class EnrollWants(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    capabilities: list[Literal["provider_push", "artifact_write"]] = Field(
-        default_factory=list
-    )
+    # The union vocabulary (client-platform spec §10.2): provider-node
+    # classes AND the client-app class share one Literal pin here; which
+    # subset is legal for WHICH target_class is the service layer's job
+    # (class-consistency at intake + mint — see api/enrollments.py).
+    capabilities: list[
+        Literal["provider_push", "artifact_write", "mg_api", "sse", "app_drain"]
+    ] = Field(default_factory=list)
     provider_capabilities: list[Literal["upsert_entities", "retire_entities"]] = (
         Field(default_factory=list)
     )
@@ -52,6 +56,11 @@ class EnrollRequest(BaseModel):
     display_name: str = Field(max_length=120)
     device_fingerprint: str = Field(default="", max_length=200)
     wants: EnrollWants = Field(default_factory=EnrollWants)
+    # Enrollment class (client-platform spec §10.2/§10.5): what the mint
+    # produces. Default "provider_node" keeps the landed Android provider
+    # app's intakes (no target_class field) wire-compatible — they keep
+    # minting provider rows exactly as before.
+    target_class: Literal["client_app", "provider_node"] = "provider_node"
 
 
 class ApproveRequest(BaseModel):
@@ -65,7 +74,13 @@ class ApproveRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    capabilities: list[Literal["provider_push", "artifact_write"]] | None = None
+    # Same union as EnrollWants: the operator may shrink a client_app
+    # approval to a subset of the client-app vocabulary. Class-consistency
+    # (which subset is legal for this row) is enforced by the service at
+    # mint time.
+    capabilities: list[
+        Literal["provider_push", "artifact_write", "mg_api", "sse", "app_drain"]
+    ] | None = None
     provider_capabilities: list[Literal["upsert_entities", "retire_entities"]] | None = (
         None
     )

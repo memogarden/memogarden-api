@@ -5,7 +5,7 @@
 
 {% block console_content %}
 <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-1">App enrollments</h2>
-<p class="text-sm text-gray-600 dark:text-gray-400 mb-4">RFC-018: linking an app is an operator-consented grant flow. The app submits a pending request (inert, TTL-bounded); approval atomically mints its provider row and API key. The app polls status and claims its key with the token IT received at intake — the operator never handles credential material here.</p>
+<p class="text-sm text-gray-600 dark:text-gray-400 mb-4">RFC-018: linking an app is an operator-consented grant flow. The app submits a pending request (inert, TTL-bounded); approval atomically mints its credential — a provider row and API key for provider nodes, an Agent identity and capability-scoped key for client apps. The app polls status and claims its key with the token IT received at intake — the operator never handles credential material.</p>
 
 <div class="flex justify-between items-center mb-2">
     <h3 class="text-sm font-semibold text-gray-900 dark:text-gray-100">Pending review</h3>
@@ -31,18 +31,30 @@ async function loadEnrollments() {
     }
     list.innerHTML = rows.map(function(e) {
         const wants = e.requested || {};
+        // Enrollment class discriminator (client-platform spec §10.5):
+        // legacy rows without the field are provider nodes.
+        const targetClass = e.target_class || 'provider_node';
         const chips = function(arr) {
             return (arr || []).map(function(c) {
                 return '<span class="text-xs bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 rounded px-1.5 py-0.5">' + esc(c) + '</span>';
             }).join(' ');
         };
+        const classChip = '<span class="text-xs bg-gray-100 dark:bg-gray-800 text-gray-700 dark:text-gray-300 rounded px-1.5 py-0.5">' + (targetClass === 'client_app' ? 'app' : 'provider') + '</span>';
         const caps = chips(wants.capabilities) || '<span class="text-xs text-gray-400 dark:text-gray-500">unrestricted key</span>';
-        const pcaps = chips(wants.provider_capabilities) || '<span class="text-xs text-gray-400 dark:text-gray-500">fact/File ingest only</span>';
         const grants = chips(wants.scope_grants) || '<span class="text-xs text-gray-400 dark:text-gray-500">none</span>';
+        // The provider-lanes row is provider-specific: a client_app mints
+        // an Agent identity + capability-scoped key, not a providers row.
+        let lanesRow;
+        if (targetClass === 'client_app') {
+            lanesRow = '<div class="mt-1 text-xs text-gray-500 dark:text-gray-400">approval mints one Agent (identity) + capability-scoped key</div>';
+        } else {
+            const pcaps = chips(wants.provider_capabilities) || '<span class="text-xs text-gray-400 dark:text-gray-500">fact/File ingest only</span>';
+            lanesRow = '<div class="mt-1 text-xs text-gray-600 dark:text-gray-400">provider lanes: ' + pcaps + '</div>';
+        }
         return '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3">' +
             '<div class="flex justify-between items-start gap-2">' +
                 '<div>' +
-                    '<div class="text-sm font-semibold text-gray-900 dark:text-gray-100">' + esc(e.provider_name) + '</div>' +
+                    '<div class="text-sm font-semibold text-gray-900 dark:text-gray-100">' + esc(e.provider_name) + ' ' + classChip + '</div>' +
                     '<div class="text-xs text-gray-500 dark:text-gray-400">' + esc(e.display_name || '—') +
                         (e.device_fingerprint ? ' · fp ' + esc(e.device_fingerprint) : '') +
                         (e.source_ip ? ' · from ' + esc(e.source_ip) : '') + '</div>' +
@@ -50,7 +62,7 @@ async function loadEnrollments() {
                 '<div class="text-xs text-gray-400 dark:text-gray-500 whitespace-nowrap">' + fmtTime(e.created_at) + ' · expires ' + fmtTime(e.expires_at) + '</div>' +
             '</div>' +
             '<div class="mt-2 text-xs text-gray-600 dark:text-gray-400">key capabilities: ' + caps + '</div>' +
-            '<div class="mt-1 text-xs text-gray-600 dark:text-gray-400">provider lanes: ' + pcaps + '</div>' +
+            lanesRow +
             '<div class="mt-1 text-xs text-gray-600 dark:text-gray-400">scope grants: ' + grants + '</div>' +
             '<div class="mt-3 flex gap-2">' +
                 '<button class="px-2 py-1 text-xs border border-green-600 text-green-700 dark:text-green-300 rounded hover:bg-green-50 dark:hover:bg-green-900/30" onclick="approveEnrollment(\'' + esc(e.id) + '\')">Approve</button>' +

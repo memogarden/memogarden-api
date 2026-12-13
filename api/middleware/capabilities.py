@@ -8,7 +8,10 @@ stays operator-gated JWT (RFC-010 invariant); enforcement is read-only
 over the key row (auth hot-path invariant).
 """
 
-KNOWN_CAPABILITIES = frozenset({"provider_run", "provider_push", "artifact_write"})
+KNOWN_CAPABILITIES = frozenset({
+    "provider_run", "provider_push", "artifact_write",
+    "mg_api", "sse", "app_drain",
+})
 
 # Endpoint names (flask endpoint = "<blueprint>.<function>") each
 # capability may call. A restricted key may call the union of its
@@ -27,6 +30,14 @@ CAPABILITY_ROUTES = {
     "artifact_write": frozenset({
         "api_v1.providers.upload_file",         # POST /providers/<name>/files
     }),
+    # Client-app capabilities (client-platform spec §10.2/§10.3): what an
+    # enrolled client_app's capability-scoped key may call.
+    "mg_api": frozenset({"semantic.semantic_api"}),   # POST /mg (RFC-005 verb dispatcher)
+    "sse": frozenset({"events.events_stream"}),       # GET /mg/events (SSE stream)
+    # spec §7.3 drain endpoint is phase 3; the capability name exists so
+    # apps can request it (§10.2) — until the endpoint lands, a key with
+    # only app_drain is 403 everywhere (fail-closed).
+    "app_drain": frozenset(),
 }
 
 CAPABILITY_DESCRIPTIONS = {
@@ -42,6 +53,18 @@ CAPABILITY_DESCRIPTIONS = {
         "May upload file bytes to push providers (POST /providers/<name>/files) — "
         "each upload lands as a File fact in the shared AttachmentStore. Cannot "
         "read facts, entities, keys, or provider config."
+    ),
+    "mg_api": (
+        "May call the /mg semantic verb surface (POST /mg), bounded by the "
+        "key's scope grants (RFC-005/RFC-011)."
+    ),
+    "sse": (
+        "May open the SSE event stream (GET /mg/events), bounded by the "
+        "key's scope grants."
+    ),
+    "app_drain": (
+        "Reserved for the client-platform drain endpoint (spec §7.3, "
+        "phase 3). No endpoints mapped yet — fail-closed."
     ),
 }
 
