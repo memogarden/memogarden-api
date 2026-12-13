@@ -1,0 +1,309 @@
+"""Platform surface middleware + instance advertisement.
+
+Client-platform spec §3.1/§8/§11 + RFC-019 §11.1: the unified ":7400"
+platform surface — one origin serving apps, auth, and platform plumbing
+— guarded by a Host allowlist (§11.3), a legacy /console redirect and a
+reserved-path router (RFC-019 §11.1), plus the unauthenticated
+instance advertisement endpoint (§8.2 GET /-/health).
+
+SCOPING (deliberate, client-platform spec §11): the guards apply ONLY
+to platform-surface requests. A request is on the platform surface when
+it arrived on the platform listener (request SERVER_PORT ==
+settings.platform_port) or its Host hostname is one of the instance's
+configured public hostnames (settings.platform_hostnames, webapp mode
+over the tunnel). The legacy listener (:8600 gunicorn + :5000 dev) is
+NOT the platform surface: it keeps serving its existing superset
+(console at /console/*, /api/v1/*, /static/*, /item/*, top-level
+/grants /api-keys /agents /health /status) untouched — CLI and console
+clients are unaffected until their phases migrate. A config key
+``PLATFORM_SURFACE`` on app.config (None = auto-detect, True/False =
+force) lets tests and the deploy override detection.
+"""
+
+from pathlib import Path
+from urllib.parse import urlparse
+
+from flask import Blueprint, Response, current_app, g, jsonify, redirect, request
+
+from utils import uid
+
+from ..config import settings
+
+# PRD v0.11 (spec §8.2: api_version in the instance advertisement)
+API_VERSION = "0.11"
+
+# ============================================================================
+# Reserved namespaces (RFC-019 §11.1 + spec §4.2)
+# ============================================================================
+
+# Served-reserved first path segments (RFC-019 §11.1): these route to a
+# platform component (present now — /mg /auth — or a later phase — /mcp
+# /operator /apps /docs /events /_assets /-). ".well-known" is the first
+# segment of /.well-known/... paths (RFC 8615), reserved with them.
+RESERVED_TOP_LEVEL = frozenset({
+    "mg", "auth", "mcp", "operator", "apps", "docs", "events",
+    "_assets", "-", ".well-known",
+})
+
+# Reserved exact paths served by platform plumbing (RFC-019 §11.1).
+RESERVED_TOP_LEVEL_EXACT = frozenset({"/favicon.ico", "/robots.txt"})
+
+# Defensively reserved (RFC-019 §11.1): UNSERVED — they 404 like every
+# unreserved path (they are reserved for slug-blocking, not serving), so
+# a legacy /api/... or /settings link can never silently mean something
+# else under the new surface.
+RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
+
+# Platform-path slug block (client-platform spec §4.2): names a hosted
+# app slug must never take, because platform routing owns them.
+PLATFORM_PATH_NAMES = frozenset({
+    "mg", "auth", "mcp", "operator", "assets", "apps", "api", "console",
+    "admin", "health", "static", "login", "logout", "settings",
+})
+
+# RFC-019 §11.2 reserved names — the original list a hostname (or app
+# slug, which defers to §11 by name) must avoid, plus the RFC-019
+# additions. One combined frozenset.
+_RFC_019_S112_ORIGINAL = frozenset({
+    "www", "root", "admin", "accounts", "api", "mail", "mx", "smtp",
+    "imap", "pop3", "ns1", "ns2", "cdn", "status", "blog", "docs",
+    "help", "support", "app", "apps", "auth", "id", "sso", "login",
+    "staging", "dev", "vpn", "git", "test", "autodiscover", "autoconfig",
+    "schemas",
+})
+_RFC_019_S112_ADDITIONS = frozenset({
+    "wpad", "webmail", "ftp", "sftp", "ssh", "ntp", "time", "oauth",
+    "oidc", "token", "static", "assets", "cache", "db", "sql", "ci",
+    "build", "gw", "gateway", "home", "lan", "cloud", "remote", "monitor",
+    "ns", "rss", "feed",
+})
+RFC_019_S112_RESERVED_NAMES = _RFC_019_S112_ORIGINAL | _RFC_019_S112_ADDITIONS
+
+# The union a slug must avoid (spec §4.2 defers to RFC-019 §11 by name).
+# "-" and ".well-known" can never match a slug regex anyway; subtract
+# them for cleanliness.
+SLUG_RESERVED_NAMES = (
+    PLATFORM_PATH_NAMES
+    | RFC_019_S112_RESERVED_NAMES
+    | RESERVED_TOP_LEVEL
+    | RESERVED_DEFENSIVE
+) - {"-", ".well-known"}
+
+# Host allowlist fixed entries (spec §11.3): the loopback names, exact;
+# plus the *.memogarden.localhost wildcard below.
+_LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "memogarden.localhost"})
+_LOCALHOST_WILDCARD_SUFFIX = ".memogarden.localhost"
+
+
+# ============================================================================
+# Request Surface Detection
+# ============================================================================
+
+
+def _request_hostname() -> str:
+    """The request's Host header hostname, lowercased, port stripped."""
+    return (urlparse(f"//{request.host}").hostname or "").lower()
+
+
+def is_platform_request() -> bool:
+    """True if this request arrived on the platform surface listener.
+
+    Order: app.config["PLATFORM_SURFACE"] (None = auto-detect, bool =
+    force). Auto-detect: request.environ SERVER_PORT ==
+    str(settings.platform_port), or the Host header's hostname (via
+    urlparse(f"//{request.host}").hostname, lowercased) is in
+    settings.platform_hostnames.
+    """
+    forced = current_app.config.get("PLATFORM_SURFACE")
+    if forced is not None:
+        return bool(forced)
+
+    server_port = request.environ.get("SERVER_PORT")
+    if server_port is not None and server_port == str(settings.platform_port):
+        return True
+
+    return _request_hostname() in {
+        h.lower() for h in settings.platform_hostnames
+    }
+
+
+def hostname_allowed(hostname: str) -> bool:
+    """Host allowlist (spec §11.3), lowercase compare.
+
+    Allowed: the exact loopback set {127.0.0.1, localhost,
+    memogarden.localhost}, any *.memogarden.localhost subdomain
+    (endswith ".memogarden.localhost"), or a hostname listed in
+    settings.platform_hostnames (the instance's public hostname(s) in
+    webapp-over-tunnel mode). Anything else fails closed.
+    """
+    hostname = (hostname or "").lower()
+    if hostname in _LOCAL_HOSTNAMES:
+        return True
+    if hostname.endswith(_LOCALHOST_WILDCARD_SUFFIX):
+        return True
+    return hostname in {h.lower() for h in settings.platform_hostnames}
+
+
+# ============================================================================
+# Middleware
+# ============================================================================
+
+
+def register_platform_middleware(app) -> None:
+    """Register the platform-surface before_request/after_request hooks.
+
+    before_request (platform requests only; the legacy lane returns
+    None immediately so legacy behavior is untouched):
+      1. Host allowlist (§11.3) — fail closed with 403 InvalidHost.
+      2. Legacy redirect (RFC-019 §11.1) — /console/* 302s to /operator/*.
+      3. Reserved-path router (RFC-019 §11.1) — served-reserved passes
+         through to Flask routing; everything else (including the
+         defensively-reserved names, which are unserved) 404s.
+    after_request — rolling session renewal: when the cookie authn lane
+    (decorators.py) flagged g._mg_session_renew (a (session_jwt,
+    csrf_token) pair), re-set the session cookies from that value.
+    """
+
+    @app.before_request
+    def _platform_guard():
+        if not is_platform_request():
+            return None  # legacy lane — untouched
+
+        # 1. Host allowlist (spec §11.3): any other Host header fails
+        #    closed. DNS-rebinding and cross-host scripting stop here.
+        if not hostname_allowed(_request_hostname()):
+            return jsonify({
+                "error": {
+                    "type": "InvalidHost",
+                    "message": f"Host not allowed: {request.host}",
+                }
+            }), 403
+
+        # 2. Legacy redirects (RFC-019 §11.1): /console/* MUST 302 to
+        #    /operator/* during migration; query string preserved.
+        path = request.path
+        if path == "/console":
+            target = "/operator"
+        elif path.startswith("/console/"):
+            target = "/operator" + path[len("/console"):]
+        else:
+            target = None
+        if target is not None:
+            if request.query_string:
+                target = f"{target}?{request.query_string.decode('utf-8', 'replace')}"
+            return redirect(target, code=302)
+
+        # 3. Reserved-path router (RFC-019 §11.1): served-reserved
+        #    segments / exact paths pass through to Flask routing; any
+        #    unreserved top-level path (and the defensively-reserved
+        #    ones, which are unserved) → 404.
+        first_segment = path.lstrip("/").split("/", 1)[0]
+        if path in RESERVED_TOP_LEVEL_EXACT or first_segment in RESERVED_TOP_LEVEL:
+            return None
+        return jsonify({
+            "error": {
+                "type": "NotFound",
+                "message": "unreserved top-level path",
+            }
+        }), 404
+
+    @app.after_request
+    def _platform_session_renew(response):
+        # Rolling renewal (RFC-019 §7): the cookie authn lane re-minted
+        # a near-expiry session; ship the new cookie on the way out.
+        renew = getattr(g, "_mg_session_renew", None)
+        if renew:
+            from . import web_session  # lazy: avoid import cycle at module load
+
+            web_session.set_session_cookies(response, renew[0], renew[1])
+        return response
+
+
+# ============================================================================
+# Instance Identity
+# ============================================================================
+
+# Per-process memo (spec §8.1/§8.2): stable within the process; the
+# on-disk marker makes it stable across processes for a database file.
+_INSTANCE_ID: str | None = None
+
+
+def get_instance_id() -> str:
+    """Stable instance identity (spec §8.1/§8.2), memoized per-process.
+
+    If settings.database_path is a real file (not ":memory:"), the id
+    persists as a uuid4 string in a sibling `instance_id` file next to
+    the database. For ":memory:" (tests), a fresh uuid4 per process —
+    module-level memo, stable within the process, never touches disk.
+    """
+    global _INSTANCE_ID
+    if _INSTANCE_ID is not None:
+        return _INSTANCE_ID
+
+    db_path = settings.database_path
+    if db_path and db_path != ":memory:":
+        db_file = Path(db_path)
+        if db_file.is_file():
+            marker = db_file.parent / "instance_id"
+            try:
+                if marker.is_file():
+                    _INSTANCE_ID = marker.read_text(encoding="utf-8").strip()
+                if not _INSTANCE_ID:
+                    _INSTANCE_ID = uid.generate_uuid()
+                    marker.write_text(_INSTANCE_ID, encoding="utf-8")
+                return _INSTANCE_ID
+            except OSError:
+                # Unreadable/unwritable marker: fall back to a
+                # process-local id rather than failing /-/health.
+                _INSTANCE_ID = uid.generate_uuid()
+                return _INSTANCE_ID
+
+    _INSTANCE_ID = uid.generate_uuid()
+    return _INSTANCE_ID
+
+
+# ============================================================================
+# Platform Blueprint
+# ============================================================================
+
+
+platform_bp = Blueprint("platform", __name__)
+
+
+@platform_bp.route("/-/health", methods=["GET"])
+def instance_health():
+    """Instance advertisement (spec §8.2) — unauthenticated by design.
+
+    The first thing any client-platform app calls: it learns the
+    instance's identity (instance_id), which identity lane is active
+    (identity_mode — clients MUST learn it from here, spec §3.1), the
+    platform API version, and a display name. No credential required:
+    the advertisement is public plumbing.
+
+    Returns exactly:
+        {"status": "ok", "instance_id": "<uuid>",
+         "identity_mode": "none" | "accounts.memogarden.net",
+         "api_version": "0.11", "instance_name": "..."}
+    """
+    return jsonify({
+        "status": "ok",
+        "instance_id": get_instance_id(),
+        "identity_mode": settings.identity_mode,
+        "api_version": API_VERSION,
+        "instance_name": settings.instance_name,
+    }), 200
+
+
+@platform_bp.route("/robots.txt", methods=["GET"])
+def robots_txt():
+    """robots.txt (RFC-019 §11.1 reserved-exact): a personal system —
+    disallow everything."""
+    return Response("User-agent: *\nDisallow: /\n", mimetype="text/plain")
+
+
+@platform_bp.route("/favicon.ico", methods=["GET"])
+def favicon_ico():
+    """favicon.ico (RFC-019 §11.1 reserved-exact): the route exists so
+    the reserved path is served explicitly by the platform (not left to
+    the unreserved-path 404); a real icon is phase-3 polish."""
+    return ("", 404)

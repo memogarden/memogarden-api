@@ -16,6 +16,7 @@ Environment Variables (RFC 004):
 """
 
 import os
+import socket
 from pathlib import Path
 from typing import Optional
 
@@ -147,6 +148,58 @@ class APISettings(Settings):
         # Security configuration
         self.bypass_localhost_check = security_config.get("bypass_localhost_check", False)
         self.bcrypt_work_factor = security_config.get("bcrypt_work_factor", 12)
+
+        # Client platform surface (client-platform spec §3.1/§8/§11; RFC-019
+        # §11): the unified ":7400" origin that serves apps, auth, and
+        # platform plumbing alongside the legacy listener. identity_mode is
+        # the instance-level identity flag (spec §3.1/§3.2): "none" = local
+        # password lane only (phase 1); "accounts.memogarden.net" selects the
+        # self-hosted IdP lane (accepted + advertised via /-/health, IdP-
+        # dependent endpoints arrive with the IdP phase). Env override wins
+        # over TOML; an invalid value fails fast here at settings load rather
+        # than 500ing per request later.
+        platform_config = self._config.get("platform", {})
+        identity_mode = os.environ.get(
+            "MEMOGARDEN_IDENTITY_MODE",
+            platform_config.get("identity_mode", "none"),
+        )
+        if identity_mode not in {"none", "accounts.memogarden.net"}:
+            raise ValueError(
+                f"Invalid identity_mode: {identity_mode!r} "
+                "(expected 'none' or 'accounts.memogarden.net')"
+            )
+        self.identity_mode = identity_mode
+
+        # Platform listener port (spec §11.3: the memogarden listener binds
+        # 127.0.0.1:7400 in webapp mode) and the extra public hostnames the
+        # Host allowlist accepts when the instance is served over the tunnel.
+        self.platform_port = int(platform_config.get("port", 7400))
+        self.platform_hostnames = list(platform_config.get("hostnames", []))
+
+        # Instance display name (spec §8.2 /-/health advertisement).
+        self.instance_name = platform_config.get(
+            "instance_name", socket.gethostname()
+        )
+
+        # Apps hosting root (spec §4): each hosted app lives in its own
+        # subdirectory under this root. Env override > TOML > <data_dir>/apps.
+        # data_dir is only set when [paths] data_dir / MEMOGARDEN_DATA_DIR is
+        # configured; fall back to the database's directory, and for an
+        # in-memory database (tests) to a stable share dir that app hosting
+        # never touches unless it actually runs.
+        apps_dir = os.environ.get(
+            "MEMOGARDEN_APPS_DIR", platform_config.get("apps_dir")
+        )
+        if apps_dir is None:
+            data_dir = getattr(self, "data_dir", None)
+            if data_dir is None:
+                db_path = self.database_path
+                if db_path and db_path != ":memory:":
+                    data_dir = Path(db_path).parent
+                else:
+                    data_dir = Path.home() / ".local" / "share" / "memogarden"
+            apps_dir = Path(data_dir) / "apps"
+        self.apps_dir = str(apps_dir)
 
 
 # Default settings instance

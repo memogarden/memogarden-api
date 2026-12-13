@@ -32,6 +32,9 @@ def generate_access_token(user: UserResponse) -> str:
     - is_admin: Admin status for authorization checks
     - iat: Issued at timestamp (Unix timestamp)
     - exp: Expiration timestamp (Unix timestamp, default 30 days from now)
+    - typ: Token lane seal, always "api" — a web BFF session
+      (typ "web_session", api/middleware/web_session.py) must never be
+      replayable as an API access token or vice versa
 
     Args:
         user: User response with id, username, is_admin, created_at
@@ -60,6 +63,7 @@ def generate_access_token(user: UserResponse) -> str:
         "is_admin": user.is_admin,
         "iat": now_ts,
         "exp": expiry_ts,
+        "typ": "api",
     }
 
     token = jwt.encode(payload, settings.jwt_secret_key, algorithm="HS256")
@@ -76,6 +80,11 @@ def validate_access_token(token: str) -> TokenPayload:
     Validate and decode a JWT access token.
 
     Verifies the token signature using HS256 algorithm and the secret key.
+    Lane sealing (client-platform spec §11.4): a web session token
+    (typ "web_session") is rejected here — session JWTs live in
+    HttpOnly cookies and must never be replayed as Bearer tokens.
+    Tokens without a typ claim (pre-platform legacy tokens) are
+    accepted; minted access tokens carry typ "api".
     Raises jwt.InvalidTokenError if the token is invalid, expired, or malformed.
 
     Args:
@@ -108,6 +117,11 @@ def validate_access_token(token: str) -> TokenPayload:
         algorithms=["HS256"],
         options={"require": ["sub", "username", "is_admin", "exp", "iat"]},
     )
+
+    # Lane sealing (client-platform spec §11.4): session JWTs are
+    # cookie-lane-only. Absent typ (legacy tokens) or "api" accepted.
+    if decoded.get("typ") == "web_session":
+        raise jwt.InvalidTokenError("web session tokens are not access tokens")
 
     return TokenPayload(**decoded)
 
