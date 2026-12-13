@@ -179,6 +179,15 @@ def create_app(test_config=None):
     # Register routes
     _register_routes(app)
 
+    # Platform surface guards (client-platform spec §11): Host allowlist,
+    # legacy /console redirect, reserved-path router, plus the session
+    # renewal after_request hook. Platform requests only — the legacy
+    # listener is untouched. Registered before the blueprints so the
+    # guards run ahead of any blueprint-level before_request.
+    from .middleware.platform import register_platform_middleware
+
+    register_platform_middleware(app)
+
     # Register blueprints
     _register_blueprints(app)
 
@@ -439,6 +448,24 @@ def _register_blueprints(app):
 
     # Operator Console pages (HTML shells, RFC-015 §4)
     app.register_blueprint(console_ui.console_bp)
+
+    # Platform surface (client-platform spec §3.1): instance advertisement
+    # (/-/health), robots/favicon routes. Guards (host allowlist,
+    # reserved-path router) are registered in create_app via
+    # register_platform_middleware.
+    from .middleware.platform import platform_bp
+
+    app.register_blueprint(platform_bp)
+
+    # BFF web session (spec §11.4): password login → mg_app_session cookie.
+    from .middleware.web_session import web_session_bp
+
+    app.register_blueprint(web_session_bp)
+
+    # Installed-app hosting (spec §4, §11.2): /apps/<slug>/ static surfaces.
+    from .apps import apps_bp
+
+    app.register_blueprint(apps_bp)
 
     # Semantic API (/mg endpoint)
     app.register_blueprint(semantic.semantic_bp)

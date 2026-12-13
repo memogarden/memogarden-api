@@ -41,7 +41,7 @@ def _make_app_dir(tmp_path, slug="hello", manifest_overrides=None, dist_files=("
     """Build an installed app under tmp_path: <slug>/memogarden.app.yaml + dist files."""
     app_dir = tmp_path / slug
     dist_dir = app_dir / "dist"
-    dist_dir.mkdir(parents=True)
+    dist_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
         "slug": slug,
         "name": "Hello MemoGarden",
