@@ -25,10 +25,21 @@ import multiprocessing
 # Server Configuration
 #=============================================================================
 
-# Bind address (environment override)
+# Bind address(es) (environment override). MEMOGARDEN_BINDS takes a
+# comma-separated list (e.g. legacy + platform-surface binds, client-platform
+# spec §3.1); MEMOGARDEN_BIND is the single-address fallback.
 # For production behind reverse proxy: 127.0.0.1:5000
 # For direct access: 0.0.0.0:5000
-bind = os.getenv("MEMOGARDEN_BIND", "127.0.0.1:5000")
+# NOTE: binds ride this conf (not CLI --bind flags) — gunicorn's CLI -b
+# REPLACES the conf-file bind (observed 2026-12-13 deploy: the legacy 8600
+# bind silently vanished when a CLI --bind was added to the unit).
+bind = [
+    a.strip()
+    for a in os.getenv(
+        "MEMOGARDEN_BINDS", os.getenv("MEMOGARDEN_BIND", "127.0.0.1:5000")
+    ).split(",")
+    if a.strip()
+]
 
 # Worker timeout (seconds)
 # MemoGarden operations can take time (cross-DB transactions, queries)
