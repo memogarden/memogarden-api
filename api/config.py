@@ -16,6 +16,7 @@ Environment Variables (RFC 004):
 """
 
 import os
+import re
 import socket
 from pathlib import Path
 from typing import Optional
@@ -200,6 +201,41 @@ class APISettings(Settings):
                     data_dir = Path.home() / ".local" / "share" / "memogarden"
             apps_dir = Path(data_dir) / "apps"
         self.apps_dir = str(apps_dir)
+
+        # Per-app feature flags (slice 5.1c C4): the Core-era flip's webapp
+        # half (client-platform spec §7.2, rulings 2026-12-14). The operator
+        # flips an app by adding its slug under [apps.<slug>] with
+        # `write_lane = true` in the platform config.toml; the flip is
+        # advertised via GET /-/health (middleware/platform.instance_health)
+        # and the webapp's write lane activates ONLY when advertised.
+        # Absent slug / absent key / non-boolean value → write_lane = False
+        # (the pre-flip viewer posture). The slug charset is the same gate
+        # the drain handler enforces (handlers/drain.py ^[a-z][a-z0-9_-]{0,63}$)
+        # because app_id doubles as the data.refs.<app_id> JSON-path segment —
+        # an invalid slug fails fast here at settings load. One-way by
+        # construction: no code path un-sets a flip; removal is a manual
+        # operator action (documented, out of scope).
+        apps_config = self._config.get("apps", {})
+        if not isinstance(apps_config, dict):
+            raise ValueError("[apps] must be a table of per-app sections")
+        self.apps: dict = {}
+        for slug, app_cfg in apps_config.items():
+            if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", slug):
+                raise ValueError(
+                    f"Invalid app slug under [apps]: {slug!r} "
+                    "(must match ^[a-z][a-z0-9_-]{0,63}$)"
+                )
+            if app_cfg is None:
+                app_cfg = {}
+            if not isinstance(app_cfg, dict):
+                raise ValueError(f"[apps.{slug}] must be a table")
+            write_lane = app_cfg.get("write_lane", False)
+            if not isinstance(write_lane, bool):
+                raise ValueError(
+                    f"[apps.{slug}] write_lane must be a boolean, "
+                    f"got {write_lane!r}"
+                )
+            self.apps[slug] = {"write_lane": write_lane}
 
 
 # Default settings instance

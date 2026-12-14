@@ -184,11 +184,18 @@ def drain(data: DrainRequest):
     """
     Drain protocol batch ingest (client-platform spec §7.3, phase 3).
 
-    One-way transfer of a client app's local JSON store into Core.
-    App-key-only: X-API-Key with the ``app_drain`` capability, bound to
-    a client-app Agent whose ``data.app_id`` matches the request's
-    ``app_id`` (the handler enforces the binding — JWT/cookie sessions
-    are rejected here even though they skip the capability gate).
+    One-way transfer of a client app's local records into Core. Two
+    auth lanes (§7.3 session-drain block, provisional 2026-12-14):
+
+    - app-key lane (byte-identical): X-API-Key with the ``app_drain``
+      capability, bound to a client-app Agent whose ``data.app_id``
+      matches the request's ``app_id`` (the handler enforces the
+      binding).
+    - session lane (PLATFORM SURFACE ONLY): a cookie+CSRF BFF session
+      (operator identity; the capability check does not apply) with
+      ``app_id`` bound to the Referer's ``/apps/<slug>/`` path on the
+      request's own host. JWT Bearer sessions and sessions off the
+      platform surface stay rejected (``drain_app_key_only``).
 
     Response is the spec §7.3 report shape (NOT the /mg verb envelope):
     ``{"batch_id": ..., "results": [{internal_uuid, status,

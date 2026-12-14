@@ -6,11 +6,41 @@ Route lives in api/semantic.py (the ``mg_api``/``sse``/``app_drain``
 capability trio all ride the /mg path family); this module holds the
 semantics.
 
-Auth posture: X-API-Key with the ``app_drain`` capability AND the key
-bound to a client-app Agent (``api_keys.agent_entity_id`` → Agent entity
-whose ``data.app_id`` matches the request's ``app_id``). JWT/cookie
-sessions are operator-sovereign and skip the capability gate, so the
-handler re-checks the binding itself — drain is app-key-only.
+Auth posture — two lanes (spec §7.3):
+
+- **App-key lane** (the original, byte-identical): X-API-Key with the
+  ``app_drain`` capability AND the key bound to a client-app Agent
+  (``api_keys.agent_entity_id`` → Agent entity whose ``data.app_id``
+  matches the request's ``app_id``).
+- **Session lane** (``provisional(2026-12-14)``, ruling in
+  ``notes/webapp-write-lane-design.md`` §3/§8): on the PLATFORM SURFACE
+  ONLY, a cookie+CSRF BFF session (``g.auth_method == "web_session"``,
+  actor = operator) MAY drain — the ``app_drain`` capability check does
+  not apply (the session rides operator identity, not a key).
+  ``app_id`` is bound to the requesting ``/apps/<slug>/`` origin: the
+  Referer URL path must be ``^/apps/<app_id>/`` on the request's own
+  host (the origin IS the binding — zero new credentials in JS). The
+  CSRF layer (double-submit + Origin match) already proves same-origin
+  for the session; this binding additionally proves the CALLING APP.
+  Anything else — JWT Bearer sessions, a BFF session off the platform
+  surface (defensive seal; the cookie lane is platform-only in
+  decorators), no credential — is rejected with the same
+  ``drain_app_key_only`` code the app-key-only posture always raised.
+
+Edits by global uuid (§7.3-adjacent extension, slice 5.1c): an AMEND
+whose ``internal_uuid`` is ``core_``-prefixed resolves DIRECTLY to that
+entity (existence-checked by uuid, type-checked, merged with the same
+set semantics, NO ``refs`` write) — the post-flip appkit outbox edits
+records the app knows only by global uuid (never-drained importer-era
+entities included). CREATE records keep internal-uuid idempotency: a
+``core_``-prefixed internal uuid on a create (entity or fact) is a
+rejected — global uuids are minted only by Core at drain (spec §7.3).
+
+Provenance gains an additive ``lane`` field (``"session"`` |
+``"app_key"``) in the drain block — the P13 audit criterion; the
+session lane additionally stamps ``actor`` (the operator username).
+Additive only: consumers ignore unknown fields, pre-5.1c records
+without ``lane`` remain valid.
 
 Mapping/idempotency: the app-local internal uuid persists as
 ``data.refs.<app_id>`` on the minted entity (the ``refs.<system>``
@@ -65,8 +95,9 @@ depends on it).
 import json
 import logging
 import re
+from urllib.parse import urlparse
 
-from flask import g
+from flask import g, request
 
 from system.core import get_core
 from system.exceptions import (
@@ -218,10 +249,27 @@ def _validate_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     }
 
 
-def _drain_provenance(rec: dict, device_label: str | None) -> dict:
-    """The data.drain provenance block (schema-identical payload fields
-    plus drain metadata; absent values are omitted, not nulled)."""
-    block: dict = {}
+def _drain_provenance(
+    rec: dict,
+    device_label: str | None,
+    lane: str,
+    actor: str | None = None,
+) -> dict:
+    """The data.drain / metadata.drain provenance block (schema-identical
+    payload fields plus drain metadata; absent values are omitted, not
+    nulled).
+
+    Slice 5.1c: ``lane`` ("session" | "app_key") is stamped on every
+    record — additive, so consumers built before the field (and records
+    drained before it existed) stay valid. The session lane also stamps
+    ``actor`` (the operator username behind the BFF session) — the P13
+    audit criterion (operator attribution visible, no cross-app drain).
+    The app-key lane needs no ``actor`` stamp: its attribution already
+    rides the entity hash chain via the key → Agent binding (RFC-010).
+    """
+    block: dict = {"lane": lane}
+    if actor:
+        block["actor"] = actor
     if device_label:
         block["device"] = device_label
     for request_key, block_key in (
@@ -252,6 +300,20 @@ def _validate_fact_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     internal_uuid = rec.get("internal_uuid")
     if _bad_internal_uuid(internal_uuid):
         return "invalid internal_uuid (non-empty string, <=128 chars, no control chars)", None
+    # Facts are create-only (above), so the §7.3-adjacent global-uuid
+    # rule collapses to one rejection: a core_-prefixed internal uuid
+    # claims a Core-minted identity, but creates key on the app-local
+    # internal uuid — a prefixed key here would also pollute the
+    # metadata.refs.<app_id> idempotency namespace (a core_-prefixed
+    # fact target could never be legitimately resolved as a relation
+    # target — _resolve_fact_relation_target rejects core_ outright).
+    if uid.has_core_prefix(internal_uuid):
+        return (
+            "create with a core_-prefixed internal_uuid (global uuids "
+            "are minted by Core at drain; creates key on the app-local "
+            "internal uuid)",
+            None,
+        )
 
     rtype = rec.get("type")
     if rtype not in DRAINABLE_FACT_TYPES:  # pragma: no cover - routed
@@ -453,6 +515,8 @@ def _process_fact_record(
     device_label: str | None,
     overlay: dict,
     scope_cache: dict,
+    lane: str = "app_key",
+    actor: str | None = None,
 ) -> dict:
     """One fact record inside the soil write txn. Resolution order per
     design decision 4: (a) own-lane ref replay → duplicate via="ref";
@@ -541,7 +605,7 @@ def _process_fact_record(
         **(mint_metadata.get("refs") or {}),
         app_id: internal_uuid,
     }
-    drain_block = _drain_provenance(rec, device_label)
+    drain_block = _drain_provenance(rec, device_label, lane, actor)
     if drain_block:
         mint_metadata["drain"] = drain_block
     if not isinstance(mint_metadata.get("scopes"), list):
@@ -595,12 +659,14 @@ def _process_fact_record(
 
 
 def _authorize_app(core, app_id: str) -> None:
-    """Drain is app-key-only: the presenting key must be a restricted /
-    bound api key whose Agent is a client-app Agent matching ``app_id``.
+    """App-key lane: the presenting key must be a restricted / bound api
+    key whose Agent is a client-app Agent matching ``app_id``.
 
-    JWT/cookie sessions never reach the capability gate (operator
-    sovereignty, decorators.py) and are rejected here — they carry no
-    agent binding to drain under.
+    Called only when ``g.auth_method == "api_key"`` (the lane dispatch
+    below); the internal method re-check stays as a defensive seal so
+    the function remains self-contained. JWT/cookie sessions never
+    reach the capability gate (operator sovereignty, decorators.py) —
+    the session lane is dispatched by ``_authorize_drain_caller``.
     """
     if getattr(g, "auth_method", None) != "api_key":
         raise PermissionDenied(
@@ -644,6 +710,106 @@ def _authorize_app(core, app_id: str) -> None:
             "app_id does not match the key's enrolled app",
             {"code": "drain_app_mismatch", "expected": bound_app_id},
         )
+
+
+def _authorize_session(app_id: str) -> str | None:
+    """Session lane binding (spec §7.3 session-drain block,
+    provisional 2026-12-14): prove the CALLING APP from the request's
+    origin — ``app_id`` must equal the slug of the ``/apps/<slug>/``
+    page the request came from.
+
+    No Agent row / capability check here: the BFF session rides
+    operator identity (decorators set ``actor_type = "operator"``), so
+    origin binding + the authenticated operator ARE the authority.
+
+    The binding carrier is the **Referer** header — Origin carries no
+    path, so only Referer can name the app page. Fail closed on every
+    degenerate shape (missing Referer, non-``/apps/`` path, slug !=
+    ``app_id``, cross-host Referer) with the distinct
+    ``drain_session_origin_binding`` code — never guess. Scheme and
+    port same-origin is already proven by the CSRF layer
+    (``enforce_session_csrf``: double-submit token + Origin match),
+    which runs earlier in the auth chain; this check pins the HOST and
+    PATH dimensions CSRF does not look at.
+
+    Returns the operator attribution handle (the session user's
+    username, ``g.username``) for the provenance block.
+    """
+    referer = request.headers.get("Referer")
+    if not referer:
+        raise PermissionDenied(
+            "session drain requires a Referer origin binding (app_id "
+            "must equal the /apps/<slug>/ path of the calling app page)",
+            {
+                "code": "drain_session_origin_binding",
+                "reason": "referer missing",
+            },
+        )
+
+    parsed = urlparse(referer)
+    match = re.match(r"^/apps/([^/]+)/", parsed.path or "")
+    slug = match.group(1) if match else None
+    if slug != app_id:
+        raise PermissionDenied(
+            "session drain app_id must equal the Referer's /apps/<slug>/ "
+            "path slug (the origin IS the binding)",
+            {
+                "code": "drain_session_origin_binding",
+                "reason": (
+                    f"referer path does not bind app_id {app_id!r}"
+                ),
+            },
+        )
+
+    referer_host = (parsed.hostname or "").lower()
+    request_host = (urlparse(f"//{request.host}").hostname or "").lower()
+    if not referer_host or referer_host != request_host:
+        raise PermissionDenied(
+            "session drain Referer host must match the request host "
+            "(same-origin app binding)",
+            {
+                "code": "drain_session_origin_binding",
+                "reason": "referer host does not match the request host",
+            },
+        )
+
+    return getattr(g, "username", None)
+
+
+def _authorize_drain_caller(core, app_id: str) -> tuple[str, str | None]:
+    """Lane dispatch (spec §7.3 session-drain block, provisional
+    2026-12-14). Returns ``(lane, actor_handle)``:
+
+    - ``("app_key", None)`` — X-API-Key callers; ``_authorize_app``
+      unchanged (capability-gated, bound client-app Agent, app_id
+      matched) — byte-identical on BOTH surfaces.
+    - ``("session", <username>)`` — a cookie+CSRF BFF session on the
+      PLATFORM SURFACE ONLY, admitted with ``app_id`` bound to the
+      Referer origin (``_authorize_session``).
+
+    Everything else raises ``PermissionDenied`` with the SAME
+    ``drain_app_key_only`` code the app-key-only posture always raised:
+    JWT Bearer sessions, a BFF session off the platform surface (a
+    defensive seal — decorators.py never admits the cookie lane off the
+    platform surface, so this is unreachable through HTTP today, but the
+    seal keeps drain's own posture true to the "platform surface only"
+    ruling even if a future auth path widens), and no credential at all.
+    """
+    auth_method = getattr(g, "auth_method", None)
+    if auth_method == "api_key":
+        _authorize_app(core, app_id)
+        return "app_key", None
+    if auth_method == "web_session":
+        from ..middleware.platform import is_platform_request
+
+        if is_platform_request():
+            return "session", _authorize_session(app_id)
+    raise PermissionDenied(
+        "drain requires an enrolled client-app api key (X-API-Key with "
+        "the app_drain capability), or — on the platform surface only — "
+        "an authenticated BFF session bound to the /apps/<slug>/ origin",
+        {"code": "drain_app_key_only"},
+    )
 
 
 def _resolve_relation_target(core, app_id: str, target: str, overlay: dict):
@@ -726,7 +892,11 @@ def handle_drain(body) -> dict:
     device_label = body.device_label
 
     with get_core() as core:
-        _authorize_app(core, body.app_id)
+        # Lane dispatch (spec §7.3 session-drain block): the app-key
+        # lane is byte-identical; the session lane is platform-surface-
+        # only with the Referer origin binding. `lane`/`actor` ride the
+        # provenance blocks (entities data.drain, facts metadata.drain).
+        lane, actor = _authorize_drain_caller(core, body.app_id)
 
         # Per-record discriminator (design decision 1): the record's type
         # routes it — DRAINABLE_FACT_TYPES to the soil lane (processed in
@@ -770,6 +940,84 @@ def handle_drain(body) -> dict:
                 op = parsed["op"]
                 payload = parsed["payload"]
 
+                drain_block = _drain_provenance(rec, device_label, lane, actor)
+
+                # §7.3-adjacent extension (slice 5.1c, amended §5.2 "an
+                # edit on a global-uuid record"): an AMEND whose
+                # internal_uuid is core_-prefixed names its target
+                # DIRECTLY — the post-flip appkit outbox edits records
+                # the app hydrated from /mg queries and knows only by
+                # global uuid, including never-drained importer-era
+                # entities. Existence-checked by uuid, type-checked,
+                # merged with the same set semantics as the ref-keyed
+                # amend below — but NO refs write (a global uuid is not
+                # an app-local key; the internal-uuid idempotency
+                # mapping is left untouched). CREATE records keep
+                # internal-uuid idempotency: a core_-prefixed internal
+                # uuid on a create is a rejected (global uuids are
+                # minted only by Core at drain, spec §7.3). Failure
+                # ordering mirrors the ref-keyed amend (relations
+                # resolve before the type check).
+                if uid.has_core_prefix(internal_uuid):
+                    if op == "create":
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "create with a core_-prefixed "
+                                "internal_uuid (global uuids are minted "
+                                "by Core at drain; creates key on the "
+                                "app-local internal uuid)"
+                            ),
+                        )
+                        continue
+                    try:
+                        current = core.entity.get_by_id(internal_uuid)
+                    except ResourceNotFound:
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                f"amend for unknown global uuid: "
+                                f"{internal_uuid}"
+                            ),
+                        )
+                        continue
+                    resolved, failure = _resolve_relations(
+                        core, body.app_id, payload, entity_overlay
+                    )
+                    if failure is not None:
+                        status, reason = failure
+                        results[idx] = _result(
+                            internal_uuid, status, reason=reason
+                        )
+                        continue
+                    if current.get("type") != rtype:
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "type mismatch: entity is "
+                                f"{current.get('type')}, amend as {rtype}"
+                            ),
+                        )
+                        continue
+                    merged = {**(current.get("data") or {}), **payload}
+                    if drain_block:
+                        merged["drain"] = {
+                            **(merged.get("drain") or {}),
+                            **drain_block,
+                        }
+                    if "relations" in payload:
+                        merged["relations"] = resolved or []
+                    core.entity.update_data(internal_uuid, merged)
+                    results[idx] = _result(
+                        internal_uuid,
+                        "mapped",
+                        global_uuid=internal_uuid,
+                    )
+                    continue
+
                 # Mapping resolution first: a create replay is a
                 # duplicate (idempotent confirmation, relations already
                 # stored — skip resolution entirely); an amend without a
@@ -809,8 +1057,6 @@ def handle_drain(body) -> dict:
                         internal_uuid, status, reason=reason
                     )
                     continue
-
-                drain_block = _drain_provenance(rec, device_label)
 
                 if op == "create":
                     data = dict(payload)
@@ -892,6 +1138,8 @@ def handle_drain(body) -> dict:
                             device_label,
                             fact_overlay,
                             scope_cache,
+                            lane=lane,
+                            actor=actor,
                         )
 
         # The partition is total (every index belongs to exactly one
