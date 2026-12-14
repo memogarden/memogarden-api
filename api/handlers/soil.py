@@ -426,9 +426,16 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         # terminal verdict and provenance there (source/status/
         # resolved_at), so without it "all completed tada tasks" is
         # inexpressible (#65). Bare "metadata" is rejected as ambiguous.
+        # Slice 5.1b (design decision 13): nested paths reach sub-objects
+        # — `metadata.refs.<app_id>` is the drained-fact remap
+        # re-derivation query — and app_ids may carry dashes, so `-`
+        # joined the field charset and each dotted segment is individually
+        # double-quoted in the JSON path (SQLite accepts quoted labels
+        # for every segment the regex admits; quotes themselves are
+        # excluded, so the quoting cannot be escaped).
         if request.filters:
             for field, value in request.filters.items():
-                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", field):
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", field):
                     raise ValidationError(
                         f"Invalid filter field: {field!r} (expected plain or dotted data field name)"
                     )
@@ -444,7 +451,9 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
                     column = "data"
                     path = field
                 where_parts.append(f"json_extract({column}, ?) = ?")
-                params.append(f"$.{path}")
+                params.append(
+                    "$." + ".".join('"%s"' % seg for seg in path.split("."))
+                )
                 params.append(value)
 
         # Filter by superseded status (default: exclude superseded)

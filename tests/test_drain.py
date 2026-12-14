@@ -5,6 +5,14 @@ deferred/rejected), idempotent replay keyed on internal uuids, relation
 remap + deferral, drain-owned namespace protections, capability-gate +
 agent-binding auth, and malformed-batch 400s. The enrollment arc reuses
 test_enroll_app_local.py's recipe (intake → approve → claim).
+
+Slice 5.1b fact lane (ruling R1 + design decisions 1-10): Event/Note
+records drain into Soil — mint via the importer persistence path,
+own-lane replay via metadata.refs.<app_id> (find_fact_by_ref), and
+cross-lane ADOPT of importer-lane facts via find_fact_by_source
+(data.source_id / metadata.task_source_id + metadata.day), with
+fact-relation deferral mirroring the entity lane and an additive via
+field on fact results.
 """
 
 import json
@@ -694,3 +702,622 @@ class TestDrainSurfaces:
         response = _drain(client, app_key, _batch([_create("u-l1")]))
         assert response.status_code == 200
         assert response.get_json()["results"][0]["status"] == "mapped"
+
+
+# ============================================================================
+# 9. Fact lane (slice 5.1b, ruling R1 + design decisions 1-10)
+# ============================================================================
+
+_NOW = "2026-12-14T12:00:00+00:00"
+_DAY = "2026-12-13"
+
+
+def _soil():
+    """The flask_app fixture's soil database (conftest routes Soil.__init__
+    to the test file; resolved at call time like _app_conn)."""
+    from system.soil import get_soil
+
+    return get_soil()
+
+
+def _soil_count(_type):
+    with _soil() as soil:
+        return soil.count_items(_type)
+
+
+def _soil_fact(uuid):
+    with _soil() as soil:
+        return soil.get_fact(uuid)
+
+
+def _soil_relation(kind, source, target):
+    with _soil() as soil:
+        return soil._get_connection().execute(
+            "SELECT * FROM system_relation WHERE kind = ? "
+            "AND source = ? AND target = ?",
+            (kind, source, target),
+        ).fetchone()
+
+
+def _seed_importer_fact(_type, data, metadata):
+    """Pre-seed an importer-lane fact shaped exactly like
+    providers/tada-importer translate.py (the adopt target)."""
+    from system.soil import Fact, generate_soil_uuid
+
+    with _soil() as soil:
+        fact = Fact(
+            uuid=generate_soil_uuid(),
+            _type=_type,
+            realized_at=_NOW,
+            canonical_at=_NOW,
+            data=data,
+            metadata={"source": APP, **metadata},
+            integrity_hash=None,
+            fidelity="full",
+        )
+        return soil.create_fact(fact)
+
+
+def _importer_event_payload(source_id, day=_DAY, canonical_at=_NOW, **meta_extra):
+    """Payload shaped exactly like translate.py's Event yield (the
+    feeder's wire shape, design decision 12)."""
+    metadata = {
+        "source": APP,
+        "day": day,
+        "status": "completed",
+        "resolved_at": canonical_at,
+    }
+    metadata.update(meta_extra)
+    payload = {
+        "data": {"source_id": source_id, "title": "Task", "kind": "task"},
+        "metadata": metadata,
+    }
+    if canonical_at is not None:
+        payload["canonical_at"] = canonical_at
+    return payload
+
+
+def _fact(internal_uuid, rtype, payload, **extra):
+    rec = {
+        "internal_uuid": internal_uuid,
+        "type": rtype,
+        "op": "create",
+        "payload": payload,
+    }
+    rec.update(extra)
+    return rec
+
+
+def _event(internal_uuid, source_id, **kwargs):
+    return _fact(internal_uuid, "Event", _importer_event_payload(source_id, **kwargs))
+
+
+@pytest.fixture
+def triage_scope(client, auth_headers):
+    """The Triage scope entity (same recipe as
+    test_provider_attachments.triage_scoped) — the importer lane's
+    fail-closed policy default the fact lane must mirror."""
+    response = client.post(
+        "/mg",
+        json={"op": "create", "type": "Scope", "data": {"label": "Triage / Untrusted"}},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    # fact metadata stores bare uuids; the /mg entity uuid carries core_
+    return response.get_json()["result"]["uuid"].split("core_", 1)[-1]
+
+
+class TestDrainFactsMint:
+    def test_event_mints_mapped_with_metadata_refs_and_drain(
+        self, client, app_key, triage_scope
+    ):
+        result = _drain(
+            client, app_key, _batch([_event("ev-1::2026-12-13", "ev-1")])
+        ).get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"].startswith("soil_")
+        assert result["via"] == "mint"
+
+        fact = _soil_fact(result["global_uuid"])
+        assert fact is not None
+        assert fact._type == "Event"
+        # idempotency key + provenance ride METADATA (ruling R1)
+        assert fact.metadata["refs"][APP] == "ev-1::2026-12-13"
+        assert fact.metadata["drain"]["device"] == "test-device"
+        # payload.data untouched — no refs/drain in data
+        assert fact.data == {
+            "source_id": "ev-1",
+            "title": "Task",
+            "kind": "task",
+        }
+        # canonical_at preserved from the payload
+        assert fact.canonical_at == _NOW
+        # scope-consistency invariant (design decision 9): the importer
+        # lane's fail-closed triage stamp
+        assert fact.metadata["scopes"] == [triage_scope]
+
+    def test_canonical_at_absent_defaults_to_realized_at(
+        self, client, app_key, triage_scope
+    ):
+        result = _drain(
+            client,
+            app_key,
+            _batch([_event("ev-2", "ev-2", canonical_at=None)]),
+        ).get_json()["results"][0]
+        assert result["status"] == "mapped"
+        fact = _soil_fact(result["global_uuid"])
+        assert fact.canonical_at == fact.realized_at
+
+    def test_batch_replay_is_duplicate_with_same_uuid(
+        self, client, app_key, triage_scope
+    ):
+        records = [_event("ev-1", "ev-1"), _event("ev-2", "ev-2")]
+        first = _status_map(_drain(client, app_key, _batch(records)))
+        replay = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b2"))
+        )
+        for internal in ("ev-1", "ev-2"):
+            assert replay[internal]["status"] == "duplicate"
+            assert replay[internal]["via"] == "ref"
+            assert (
+                replay[internal]["global_uuid"]
+                == first[internal]["global_uuid"]
+            )
+        assert _soil_count("Event") == 2
+
+    def test_in_batch_duplicate_internal_uuid(self, client, app_key, triage_scope):
+        records = [_event("ev-1", "ev-1"), _event("ev-1", "ev-1")]
+        results = _drain(client, app_key, _batch(records)).get_json()["results"]
+        assert results[0]["status"] == "mapped"
+        assert results[1]["status"] == "duplicate"
+        assert results[1]["via"] == "ref"
+        assert results[1]["global_uuid"] == results[0]["global_uuid"]
+        assert _soil_count("Event") == 1
+
+    def test_mixed_batch_results_in_request_order(
+        self, client, app_key, triage_scope
+    ):
+        records = [
+            _create("u-1"),
+            _event("ev-1", "ev-1"),
+            _create("u-2"),
+            _event("ev-2", "ev-2"),
+        ]
+        body = _drain(client, app_key, _batch(records)).get_json()
+        assert [r["internal_uuid"] for r in body["results"]] == [
+            "u-1",
+            "ev-1",
+            "u-2",
+            "ev-2",
+        ]
+        assert body["results"][0]["global_uuid"].startswith("core_")
+        assert body["results"][1]["global_uuid"].startswith("soil_")
+        assert body["results"][2]["global_uuid"].startswith("core_")
+        assert body["results"][3]["global_uuid"].startswith("soil_")
+        # entity results stay byte-identical: no via field (additive on
+        # the fact lane only, design decision 6)
+        assert "via" not in body["results"][0]
+
+    def test_explicit_payload_scopes_win_over_triage(
+        self, client, app_key, triage_scope
+    ):
+        """SG-7 provider-wins: explicit payload scopes pass through
+        untouched (including a deliberate empty list), mirroring
+        _apply_scope_policy's provider-labeled short-circuit."""
+        payload = _importer_event_payload("ev-9")
+        payload["metadata"]["scopes"] = []
+        result = _drain(
+            client, app_key, _batch([_fact("ev-9", "Event", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert _soil_fact(result["global_uuid"]).metadata["scopes"] == []
+
+
+class TestDrainFactsAdopt:
+    def test_cross_lane_adopt_of_importer_event(self, client, app_key):
+        """The double-mint hazard from ruling R1: the importer already
+        drained the entry — draining the same (source_id, day) adopts the
+        existing fact instead of minting."""
+        seeded = _seed_importer_fact(
+            "Event",
+            {"source_id": "X", "title": "Task", "kind": "task"},
+            {"day": _DAY, "status": "completed", "resolved_at": _NOW},
+        )
+        result = _drain(
+            client,
+            app_key,
+            _batch([_event("X::2026-12-13", "X")]),  # importer-shaped payload
+        ).get_json()["results"][0]
+        assert result["status"] == "duplicate"
+        assert result["via"] == "adopt"
+        assert result["global_uuid"] == seeded
+        assert _soil_count("Event") == 1  # no new row
+
+    def test_adopt_is_replay_stable_across_batches(self, client, app_key):
+        """An adopted fact carries no metadata.refs — replay resolves
+        through the adopt lookup again, still idempotent."""
+        seeded = _seed_importer_fact(
+            "Event",
+            {"source_id": "X", "title": "Task", "kind": "task"},
+            {"day": _DAY, "status": "completed", "resolved_at": _NOW},
+        )
+        for batch_id in ("b1", "b2"):
+            result = _drain(
+                client,
+                app_key,
+                _batch([_event("X::2026-12-13", "X")], batch_id=batch_id),
+            ).get_json()["results"][0]
+            assert result["status"] == "duplicate"
+            assert result["global_uuid"] == seeded
+        assert _soil_count("Event") == 1
+
+    def test_adopt_with_day_picks_the_right_recurring_event(
+        self, client, app_key
+    ):
+        _seed_importer_fact(
+            "Event",
+            {"source_id": "rec", "title": "T", "kind": "task"},
+            {"day": _DAY, "status": "completed", "resolved_at": _NOW},
+        )
+        seeded_2 = _seed_importer_fact(
+            "Event",
+            {"source_id": "rec", "title": "T", "kind": "task"},
+            {"day": "2026-12-14", "status": "completed", "resolved_at": _NOW},
+        )
+        result = _drain(
+            client,
+            app_key,
+            _batch([_event("rec::2026-12-14", "rec", day="2026-12-14")]),
+        ).get_json()["results"][0]
+        assert result["status"] == "duplicate"
+        assert result["via"] == "adopt"
+        assert result["global_uuid"] == seeded_2
+        assert _soil_count("Event") == 2
+
+    def test_adopt_without_day_on_recurring_is_rejected_never_minted(
+        self, client, app_key
+    ):
+        """Design decision 5: ambiguous adopt key → rejected, NEVER a
+        mint-on-ambiguity."""
+        for day in (_DAY, "2026-12-14"):
+            _seed_importer_fact(
+                "Event",
+                {"source_id": "rec", "title": "T", "kind": "task"},
+                {"day": day, "status": "completed", "resolved_at": _NOW},
+            )
+        result = _drain(
+            client,
+            app_key,
+            _batch([_event("rec::?", "rec", day=None)]),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "ambiguous" in result["reason"]
+        assert _soil_count("Event") == 2  # nothing minted
+
+    def test_note_adopt_via_task_source_id_and_day(self, client, app_key):
+        seeded = _seed_importer_fact(
+            "Note",
+            {"description": "note body"},
+            {"day": _DAY, "task_source_id": "X"},
+        )
+        payload = {
+            "data": {"description": "note body"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "canonical_at": _NOW,
+        }
+        result = _drain(
+            client, app_key, _batch([_fact("X::2026-12-13::note", "Note", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "duplicate"
+        assert result["via"] == "adopt"
+        assert result["global_uuid"] == seeded
+        assert _soil_count("Note") == 1
+
+
+class TestDrainFactRelations:
+    def test_note_contained_by_in_batch_event(self, client, app_key, triage_scope):
+        """Event ordered before its Note in the SAME batch (the feeder's
+        topological order): both map, relation row carries soil uuids."""
+        note_payload = {
+            "data": {"description": "note body"},
+            "metadata": {
+                "source": APP,
+                "day": _DAY,
+                "task_source_id": "X",
+            },
+            "canonical_at": _NOW,
+            "relations": [
+                {"relation_type": "contained_by", "target": "X::2026-12-13"}
+            ],
+        }
+        records = [
+            _event("X::2026-12-13", "X"),
+            _fact("X::2026-12-13::note", "Note", note_payload),
+        ]
+        results = _drain(client, app_key, _batch(records)).get_json()["results"]
+        assert [r["status"] for r in results] == ["mapped", "mapped"]
+        event_uuid = results[0]["global_uuid"]
+        note_uuid = results[1]["global_uuid"]
+        row = _soil_relation("contained_by", note_uuid, event_uuid)
+        assert row is not None
+        assert row["source_type"] == "item"
+        assert row["target_type"] == "item"
+        # days-since-epoch created_at (importer runtime construction)
+        assert isinstance(row["created_at"], int)
+
+    def test_wrong_order_still_resolves_via_persisted_ref(
+        self, client, app_key, triage_scope
+    ):
+        """A Note in batch 1 whose Event lands in batch 2 defers, then
+        the retry resolves (spec §7.3 deferral, mirrored verbatim)."""
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [
+                {"relation_type": "contained_by", "target": "X::2026-12-13"}
+            ],
+        }
+        first = _drain(
+            client, app_key, _batch([_fact("X-note", "Note", note_payload)])
+        ).get_json()["results"][0]
+        assert first["status"] == "deferred"
+        assert "not yet drained" in first["reason"]
+        assert _soil_count("Note") == 0  # deferred = not applied
+
+        _drain(client, app_key, _batch([_event("X::2026-12-13", "X")], batch_id="b2"))
+        retry = _drain(
+            client,
+            app_key,
+            _batch([_fact("X-note", "Note", note_payload)], batch_id="b3"),
+        ).get_json()["results"][0]
+        assert retry["status"] == "mapped"
+
+    def test_note_relation_to_importer_event_adopted_as_target(
+        self, client, app_key
+    ):
+        """Same-batch Event was an ADOPT (importer-lane fact) — the
+        in-batch overlay records adopted uuids too, so the Note's
+        relation resolves to the adopted Event."""
+        seeded = _seed_importer_fact(
+            "Event",
+            {"source_id": "X", "title": "Task", "kind": "task"},
+            {"day": _DAY, "status": "completed", "resolved_at": _NOW},
+        )
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [
+                {"relation_type": "contained_by", "target": "X::2026-12-13"}
+            ],
+        }
+        records = [
+            _event("X::2026-12-13", "X"),
+            _fact("X-note", "Note", note_payload),
+        ]
+        results = _drain(client, app_key, _batch(records)).get_json()["results"]
+        assert [r["status"] for r in results] == ["duplicate", "mapped"]
+        assert results[0]["global_uuid"] == seeded
+        assert _soil_relation("contained_by", results[1]["global_uuid"], seeded)
+
+    def test_note_relation_to_importer_event_without_its_record(
+        self, client, app_key
+    ):
+        """The Event isn't in the batch at all — the target's own adopt
+        lookup (type-agnostic find_fact_by_source) resolves it."""
+        seeded = _seed_importer_fact(
+            "Event",
+            {"source_id": "X", "title": "Task", "kind": "task"},
+            {"day": _DAY, "status": "completed", "resolved_at": _NOW},
+        )
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [{"relation_type": "contained_by", "target": "X"}],
+        }
+        result = _drain(
+            client, app_key, _batch([_fact("X-note", "Note", note_payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert _soil_relation("contained_by", result["global_uuid"], seeded)
+
+    def test_global_soil_target_passthrough_and_unknown(
+        self, client, app_key, triage_scope
+    ):
+        event_result = _drain(
+            client, app_key, _batch([_event("X::2026-12-13", "X")])
+        ).get_json()["results"][0]
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [
+                {"relation_type": "contained_by", "target": event_result["global_uuid"]},
+                {"relation_type": "contained_by", "target": "soil_00000000-0000-4000-8000-000000000000"},
+            ],
+        }
+        result = _drain(
+            client, app_key, _batch([_fact("X-note", "Note", note_payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown global" in result["reason"]
+        assert _soil_count("Note") == 0
+
+    def test_core_prefixed_target_rejected(self, client, app_key):
+        """Facts reference facts (soil_-prefixed remap values, decision
+        12) — a core_-prefixed target has no legitimate producer and is
+        rejected outright instead of deferring forever."""
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [
+                {
+                    "relation_type": "contained_by",
+                    "target": "core_00000000-0000-4000-8000-000000000000",
+                }
+            ],
+        }
+        result = _drain(
+            client, app_key, _batch([_fact("X-note", "Note", note_payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "core entities" in result["reason"]
+        assert _soil_count("Note") == 0
+
+    def test_deferred_note_mints_nothing_across_retries(
+        self, client, app_key
+    ):
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "X"},
+            "relations": [
+                {"relation_type": "contained_by", "target": "u-never"}
+            ],
+        }
+        for batch_id in ("b1", "b2"):
+            result = _drain(
+                client,
+                app_key,
+                _batch([_fact("X-note", "Note", note_payload)], batch_id=batch_id),
+            ).get_json()["results"][0]
+            assert result["status"] == "deferred"
+        assert _soil_count("Note") == 0
+
+
+class TestDrainFactValidation:
+    def test_amend_rejected_facts_are_immutable(self, client, app_key, triage_scope):
+        _drain(client, app_key, _batch([_event("ev-1", "ev-1")]))
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _fact(
+                        "ev-1",
+                        "Event",
+                        _importer_event_payload("ev-1"),
+                        op="amend",
+                    )
+                ],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "facts are immutable" in result["reason"]
+        assert _soil_count("Event") == 1
+
+    def test_unsupported_fact_type_rejected(self, client, app_key):
+        """A baseline FACT type that is not drainable (Message) routes to
+        the entity lane's type rejection — per-record, never a 400."""
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _fact(
+                        "m-1",
+                        "Message",
+                        {"data": {"body": "hi"}},
+                    )
+                ]
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "non-drainable" in result["reason"]
+        assert _soil_count("Message") == 0
+
+    def test_metadata_collision_guards(self, client, app_key):
+        base = _importer_event_payload("ev-x")
+        cases = [
+            # drain-owned provenance namespace
+            _fact("ev-x", "Event", {**base, "metadata": {**base["metadata"], "drain": {}}}),
+            # drain-owned mapping key
+            _fact(
+                "ev-x",
+                "Event",
+                {
+                    **base,
+                    "metadata": {
+                        **base["metadata"],
+                        "refs": {APP: "sneaky"},
+                    },
+                },
+            ),
+            # refs non-object
+            _fact(
+                "ev-x",
+                "Event",
+                {**base, "metadata": {**base["metadata"], "refs": "flat"}},
+            ),
+        ]
+        results = _drain(client, app_key, _batch(cases)).get_json()["results"]
+        for r in results:
+            assert r["status"] == "rejected", r
+            assert "drain-owned" in r["reason"] or "must be an object" in r["reason"]
+        assert _soil_count("Event") == 0
+
+    def test_metadata_source_mismatch_rejected(self, client, app_key):
+        """metadata.source, when present, MUST equal app_id — a foreign
+        source would mint a fact the adopt lookup could never re-find."""
+        payload = _importer_event_payload("ev-x")
+        payload["metadata"]["source"] = "otherapp"
+        result = _drain(
+            client, app_key, _batch([_fact("ev-x", "Event", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "source" in result["reason"]
+
+    def test_unknown_payload_field_rejected(self, client, app_key):
+        """The fact payload is a closed shape (decision 2): an unknown
+        key would be silently dropped by the mint — rejected instead."""
+        payload = _importer_event_payload("ev-x")
+        payload["bogus"] = 1
+        result = _drain(
+            client, app_key, _batch([_fact("ev-x", "Event", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown payload field" in result["reason"]
+
+    @pytest.mark.parametrize(
+        "rec,fragment",
+        [
+            # payload.data required (dict)
+            (
+                _fact("ev-x", "Event", {"metadata": {"source": APP}}),
+                "payload.data must be an object",
+            ),
+            (
+                _fact("ev-x", "Event", {"data": "flat"}),
+                "payload.data must be an object",
+            ),
+            # metadata non-object
+            (
+                _fact("ev-x", "Event", {"data": {}, "metadata": "flat"}),
+                "payload.metadata must be an object",
+            ),
+            # canonical_at non-string
+            (
+                _fact("ev-x", "Event", {"data": {}, "canonical_at": 17}),
+                "canonical_at must be an ISO-8601 string",
+            ),
+            # relations entry shape (same validation as entities)
+            (
+                _fact("ev-x", "Event", {"data": {}, "relations": [{"target": ""}]}),
+                "relations",
+            ),
+            (
+                _fact("ev-x", "Event", {"data": {}, "relations": "flat"}),
+                "relations",
+            ),
+            # client timestamps
+            (
+                _fact("ev-x", "Event", {"data": {}}, client_created_at=17),
+                "client_created_at",
+            ),
+        ],
+    )
+    def test_rejected_fact_records(self, client, app_key, rec, fragment):
+        response = _drain(client, app_key, _batch([rec]))
+        assert response.status_code == 200
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected", result
+        assert fragment in result["reason"]
+        assert _soil_count("Event") == 0

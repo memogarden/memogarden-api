@@ -675,6 +675,48 @@ class TestAddVerb:
         assert r.status_code == 400
         assert "metadata" in r.get_json()["error"]["message"]
 
+    def test_query_facts_nested_metadata_filters(self, client, auth_headers):
+        """Nested dotted metadata paths address sub-objects — slice 5.1b's
+        remap re-derivation (decision 13) re-derives the drained-fact
+        mapping from `metadata.refs.<app_id>`:
+        metadata.refs.tada → json_extract(metadata, '$.refs.tada'). The
+        path builder passes dotted segments straight through, and the
+        app_id charset ([a-z0-9_-]) is JSON-path-safe as-is, dashes
+        included — no quoting needed."""
+        r = client.post("/mg", json={
+            "op": "add", "type": "Event",
+            "data": {"source_id": "mg-nested-1", "title": "Drained"},
+            "metadata": {"source": "tada", "refs": {"tada": "uid::2026-12-13"}},
+        }, headers=auth_headers)
+        assert r.status_code == 200
+
+        def query(filters):
+            return client.post("/mg", json={
+                "op": "query", "target_type": "fact", "type": "Event",
+                "filters": filters,
+            }, headers=auth_headers).get_json()["result"]
+
+        hit = query({"metadata.refs.tada": "uid::2026-12-13"})
+        ids = [f["data"]["source_id"] for f in hit["results"]]
+        assert "mg-nested-1" in ids
+
+        miss = query({"metadata.refs.tada": "other-uid"})
+        assert "mg-nested-1" not in [
+            f["data"]["source_id"] for f in miss["results"]
+        ]
+
+        # dash-bearing app_id segment (the app_id grammar allows dashes)
+        r2 = client.post("/mg", json={
+            "op": "add", "type": "Event",
+            "data": {"source_id": "mg-nested-2", "title": "Dashed"},
+            "metadata": {"source": "tada", "refs": {"my-tada-app": "u2"}},
+        }, headers=auth_headers)
+        assert r2.status_code == 200
+        dashed = query({"metadata.refs.my-tada-app": "u2"})
+        assert "mg-nested-2" in [
+            f["data"]["source_id"] for f in dashed["results"]
+        ]
+
     def test_add_unsupported_type_fails(self, client, auth_headers):
         """Test adding unsupported fact type fails."""
         response = client.post(
