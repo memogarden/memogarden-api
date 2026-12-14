@@ -297,18 +297,36 @@ def instance_health():
     platform API version, and a display name. No credential required:
     the advertisement is public plumbing.
 
+    Slice 5.1c C4 (additive, provisional(2026-12-14) flip contract §7.2):
+    when the operator has flipped at least one app (`[apps.<slug>]
+    write_lane = true` in the platform config.toml), the payload gains
+    ``apps: {<slug>: {"write_lane": true}}`` — ONLY flipped apps are
+    listed (a configured app with write_lane false is omitted, and the
+    whole ``apps`` key is omitted when none is flipped). The webapp
+    write lane activates ONLY when advertised; un-flipped payloads are
+    byte-identical to the pre-C4 shape.
+
     Returns exactly:
         {"status": "ok", "instance_id": "<uuid>",
          "identity_mode": "none" | "accounts.memogarden.net",
          "api_version": "0.11", "instance_name": "..."}
+        [+ "apps": {"<slug>": {"write_lane": true}}, …]   # flipped apps only
     """
-    return jsonify({
+    flipped_apps = {
+        slug: {"write_lane": bool(cfg.get("write_lane"))}
+        for slug, cfg in getattr(settings, "apps", {}).items()
+        if isinstance(cfg, dict) and cfg.get("write_lane")
+    }
+    payload = {
         "status": "ok",
         "instance_id": get_instance_id(),
         "identity_mode": settings.identity_mode,
         "api_version": API_VERSION,
         "instance_name": settings.instance_name,
-    }), 200
+    }
+    if flipped_apps:
+        payload["apps"] = flipped_apps
+    return jsonify(payload), 200
 
 
 @platform_bp.route("/robots.txt", methods=["GET"])
