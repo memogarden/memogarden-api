@@ -54,6 +54,14 @@ RESERVED_TOP_LEVEL_EXACT = frozenset({"/favicon.ico", "/robots.txt"})
 # else under the new surface.
 RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 
+# Served /api/v1 subsets (operator ruling 2026-12-14, artilab option A; spec
+# §11.1 annotation): the reservation protects the API's OWN surface, not a
+# wall against first-party apps — artilab's seven gated route families ride
+# the BFF cookie lane (auth + CSRF via decorators._authenticate_web_session,
+# zero new auth code). /mg verb extensions absorb these families eventually
+# (memogarden-api#110 — see the ruling); this lane retires then.
+SERVED_API_PREFIXES = ("/api/v1/artifacts", "/api/v1/documents", "/api/v1/chains")
+
 # Platform-path slug block (client-platform spec §4.2): names a hosted
 # app slug must never take, because platform routing owns them.
 PLATFORM_PATH_NAMES = frozenset({
@@ -156,9 +164,10 @@ def register_platform_middleware(app) -> None:
     None immediately so legacy behavior is untouched):
       1. Host allowlist (§11.3) — fail closed with 403 InvalidHost.
       2. Legacy redirect (RFC-019 §11.1) — /console/* 302s to /operator/*.
-      3. Reserved-path router (RFC-019 §11.1) — served-reserved passes
-         through to Flask routing; everything else (including the
-         defensively-reserved names, which are unserved) 404s.
+      3. Reserved-path router (RFC-019 §11.1) — served-reserved (plus
+         SERVED_API_PREFIXES) passes through to Flask routing; everything
+         else (including the remaining defensively-reserved names, which
+         are unserved) 404s.
     after_request — rolling session renewal: when the cookie authn lane
     (decorators.py) flagged g._mg_session_renew (a (session_jwt,
     csrf_token) pair), re-set the session cookies from that value.
@@ -194,11 +203,19 @@ def register_platform_middleware(app) -> None:
             return redirect(target, code=302)
 
         # 3. Reserved-path router (RFC-019 §11.1): served-reserved
-        #    segments / exact paths pass through to Flask routing; any
-        #    unreserved top-level path (and the defensively-reserved
-        #    ones, which are unserved) → 404.
+        #    segments / exact paths (and the narrow SERVED_API_PREFIXES
+        #    allowlist under /api/v1) pass through to Flask routing; any
+        #    unreserved top-level path (and the remaining defensively-
+        #    reserved ones, which are unserved) → 404.
         first_segment = path.lstrip("/").split("/", 1)[0]
-        if path in RESERVED_TOP_LEVEL_EXACT or first_segment in RESERVED_TOP_LEVEL:
+        if (
+            path in RESERVED_TOP_LEVEL_EXACT
+            or first_segment in RESERVED_TOP_LEVEL
+            or any(
+                path == prefix or path.startswith(prefix + "/")
+                for prefix in SERVED_API_PREFIXES
+            )
+        ):
             return None
         return jsonify({
             "error": {
