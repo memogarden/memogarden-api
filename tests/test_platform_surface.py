@@ -17,7 +17,12 @@ import jwt as pyjwt
 import pytest
 
 from api.config import APISettings, settings
-from api.middleware.platform import is_platform_request
+from api.middleware.platform import (
+    RESERVED_DEFENSIVE,
+    SERVED_API_PREFIXES,
+    SLUG_RESERVED_NAMES,
+    is_platform_request,
+)
 from utils import isodatetime
 
 # Test credentials (mirror conftest's test_user_app fixture).
@@ -453,3 +458,258 @@ def test_platform_surfaces_only_port_scoped(flask_app, monkeypatch):
     flask_app.config["PLATFORM_SURFACE"] = False
     with flask_app.test_request_context("/", base_url="http://127.0.0.1:7400/"):
         assert is_platform_request() is False
+
+
+# ============================================================================
+# Served /api/v1 prefixes on the platform surface (operator ruling 2026-12-14)
+# ============================================================================
+
+
+def test_served_api_prefixes_pinned():
+    """Drift guard: SERVED_API_PREFIXES admits ONLY artilab's three gated
+    /api/v1 families (operator AUQ 2026-12-14, artilab option A; spec §11.1
+    annotation). Defensive slug blocking of 'api' stays intact."""
+    assert SERVED_API_PREFIXES == (
+        "/api/v1/artifacts",
+        "/api/v1/documents",
+        "/api/v1/chains",
+    )
+    assert "api" in RESERVED_DEFENSIVE
+    assert "api" in SLUG_RESERVED_NAMES
+
+
+def test_served_api_artifacts_cookie_auth_and_csrf(
+    platform_client, flask_app, test_user_app, auth_headers_apikey
+):
+    """On the platform surface, /api/v1/artifacts rides the BFF cookie lane
+    (zero new auth code): unauth → 401 missing_auth, valid session cookie →
+    200, API key still blocked (operator-only), and POST /flag without
+    X-MG-CSRF → 403 csrf_failed before the route body runs."""
+    # Unauthenticated → 401 missing_auth (never router 404).
+    resp = platform_client.get("/api/v1/artifacts")
+    assert resp.status_code == 401
+    err = resp.get_json()["error"]
+    assert err["type"] == "AuthenticationError"
+    assert err["details"]["code"] == "missing_auth"
+
+    # API keys remain rejected by the operator-only _authenticate_jwt check.
+    resp = platform_client.get("/api/v1/artifacts", headers=auth_headers_apikey)
+    assert resp.status_code == 401
+
+    # Valid BFF session cookie → 200.
+    login_resp = _login(platform_client)
+    assert login_resp.status_code == 200
+    csrf = login_resp.get_json()["csrf_token"]
+
+    resp = platform_client.get("/api/v1/artifacts")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert isinstance(body["artifacts"], list)
+    assert body["total"] == 0
+
+    missing_uuid = "core_00000000-0000-0000-0000-000000000000"
+
+    # CSRF negative: session cookie present, NO X-MG-CSRF header → 403
+    # csrf_failed raised in the auth layer before the route body runs
+    # (no seeded artifact required).
+    resp = platform_client.post(
+        f"/api/v1/artifacts/{missing_uuid}/flag",
+        json={"reason": "bad ocr"},
+        headers={"Origin": SAME_ORIGIN},
+    )
+    assert resp.status_code == 403
+    err = resp.get_json()["error"]
+    assert err["type"] == "PermissionDenied"
+    assert err["details"]["code"] == "csrf_failed"
+
+    # Wrong CSRF token → 403 csrf_failed.
+    resp = platform_client.post(
+        f"/api/v1/artifacts/{missing_uuid}/flag",
+        json={"reason": "bad ocr"},
+        headers={"X-MG-CSRF": "wrong-token", "Origin": SAME_ORIGIN},
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]["details"]["code"] == "csrf_failed"
+
+    # Valid CSRF token + same-origin → passes auth + CSRF and reaches the
+    # handler (ResourceNotFound 404 for missing uuid, not 401/403/router-404).
+    resp = platform_client.post(
+        f"/api/v1/artifacts/{missing_uuid}/flag",
+        json={"reason": "bad ocr"},
+        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN},
+    )
+    assert resp.status_code == 404
+    err = resp.get_json()["error"]
+    assert err["type"] == "ResourceNotFound"
+    assert err["message"] != "unreserved top-level path"
+
+
+def test_served_api_documents_and_chains_prefixes(
+    platform_client, flask_app, test_user_app
+):
+    """All three SERVED_API_PREFIXES pass through to Flask routing on the
+    platform surface: missing uuids are auth-gated (401 unauth) and reach
+    their handler's ResourceNotFound 404 when authenticated — never the
+    platform router's 'unreserved top-level path' 404."""
+    missing_soil = "soil_00000000-0000-0000-0000-000000000000"
+    missing_core = "core_00000000-0000-0000-0000-000000000000"
+
+    bare = flask_app.test_client()
+    for path in (
+        "/api/v1/documents",
+        f"/api/v1/documents/{missing_soil}",
+        f"/api/v1/chains/{missing_soil}",
+        f"/api/v1/artifacts/{missing_core}/spans",
+        f"/api/v1/artifacts/{missing_core}/file",
+    ):
+        resp = bare.get(path)
+        assert resp.status_code == 401, path
+        assert resp.get_json()["error"]["details"]["code"] == "missing_auth", path
+
+    assert _login(platform_client).status_code == 200
+
+    # /api/v1/documents list → 200.
+    resp = platform_client.get("/api/v1/documents")
+    assert resp.status_code == 200
+    assert isinstance(resp.get_json()["documents"], list)
+
+    # /api/v1/documents/<missing> → handler ResourceNotFound (not router 404).
+    resp = platform_client.get(f"/api/v1/documents/{missing_soil}")
+    assert resp.status_code == 404
+    err = resp.get_json()["error"]
+    assert err["type"] == "ResourceNotFound"
+    assert err["message"] == "Document not found"
+
+    # /api/v1/chains/<missing> → handler ResourceNotFound (not router 404).
+    resp = platform_client.get(f"/api/v1/chains/{missing_soil}")
+    assert resp.status_code == 404
+    err = resp.get_json()["error"]
+    assert err["type"] == "ResourceNotFound"
+    assert err["message"] != "unreserved top-level path"
+
+    # /api/v1/artifacts/<missing>/spans & /file → handler ResourceNotFound.
+    for path in (
+        f"/api/v1/artifacts/{missing_core}/spans",
+        f"/api/v1/artifacts/{missing_core}/file",
+    ):
+        resp = platform_client.get(path)
+        assert resp.status_code == 404, path
+        assert resp.get_json()["error"]["type"] == "ResourceNotFound", path
+
+
+def test_unadmitted_api_paths_remain_404_on_platform(
+    platform_client, test_user_app
+):
+    """Everything under /api outside SERVED_API_PREFIXES keeps the defensive
+    404 'unreserved top-level path' on the platform surface (both unauth and
+    with a valid session cookie), including sibling-name prefix boundaries."""
+    blocked_paths = (
+        "/api",
+        "/api/other",
+        "/api/v1/transactions",
+        "/api/v1/recurrences",
+        "/api/v1/providers",
+        "/api/v1/runs",
+        "/api/v1/operator/triage",
+        "/api/v1/artifacts-evil",
+        "/api/v1/documents2",
+        "/api/v1/chains_extra",
+    )
+
+    for path in blocked_paths:
+        resp = platform_client.get(path)
+        assert resp.status_code == 404, path
+        err = resp.get_json()["error"]
+        assert err["type"] == "NotFound", path
+        assert err["message"] == "unreserved top-level path", path
+
+    # Even with an authenticated session cookie, the guard rejects before auth.
+    assert _login(platform_client).status_code == 200
+    for path in blocked_paths:
+        resp = platform_client.get(path)
+        assert resp.status_code == 404, path
+        assert resp.get_json()["error"]["message"] == "unreserved top-level path", path
+
+
+def test_served_api_surface_isolation_port_and_host(
+    flask_app, test_user_app, auth_headers, monkeypatch
+):
+    """End-to-end surface detection (PLATFORM_SURFACE=None, SERVER_PORT and
+    platform_hostnames): platform listener (:7400 and configured public host)
+    serves SERVED_API_PREFIXES over the BFF cookie lane and 404s other /api;
+    legacy listener (:8600) is byte-compatible — never consults the session
+    cookie, keeps Bearer JWT working, and keeps /api/v1/transactions live."""
+    flask_app.config["PLATFORM_SURFACE"] = None
+
+    platform_url = "http://127.0.0.1:7400"
+    legacy_url = "http://127.0.0.1:8600"
+
+    # Mint a real BFF session on the platform port.
+    plat = flask_app.test_client()
+    login_resp = plat.post(
+        "/auth/session",
+        base_url=platform_url,
+        json={"username": TEST_USERNAME, "password": TEST_PASSWORD},
+        headers={"Origin": platform_url},
+    )
+    assert login_resp.status_code == 200
+    session_jwt = _cookie_value(login_resp, "mg_app_session")
+    assert session_jwt
+
+    # Platform port (:7400): cookie auth works on /api/v1/artifacts, CSRF
+    # still gates POST /flag, and /api/v1/transactions stays defensive-404.
+    assert plat.get("/api/v1/artifacts", base_url=platform_url).status_code == 200
+    csrf_resp = plat.post(
+        "/api/v1/artifacts/core_00000000-0000-0000-0000-000000000000/flag",
+        base_url=platform_url,
+        json={"reason": "check csrf"},
+        headers={"Origin": platform_url},
+    )
+    assert csrf_resp.status_code == 403
+    assert csrf_resp.get_json()["error"]["details"]["code"] == "csrf_failed"
+
+    tx_plat = plat.get("/api/v1/transactions", base_url=platform_url)
+    assert tx_plat.status_code == 404
+    assert tx_plat.get_json()["error"]["message"] == "unreserved top-level path"
+
+    # Platform public Host header (webapp-over-tunnel mode): same behavior.
+    monkeypatch.setattr(settings, "platform_hostnames", ["garden.example.test"])
+    host_client = flask_app.test_client()
+    host_client.set_cookie("mg_app_session", session_jwt, domain="garden.example.test")
+    assert (
+        host_client.get(
+            "/api/v1/artifacts", base_url="http://garden.example.test"
+        ).status_code
+        == 200
+    )
+    tx_host = host_client.get(
+        "/api/v1/transactions", base_url="http://garden.example.test"
+    )
+    assert tx_host.status_code == 404
+    assert tx_host.get_json()["error"]["message"] == "unreserved top-level path"
+    monkeypatch.undo()
+
+    # Legacy port (:8600): byte-compatible — unauth → 401, session cookie is
+    # NOT consulted (still 401), Bearer JWT still works (200), and legacy
+    # /api/v1/transactions stays reachable (not router-404).
+    legacy = flask_app.test_client()
+    unauth = legacy.get("/api/v1/artifacts", base_url=legacy_url)
+    assert unauth.status_code == 401
+    assert unauth.get_json()["error"]["details"]["code"] == "missing_auth"
+
+    legacy.set_cookie("mg_app_session", session_jwt, domain="127.0.0.1")
+    cookie_on_legacy = legacy.get("/api/v1/artifacts", base_url=legacy_url)
+    assert cookie_on_legacy.status_code == 401
+    assert cookie_on_legacy.get_json()["error"]["details"]["code"] == "missing_auth"
+
+    jwt_on_legacy = legacy.get(
+        "/api/v1/artifacts", base_url=legacy_url, headers=auth_headers
+    )
+    assert jwt_on_legacy.status_code == 200
+
+    tx_legacy_unauth = legacy.get("/api/v1/transactions", base_url=legacy_url)
+    assert tx_legacy_unauth.status_code == 401
+    tx_legacy_jwt = legacy.get(
+        "/api/v1/transactions", base_url=legacy_url, headers=auth_headers
+    )
+    assert tx_legacy_jwt.status_code == 200
