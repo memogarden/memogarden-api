@@ -53,39 +53,54 @@ api_v1_bp.register_blueprint(providers_bp)
 
 # Register provider run reads (RFC-015 §3.2)
 from .runs import runs_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(runs_bp)
 
 # Register operator-only console reads (RFC-015 §3.3: triage, scopes overview)
 from .operator import operator_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(operator_bp)
 
 # Register artifact reads (statement-pipeline register v2 D9: listing,
 # search, detail, source access — the document trial's exit interface)
 from .artifacts import artifacts_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(artifacts_bp)
 
 # Register document reads (the remediation loop's read half: the
 # engine-generated Document facts behind artifacts — list/detail/payload)
 from .documents import documents_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(documents_bp)
 
 # Register derived-chain reads (statement register D8: the File →
 # Document(s) → Artifact(s) lineage behind one member uuid)
 from .chains import chains_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(chains_bp)
 
 # Register calendar Event review actions (RFC-014 §6: mark-occurred)
 from .events import calendar_events_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(calendar_events_bp)
 
 # Register notification lifecycle actions (withdrawal: the attention
 # object's terminal state — schemas/types/entities/notification.schema.json)
 from .notifications import notifications_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(notifications_bp)
+
+# Register trigger lifecycle verbs (Slice A N2 — the unified notification
+# layer's participation surface: apps create/update/cancel triggers,
+# memogarden-control evaluates them; memo §8/§11)
+from .triggers import triggers_bp  # noqa: E402 (blueprint wiring)
+
+api_v1_bp.register_blueprint(triggers_bp)
 
 # Register reconciliation console reads (statement coverage + row link
 # state; the writes stay on the /mg reconciliation verbs)
 from .reconciliation import reconciliation_bp  # noqa: E402 (blueprint wiring)
+
 api_v1_bp.register_blueprint(reconciliation_bp)
 
 __all__ = ["api_v1_bp"]
