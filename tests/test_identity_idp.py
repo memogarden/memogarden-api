@@ -114,11 +114,15 @@ def jwks_server(idp_keypair):
 @pytest.fixture(autouse=True)
 def idp_env(monkeypatch, jwks_server):
     """Point the idp module's discovery at the fixture endpoints and reset
-    its lazy JWKS client per test. Discovery carries the LOCAL jwks_uri
-    (so the real PyJWKClient fetches the fixture set) plus loopback
-    authorize/token endpoints (the flow tests only inspect the URL
-    string; the exchange boundary is monkeypatched per-test)."""
-    monkeypatch.setattr(idp_module, "_JWKS_CLIENT", None)
+    its JWKS cache per test. Discovery carries the LOCAL jwks_uri (so the
+    module's OWN UA'd fetch — the production path since PyJWKClient's
+    network path was removed, field fix 2026-12-16 — hits the fixture
+    server) plus loopback authorize/token endpoints (the flow tests only
+    inspect the URL string; the exchange boundary is monkeypatched
+    per-test)."""
+    monkeypatch.setattr(
+        idp_module, "_JWKS_CACHE", {"fetched_at": 0.0, "jwk_set": None}
+    )
     monkeypatch.setattr(
         idp_module,
         "get_discovery",
@@ -724,3 +728,62 @@ def test_outbound_requests_carry_named_user_agent(monkeypatch):
     assert captured["ua"] and "Python-urllib" not in captured["ua"]
     assert captured["ua"].startswith("memogarden-api/")
     assert captured["accept"] == "application/json"
+
+
+def test_jwks_fetch_uses_own_ua_no_pyjwkclient_network(idp_mode, monkeypatch):
+    """FIELD FIX 2026-12-16: the JWKS fetch must ride the module's OWN
+    UA'd fetch (PyJWKClient's internal urllib 403s at the IdP edge — the
+    operator's SSO 500). get_jwks_set goes through _fetch_json with the
+    named UA and parses with PyJWKSet (PyJWT's network path is never
+    entered); dual-slot kid selection works over the fetched set."""
+    # No monkeypatching of the fetch: get_jwks_set hits the fixture JWKS
+    # server through the REAL _fetch_json (the production code path).
+    jwk_set = idp_module.get_jwks_set(refresh=True)
+    kids = {k.key_id for k in jwk_set.keys}
+    assert kids == {"test-key-1", "test-key-stale"}
+    assert all(k.public_key_use in ("sig", None) for k in jwk_set.keys)
+
+    # And the cached path (no refresh) returns the same set.
+    again = idp_module.get_jwks_set()
+    assert again is jwk_set
+
+
+def test_signing_key_refreshes_on_kid_miss(idp_mode, idp_keypair, monkeypatch):
+    """Dual-slot rotation: a kid missing from the CACHED set triggers one
+    refresh and resolves (a freshly minted kid may postdate the cached
+    fetch)."""
+    stale_pub = (
+        ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    )
+    stale_only = {"keys": [
+        {"kty": "EC", "crv": "P-256", "kid": "test-key-stale", "use": "sig",
+         "alg": "ES256", "x": _b64url_uint(stale_pub.x),
+         "y": _b64url_uint(stale_pub.y)},
+    ]}
+    # Seed the cache with a set that lacks the fixture key's kid.
+    monkeypatch.setattr(
+        idp_module, "_JWKS_CACHE",
+        {"fetched_at": 10.0, "jwk_set": idp_module.jwt.PyJWKSet.from_dict(stale_only)},
+    )
+    token = _access_token(idp_keypair["pem"])  # kid test-key-1
+    key = idp_module._signing_key_for(token)
+    assert key.key_id == "test-key-1"
+    # The cache now holds the refreshed full set.
+    assert {k.key_id for k in idp_module._JWKS_CACHE["jwk_set"].keys} == {
+        "test-key-1", "test-key-stale",
+    }
+
+
+def test_signing_key_unknown_kid_normalized(client, idp_mode, idp_keypair):
+    """An unknown kid is a normalized jwt.InvalidTokenError → the K3 lane
+    answers 401 invalid_token (never PyJWKClientError / never a 500)."""
+    token = pyjwt.encode(
+        {"iss": ISSUER, "sub": "acc_x", "username": TEST_USERNAME,
+         "aud": WEB_CLIENT_ID, "exp": isodatetime.now_unix() + 900,
+         "iat": isodatetime.now_unix()},
+        idp_keypair["pem"], algorithm="ES256",
+        headers={"typ": "at+jwt", "kid": "not-in-jwks"},
+    )
+    resp = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 401
+    assert resp.get_json()["error"]["details"]["code"] == "invalid_token"

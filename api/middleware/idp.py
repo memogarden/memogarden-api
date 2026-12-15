@@ -170,22 +170,46 @@ def get_discovery() -> dict:
     return doc
 
 
-_JWKS_CLIENT = None
+_JWKS_CACHE: dict = {"fetched_at": 0.0, "jwk_set": None}
 
 
-def jwks_client():
-    """PyJWKClient over the IdP's jwks_uri (lazy, process-lifetime).
+def get_jwks_set(refresh: bool = False):
+    """The IdP JWK set, fetched through OUR UA'd fetch helper and cached
+    process-local for the IdP's Cache-Control TTL (300s).
 
-    PyJWT fetches the JWK set and caches it with its own 300s lifespan
-    (matching the IdP's Cache-Control) and re-fetches when a presented
-    kid is missing — dual-slot rotation (IdP spec §7.1: active + previous
-    key) is covered by kid selection across the set.
+    FIELD FIX (2026-12-16, operator SSO 500): PyJWKClient's INTERNAL
+    fetch runs bare urllib with the default Python-urllib user-agent,
+    which the IdP's Cloudflare edge 403s (same block class as the
+    discovery finding in decision-11 — the named-UA fix covered only OUR
+    fetches; PyJWKClient's network path slipped through). The fetch now
+    rides _fetch_json (named UA) and PyJWT's network path is never
+    entered: jwt.PyJWKSet.from_dict parses the fetched document and kid
+    selection happens here (dual-slot rotation, IdP spec §7.1: active +
+    previous key both live in the set).
+
+    Raises:
+        jwt.InvalidTokenError: Fetch or parse failure (normalized so
+            every caller's error mapping stays single-type).
     """
-    global _JWKS_CLIENT
-    if _JWKS_CLIENT is None:
-        jwks_uri = get_discovery()["jwks_uri"]
-        _JWKS_CLIENT = jwt.PyJWKClient(jwks_uri, lifespan=_DISCOVERY_TTL_SECONDS)
-    return _JWKS_CLIENT
+    jwks_uri = get_discovery()["jwks_uri"]
+    now = time.monotonic()
+    if (
+        not refresh
+        and _JWKS_CACHE["jwk_set"] is not None
+        and now - _JWKS_CACHE["fetched_at"] < _DISCOVERY_TTL_SECONDS
+    ):
+        return _JWKS_CACHE["jwk_set"]
+
+    try:
+        doc = _fetch_json(jwks_uri)
+        jwk_set = jwt.PyJWKSet.from_dict(doc)
+    except Exception as e:  # noqa: BLE001 — normalized below
+        logger.warning("IdP JWKS fetch failed for %s: %s", jwks_uri, e)
+        raise jwt.InvalidTokenError(f"IdP JWKS unavailable: {e}")  # noqa: B904
+
+    _JWKS_CACHE["fetched_at"] = now
+    _JWKS_CACHE["jwk_set"] = jwk_set
+    return jwk_set
 
 
 # ============================================================================
@@ -236,13 +260,26 @@ def validate_idp_access_token(token: str) -> dict:
 
 
 def _signing_key_for(token: str):
-    """JWKS signing-key lookup, normalized: PyJWKClientError (kid miss,
-    unreachable JWKS) is NOT an InvalidTokenError subclass — callers
-    map every IdP-token failure through one error type."""
-    try:
-        return jwks_client().get_signing_key_from_jwt(token)
-    except jwt.PyJWKClientError as e:
-        raise jwt.InvalidTokenError(f"IdP signing key unavailable: {e}")  # noqa: B904
+    """Resolve the IdP signing key for a token's kid over the fetched JWK
+    set (no PyJWT network path — see get_jwks_set).
+
+    Selection mirrors PyJWKClient.get_signing_key: match kid across the
+    set's sig keys; on a miss, refresh the set ONCE and retry — a kid
+    freshly minted by a rotation may postdate the cached fetch (dual-slot
+    rotation, IdP spec §7.1). Every failure is a jwt.InvalidTokenError
+    (one error type for all callers' mappings).
+    """
+    kid = jwt.get_unverified_header(token).get("kid")
+    if not kid:
+        raise jwt.InvalidTokenError("token header has no kid; cannot select the IdP signing key")
+
+    for refresh in (False, True):
+        jwk_set = get_jwks_set(refresh=refresh)
+        for jwk in jwk_set.keys:
+            if jwk.key_id == kid and jwk.public_key_use in ("sig", None):
+                return jwk
+
+    raise jwt.InvalidTokenError(f"Unable to find an IdP signing key that matches: {kid!r}")
 
 
 def looks_like_idp_token(token: str) -> bool:
@@ -599,7 +636,22 @@ def idp_callback():
         )
 
     token_resp = exchange_code(code, flow)
-    id_claims = validate_idp_id_token(token_resp["id_token"], flow["nonce"])
+    # ID-token validation failure = failed login (401 AuthenticationError),
+    # NEVER a raw 500: a validation trip here — expired token, issuer/
+    # audience mismatch, nonce echo failure, or a JWKS fetch failure
+    # (normalized to InvalidTokenError by get_jwks_set) — is the login
+    # attempt ending, not a server fault. FIELD FIX 2026-12-16: the
+    # operator's SSO check 500'd exactly here when the blocked JWKS fetch
+    # escaped as an unhandled exception; the Bearer lane already mapped
+    # InvalidTokenError to 401 — the callback now does the same.
+    try:
+        id_claims = validate_idp_id_token(token_resp["id_token"], flow["nonce"])
+    except jwt.InvalidTokenError as e:
+        logger.warning("IdP login ID-token validation failed: %s", e)
+        raise AuthenticationError(  # noqa: B904
+            "Login could not be completed (token validation failed)",
+            {"code": "idp_token_invalid"},
+        )
 
     from system.core import get_core
 
