@@ -20,6 +20,7 @@ clients are unaffected until their phases migrate. A config key
 force) lets tests and the deploy override detection.
 """
 
+import re
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -60,7 +61,39 @@ RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 # the BFF cookie lane (auth + CSRF via decorators._authenticate_web_session,
 # zero new auth code). /mg verb extensions absorb these families eventually
 # (memogarden-api#110 — see the ruling); this lane retires then.
-SERVED_API_PREFIXES = ("/api/v1/artifacts", "/api/v1/documents", "/api/v1/chains")
+#
+# K2 extension (slice spec 2026-12-15, remote-phone pairings-from-anywhere):
+# the enrollments blueprint passes as a PREFIX — the blueprint IS the family
+# (intake/status/claim public-by-design; list/approve/reject JWT-gated at
+# handler top), so every registered path under it is exactly the served set.
+# The providers push endpoint does NOT get a prefix (a bare "/api/v1/
+# providers" would also pass /run, /files and the registry reads): it is
+# matched by the exact-shape pattern below. Mechanism decision-of-record:
+# prefix entries for whole-blueprint families, exact-shape regex for
+# single-endpoint subsets; methods stay Flask-routing-owned so both surfaces
+# answer identically (405 for a wrong method, never a router 404).
+SERVED_API_PREFIXES = (
+    "/api/v1/artifacts",
+    "/api/v1/documents",
+    "/api/v1/chains",
+    "/api/v1/enrollments",
+)
+
+# Exact-shape served paths (K2, slice spec 2026-12-15): POST
+# /api/v1/providers/<name>/push — the phone's key-gated ingest endpoint
+# (RFC-018 provider keys carrying the provider_push capability). One
+# segment for <name> (same shape Flask routing accepts); /files (the
+# artifact_write lane) and /run deliberately stay fail-closed.
+_SERVED_API_PATH_PATTERN = re.compile(r"^/api/v1/providers/[^/]+/push$")
+
+
+def is_served_api_path(path: str) -> bool:
+    """True when path is one of the platform surface's served /api/v1
+    subsets: a SERVED_API_PREFIXES prefix (whole-blueprint families) or
+    an exact-shape pattern (single-endpoint subsets)."""
+    if any(path == p or path.startswith(p + "/") for p in SERVED_API_PREFIXES):
+        return True
+    return _SERVED_API_PATH_PATTERN.fullmatch(path) is not None
 
 # Platform-path slug block (client-platform spec §4.2): names a hosted
 # app slug must never take, because platform routing owns them.
@@ -203,18 +236,16 @@ def register_platform_middleware(app) -> None:
             return redirect(target, code=302)
 
         # 3. Reserved-path router (RFC-019 §11.1): served-reserved
-        #    segments / exact paths (and the narrow SERVED_API_PREFIXES
-        #    allowlist under /api/v1) pass through to Flask routing; any
-        #    unreserved top-level path (and the remaining defensively-
-        #    reserved ones, which are unserved) → 404.
+        #    segments / exact paths (and the narrow served /api/v1
+        #    subsets — is_served_api_path: prefix families + the
+        #    exact-shape push pattern) pass through to Flask routing;
+        #    any unreserved top-level path (and the remaining
+        #    defensively-reserved ones, which are unserved) → 404.
         first_segment = path.lstrip("/").split("/", 1)[0]
         if (
             path in RESERVED_TOP_LEVEL_EXACT
             or first_segment in RESERVED_TOP_LEVEL
-            or any(
-                path == prefix or path.startswith(prefix + "/")
-                for prefix in SERVED_API_PREFIXES
-            )
+            or is_served_api_path(path)
         ):
             return None
         return jsonify({

@@ -22,6 +22,7 @@ from api.middleware.platform import (
     SERVED_API_PREFIXES,
     SLUG_RESERVED_NAMES,
     is_platform_request,
+    is_served_api_path,
 )
 from utils import isodatetime
 
@@ -466,16 +467,36 @@ def test_platform_surfaces_only_port_scoped(flask_app, monkeypatch):
 
 
 def test_served_api_prefixes_pinned():
-    """Drift guard: SERVED_API_PREFIXES admits ONLY artilab's three gated
-    /api/v1 families (operator AUQ 2026-12-14, artilab option A; spec §11.1
-    annotation). Defensive slug blocking of 'api' stays intact."""
+    """Drift guard: SERVED_API_PREFIXES admits ONLY the artilab gated
+    families (operator AUQ 2026-12-14, artilab option A; spec §11.1
+    annotation) plus the K2 enrollments family (slice spec 2026-12-15:
+    fresh pairings from anywhere). Defensive slug blocking of 'api' stays
+    intact."""
     assert SERVED_API_PREFIXES == (
         "/api/v1/artifacts",
         "/api/v1/documents",
         "/api/v1/chains",
+        "/api/v1/enrollments",
     )
     assert "api" in RESERVED_DEFENSIVE
     assert "api" in SLUG_RESERVED_NAMES
+
+
+def test_served_api_push_pattern_pinned():
+    """Drift guard: the exact-shape served pattern is ONLY the push
+    endpoint — /files (artifact_write) and /run stay fail-closed on the
+    platform surface (K2, slice spec 2026-12-15)."""
+    assert is_served_api_path("/api/v1/providers/mg-android/push") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/files") is False
+    assert is_served_api_path("/api/v1/providers/mg-android/run") is False
+    assert is_served_api_path("/api/v1/providers") is False
+    assert is_served_api_path("/api/v1/providers/mg-android") is False
+    assert is_served_api_path("/api/v1/providers/mg-android/push/extra") is False
+    assert is_served_api_path("/api/v1/providers/a/b/push") is False
+    assert is_served_api_path("/api/v1/enrollments") is True
+    assert is_served_api_path("/api/v1/enrollments/xyz/claim") is True
+    assert is_served_api_path("/api/v1/enrollments-bogus") is False
+    assert is_served_api_path("/api/v1/facts") is False
 
 
 def test_served_api_artifacts_cookie_auth_and_csrf(
@@ -713,3 +734,299 @@ def test_served_api_surface_isolation_port_and_host(
         "/api/v1/transactions", base_url=legacy_url, headers=auth_headers
     )
     assert tx_legacy_jwt.status_code == 200
+
+
+# ============================================================================
+# K2: the phone's public API subset on the platform surface (slice spec
+# 2026-12-15): POST /api/v1/providers/<name>/push (key-gated, provider_push)
+# + the /api/v1/enrollments family (public intake/status/claim; JWT-gated
+# list/approve/reject). Legacy :8600 semantics unchanged — the SAME handlers
+# answer on both surfaces.
+#
+# These tests use REAL surface detection (PLATFORM_SURFACE=None): the
+# legacy client rides base_url 127.0.0.1:8600, the platform client the
+# mg.ngjunsiang.me public hostname — the same mechanism the tunnel requests
+# take. (The PLATFORM_SURFACE=True force is app-global, so a forced app
+# cannot host both lanes in one test.)
+# ============================================================================
+
+_MG_HOST = "mg.ngjunsiang.me"
+_PLATFORM_URL = f"http://{_MG_HOST}"
+_LEGACY_URL = "http://127.0.0.1:8600"
+
+
+@pytest.fixture
+def k2_clients(flask_app, monkeypatch):
+    """(legacy_client, platform_client) via hostname/port surface
+    detection: settings.platform_hostnames pinned to the K2 public
+    hostname, PLATFORM_SURFACE detection reset to auto."""
+    flask_app.config["PLATFORM_SURFACE"] = None
+    monkeypatch.setattr(settings, "platform_hostnames", [_MG_HOST])
+    return flask_app.test_client(), flask_app.test_client()
+
+
+def _register_push_provider(client, auth_headers_bearer, name="mg-k2"):
+    """Register the push provider on the LEGACY lane (registration is not
+    part of the served subset); the fixtures share one app DB, so the
+    platform surface sees it."""
+    payload = {
+        "name": name,
+        "transport": "push",
+        "description": "k2 platform subset test provider",
+    }
+    response = client.post("/api/v1/providers", json=payload,
+                           headers=auth_headers_bearer, base_url=_LEGACY_URL)
+    assert response.status_code == 201, response.get_json()
+    return response.get_json()
+
+
+def _mint_restricted_key(client, auth_headers_bearer, capabilities):
+    """Mint a restricted key on the LEGACY lane (the api-keys surface is
+    legacy-only)."""
+    response = client.post("/api-keys/", json={
+        "name": "k2-phone-lane", "capabilities": list(capabilities),
+    }, headers=auth_headers_bearer, base_url=_LEGACY_URL)
+    assert response.status_code == 201, response.get_json()
+    return {"X-API-Key": response.get_json()["key"],
+            "Content-Type": "application/json"}
+
+
+def _push_event():
+    return {"type": "Message", "data": {"text": "k2 platform subset push"}}
+
+
+def test_k2_push_reachable_and_auth_semantics(
+    k2_clients, test_user_app, auth_headers
+):
+    """POST /api/v1/providers/<name>/push passes the router on the platform
+    surface with EXACTLY the legacy auth semantics: unauth → 401, restricted
+    key without provider_push → 403 capability_denied, restricted key with
+    provider_push and an unrestricted key reach the handler (404 unknown
+    provider), Bearer JWT reaches the handler."""
+    legacy, platform = k2_clients
+    # Unauthenticated → the v1 auth gate (never the router 404).
+    resp = platform.post("/api/v1/providers/x/push", json={"events": []},
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 401
+    err = resp.get_json()["error"]
+    assert err["type"] == "AuthenticationError"
+    assert err["details"]["code"] == "missing_auth"
+
+    # Restricted key WITHOUT provider_push → capability gate (proves router
+    # pass-through reached the auth layer + E3 check).
+    no_push_key = _mint_restricted_key(legacy, auth_headers, ["mg_api"])
+    resp = platform.post("/api/v1/providers/x/push",
+                         json={"events": []}, headers=no_push_key,
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 403
+    err = resp.get_json()["error"]
+    assert err["type"] == "PermissionDenied"
+    assert err["details"]["code"] == "capability_denied"
+
+    # Restricted key WITH provider_push reaches the handler: unknown
+    # provider → handler ResourceNotFound 404 (not the router 404).
+    push_key = _mint_restricted_key(legacy, auth_headers, ["provider_push"])
+    resp = platform.post("/api/v1/providers/never-registered/push",
+                         json={"events": [_push_event()]}, headers=push_key,
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 404
+    err = resp.get_json()["error"]
+    assert err["type"] == "ResourceNotFound"
+
+    # Unrestricted key + Bearer JWT also reach the handler (unknown provider
+    # 404 — auth passed).
+    unrestricted = _mint_restricted_key(legacy, auth_headers, [])
+    resp = platform.post("/api/v1/providers/never-registered/push",
+                         json={"events": [_push_event()]},
+                         headers=unrestricted, base_url=_PLATFORM_URL)
+    assert resp.status_code == 404
+    resp = platform.post("/api/v1/providers/never-registered/push",
+                         json={"events": [_push_event()]},
+                         headers=auth_headers, base_url=_PLATFORM_URL)
+    assert resp.status_code == 404
+
+
+def test_k2_push_happy_path_on_platform(
+    k2_clients, test_user_app, auth_headers
+):
+    """Full push arc on the platform surface with a provider_push key: the
+    SAME handler as the legacy surface (RFC-018 phone lane, at-least-once
+    delivery, triggered_by_key attribution)."""
+    legacy, platform = k2_clients
+    _register_push_provider(legacy, auth_headers, name="mg-k2")
+    push_key = _mint_restricted_key(legacy, auth_headers, ["provider_push"])
+    resp = platform.post("/api/v1/providers/mg-k2/push",
+                         json={"events": [_push_event()]}, headers=push_key,
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 200, resp.get_json()
+    body = resp.get_json()
+    assert body["status"] == "success"
+    assert body["detail"]["facts_inserted"] == 1
+    assert body["facts"][0]["deduped"] is False
+
+    # Wrong method → Flask 405 on BOTH surfaces (methods are
+    # Flask-routing-owned; the router never 404s an admitted path).
+    assert platform.get("/api/v1/providers/mg-k2/push",
+                        base_url=_PLATFORM_URL).status_code == 405
+    assert legacy.get("/api/v1/providers/mg-k2/push",
+                      base_url=_LEGACY_URL).status_code == 405
+
+
+def test_k2_enrollments_family_on_platform(k2_clients, test_user_app, auth_headers):
+    """/api/v1/enrollments + its family pass the router on the platform
+    surface: intake public-by-design (validation 400 on {}, 201 happy path),
+    status/claim reachable (404 unknown id), review verbs JWT-gated (401
+    unauth, 200 with Bearer)."""
+    legacy, platform = k2_clients
+    # Intake: empty body → handler validation error (NOT router 404).
+    resp = platform.post("/api/v1/enrollments", json={}, base_url=_PLATFORM_URL)
+    assert resp.status_code == 400
+    assert resp.get_json()["error"]["type"] == "ValidationError"
+
+    # Intake happy path: 201 with a claim token.
+    resp = platform.post("/api/v1/enrollments", json={
+        "provider_name": "k2-phone",
+        "display_name": "K2 platform phone",
+    }, base_url=_PLATFORM_URL)
+    assert resp.status_code == 201, resp.get_json()
+    manifest = resp.get_json()
+    enrollment_id = manifest["id"]
+    claim_token = manifest["claim_token"]
+
+    # Status poll: public.
+    resp = platform.get(f"/api/v1/enrollments/{enrollment_id}",
+                        base_url=_PLATFORM_URL)
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "pending"
+
+    # Unknown id → handler ResourceNotFound.
+    missing = "00000000-0000-0000-0000-000000000000"
+    resp = platform.get(f"/api/v1/enrollments/{missing}", base_url=_PLATFORM_URL)
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "ResourceNotFound"
+
+    # Review verbs: JWT-gated — unauth → 401.
+    resp = platform.get("/api/v1/enrollments", base_url=_PLATFORM_URL)
+    assert resp.status_code == 401
+    resp = platform.post(f"/api/v1/enrollments/{enrollment_id}/approve",
+                         json={}, base_url=_PLATFORM_URL)
+    assert resp.status_code == 401
+    resp = platform.post(f"/api/v1/enrollments/{enrollment_id}/reject",
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 401
+
+    # CSRF-lane ruling (K2 record): the family rides key/public lanes —
+    # enforce_session_csrf applies ONLY to BFF-cookie-authenticated unsafe
+    # requests. A cookie-lane approve without X-MG-CSRF → 403 csrf_failed;
+    # X-API-Key/Bearer lanes never consult cookies → no CSRF.
+    login_resp = platform.post(
+        "/auth/session", base_url=_PLATFORM_URL,
+        json={"username": TEST_USERNAME, "password": TEST_PASSWORD},
+        headers={"Origin": _PLATFORM_URL},
+    )
+    assert login_resp.status_code == 200
+    resp = platform.post(f"/api/v1/enrollments/{enrollment_id}/approve",
+                         json={}, base_url=_PLATFORM_URL)
+    assert resp.status_code == 403
+    err = resp.get_json()["error"]
+    assert err["type"] == "PermissionDenied"
+    assert err["details"]["code"] == "csrf_failed"
+
+    # With Bearer JWT: list 200; approve 200 ({} = approve as-requested).
+    resp = platform.get("/api/v1/enrollments", headers=auth_headers,
+                        base_url=_PLATFORM_URL)
+    assert resp.status_code == 200
+    resp = platform.post(f"/api/v1/enrollments/{enrollment_id}/approve",
+                         json={}, headers=auth_headers, base_url=_PLATFORM_URL)
+    assert resp.status_code == 200, resp.get_json()
+
+    # Claim (public, single-show) completes the pairing from the platform
+    # surface.
+    resp = platform.post(f"/api/v1/enrollments/{enrollment_id}/claim",
+                         json={"claim_token": claim_token},
+                         base_url=_PLATFORM_URL)
+    assert resp.status_code == 200, resp.get_json()
+    assert resp.get_json()["provider_name"] == "k2-phone"
+
+
+def test_k2_fail_closed_paths_remain_router_404(
+    k2_clients, test_user_app, auth_headers
+):
+    """Everything OUTSIDE the K2 subset stays fail-closed on the platform
+    surface — authenticated or not: /files and /run (sibling push-provider
+    lanes), the bare providers prefix, and unrelated /api/v1 families."""
+    legacy, platform = k2_clients
+    blocked = (
+        "/api/v1/providers/mg-k2/files",
+        "/api/v1/providers/mg-k2/run",
+        "/api/v1/providers",
+        "/api/v1/providers/mg-k2",
+        "/api/v1/providers/mg-k2/push/extra",
+        "/api/v1/facts",
+        "/api/v1/transactions",
+    )
+    for path in blocked:
+        resp = platform.get(path, base_url=_PLATFORM_URL)
+        assert resp.status_code == 404, path
+        assert resp.get_json()["error"]["message"] == "unreserved top-level path", path
+
+    # POST variant of the same fail-closed set (the methods the phone or a
+    # provider would actually use), authenticated.
+    for path in (
+        "/api/v1/providers/mg-k2/files",
+        "/api/v1/providers/mg-k2/run",
+        "/api/v1/facts",
+    ):
+        resp = platform.post(path, json={}, headers=auth_headers,
+                             base_url=_PLATFORM_URL)
+        assert resp.status_code == 404, path
+        assert resp.get_json()["error"]["message"] == "unreserved top-level path", path
+
+    # Host allowlist still gates FIRST on the platform surface: a request
+    # arriving on the platform PORT with a forged Host 403s even on an
+    # admitted path (the rebinding defense — §11.3; a forged Host on the
+    # tunnel hostname instead fails surface detection and rides the legacy
+    # lane, which is its own pre-existing posture).
+    resp = platform.post(
+        "/api/v1/providers/x/push", json={"events": []},
+        headers={"Host": "evil.example.com"}, base_url="http://127.0.0.1:7400",
+    )
+    assert resp.status_code == 403
+    assert resp.get_json()["error"]["type"] == "InvalidHost"
+
+    # And the same blocked paths on the legacy lane were ALWAYS served
+    # (files/run reach handlers; unknown provider → handler 404) — the
+    # legacy superset is untouched.
+    resp = legacy.post("/api/v1/providers/never-registered/files",
+                       headers=auth_headers, base_url=_LEGACY_URL)
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "ResourceNotFound"
+    resp = legacy.get("/api/v1/transactions", headers=auth_headers,
+                      base_url=_LEGACY_URL)
+    assert resp.status_code == 200
+
+
+def test_k2_legacy_lane_byte_identical(k2_clients, test_user_app, auth_headers):
+    """The legacy surface keeps its existing superset: push + enrollments
+    were ALREADY reachable there and keep the same auth semantics; nothing
+    about the K2 router extension touches the legacy lane."""
+    legacy, platform = k2_clients
+    # Push: legacy lane already required auth (v1 before_request) — 401
+    # unauth, handler 404 unknown provider with JWT.
+    resp = legacy.post("/api/v1/providers/x/push", json={"events": []},
+                       base_url=_LEGACY_URL)
+    assert resp.status_code == 401
+    resp = legacy.post("/api/v1/providers/never-registered/push",
+                       json={"events": [_push_event()]}, headers=auth_headers,
+                       base_url=_LEGACY_URL)
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "ResourceNotFound"
+
+    # Enrollments: intake 201, review JWT-gated (unchanged behavior).
+    resp = legacy.post("/api/v1/enrollments", json={
+        "provider_name": "legacy-k2",
+        "display_name": "legacy lane K2",
+    }, base_url=_LEGACY_URL)
+    assert resp.status_code == 201
+    resp = legacy.get("/api/v1/enrollments", base_url=_LEGACY_URL)
+    assert resp.status_code == 401
