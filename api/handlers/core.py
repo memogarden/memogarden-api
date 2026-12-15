@@ -548,7 +548,11 @@ def handle_query(request: QueryRequest, actor: str) -> dict:
     documented `{"_type": T}` filter resolves as the type filter; every
     other key is a data-field equality match (find_by_data's path rule —
     [A-Za-z0-9_.]+, dotted segments = nested paths). All filters are
-    WHERE-level, so filtering happens BEFORE pagination.
+    WHERE-level, so filtering happens BEFORE pagination. Fact queries
+    (target_type="fact", handle_query_facts) mirror this contract —
+    `type` and `filters._type` resolve as the item._type filter there
+    too (#111) — but with their own data-field path rule
+    ([A-Za-z_][A-Za-z0-9_.-]*, plus the reserved `metadata.` prefix).
 
     Args:
         request: Validated QueryRequest

@@ -396,8 +396,15 @@ def handle_get_fact(request: GetRequest, actor: str) -> dict:
 def handle_query_facts(request: QueryRequest, actor: str) -> dict:
     """Handle query verb - query facts with filters.
 
-    Session 2: Basic type filter and pagination only.
-    Filters are applied to item._type.
+    Filters mirror the entity contract (handle_query, #111): both the
+    top-level `type` and the documented `{"_type": T}` filter resolve as
+    the item._type filter (disagreeing values are rejected with 400);
+    every other key is a data-field equality match on fact `data` (dotted
+    keys address nested fields; the reserved `metadata.` prefix addresses
+    the metadata column). All filters are WHERE-level, so filtering
+    happens BEFORE pagination. RFC-011 §4.9: results are visibility-
+    filtered after fetch (SG-10) — `total` reflects the fetched set,
+    `count` what is returned.
 
     Args:
         request: Validated QueryRequest
@@ -411,10 +418,27 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         where_parts = []
         params = []
 
+        # #111: resolve the documented {"_type": T} filter as the type
+        # filter, parity with the entity branch of handle_query — fact
+        # data carries no _type field, so letting it fall through to
+        # data-field equality would match nothing.
+        type_filter = request.type
+        data_filters: dict = {}
+        for field, value in (request.filters or {}).items():
+            if field == "_type":
+                if type_filter and type_filter != value:
+                    raise ValidationError(
+                        "conflicting type filters: 'type' and filters._type disagree",
+                        {"type": type_filter, "filters._type": value},
+                    )
+                type_filter = type_filter or value
+                continue
+            data_filters[field] = value
+
         # Filter by type
-        if request.type:
+        if type_filter:
             where_parts.append("_type = ?")
-            params.append(request.type)
+            params.append(type_filter)
 
         # RFC-010: equality filters on fact data fields (fully parameterized
         # json_extract paths; dotted keys address nested fields, e.g.
@@ -433,8 +457,8 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         # double-quoted in the JSON path (SQLite accepts quoted labels
         # for every segment the regex admits; quotes themselves are
         # excluded, so the quoting cannot be escaped).
-        if request.filters:
-            for field, value in request.filters.items():
+        if data_filters:
+            for field, value in data_filters.items():
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", field):
                     raise ValidationError(
                         f"Invalid filter field: {field!r} (expected plain or dotted data field name)"
