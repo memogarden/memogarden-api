@@ -543,6 +543,56 @@ class TestTriggerSyntax:
         details = response.get_json()["error"]["details"]
         assert details["code"] == "rrule_unresolvable"
 
+    def test_recurrence_target_is_its_own_rule(self, client, auth_headers):
+        """Slice B survey gap: a Recurrence-typed target IS the series
+        rule (the Recurrence schema: "a rule + anchor" — tada series
+        templates are the first conformers). The rrule_ref indirection
+        is meaningless there: no resolution is demanded, the anchor
+        check still applies, and slots derive from the target's own
+        rrule (the control evaluator mirrors this)."""
+        from system.core import get_core
+
+        with get_core() as core:
+            rec = core.entity.create(
+                "Recurrence",
+                data={
+                    "source_id": "series-self",
+                    "title": "Water the garden (series)",
+                    "rrule": "FREQ=DAILY",
+                    "start_at": "2026-12-20T09:00:00Z",
+                },
+            )
+        body = _trigger_body(
+            source_key="series-self:slot",
+            target=f"core_{rec}",
+            condition=_condition(kind="recurrence_slot"),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 201, response.get_json()
+
+    def test_recurrence_target_bad_anchor_still_400(self, client, auth_headers):
+        """The Recurrence-target exemption covers ONLY the rule
+        indirection — a malformed anchor datetime is still refused."""
+        from system.core import get_core
+
+        with get_core() as core:
+            rec = core.entity.create(
+                "Recurrence",
+                data={
+                    "source_id": "series-bad-anchor",
+                    "title": "Broken anchor",
+                    "rrule": "FREQ=DAILY",
+                    "start_at": "not-a-datetime",
+                },
+            )
+        body = _trigger_body(
+            source_key="series-bad:slot",
+            target=f"core_{rec}",
+            condition=_condition(kind="recurrence_slot"),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+
     def test_absolute_without_target_legal(self, client, auth_headers):
         body = _trigger_body(
             source_key="pack:at",

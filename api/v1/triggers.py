@@ -127,7 +127,13 @@ def _validate_condition_against_target(core, condition, target_plain) -> None:
     otherwise silently never fire (fail-closed). target_field /
     recurrence_slot conditions REQUIRE a target (syntax doc §6);
     datetime-bearing fields must parse when present (absence IS the
-    state — floating targets are legal)."""
+    state — floating targets are legal).
+
+    Recurrence-typed targets ARE their own series rule (the Recurrence
+    schema: "a rule + anchor" — tada series templates are the first
+    conformers): the rrule_ref indirection is meaningless there and the
+    resolution step is skipped (the anchor check still applies). Slice B
+    survey-gap decision; the control evaluator mirrors this."""
     if condition_needs_target(condition) and target_plain is None:
         raise ValidationError(
             "this condition reads live target state and requires target_uuid",
@@ -135,7 +141,8 @@ def _validate_condition_against_target(core, condition, target_plain) -> None:
         )
     if target_plain is None:
         return
-    target_data = core.entity.get_by_id(target_plain).get("data") or {}
+    target = core.entity.get_by_id(target_plain)
+    target_data = target.get("data") or {}
 
     at_time = condition.get("at_time") or {}
     if at_time.get("kind") == "target_field":
@@ -148,6 +155,10 @@ def _validate_condition_against_target(core, condition, target_plain) -> None:
             at_time.get("anchor_field"),
             f"target.{at_time.get('anchor_field')}",
         )
+        if target.get("type") == "Recurrence":
+            # The target IS the rule — slots derive from its own
+            # rrule + anchor; no indirection field is consulted.
+            return
         rrule_field = at_time.get("rrule_ref")
         rule_uid = target_data.get(rrule_field)
         if not rule_uid:
