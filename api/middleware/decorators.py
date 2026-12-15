@@ -42,11 +42,16 @@ def _authenticate_request():
        §11.4) — platform-surface requests only; RFC-019 §3.4: a
        password-minted session is an operator credential
 
+    K3 (slice spec 2026-12-15): a Bearer that fails local-JWT validation
+    but discriminates as an IdP access token (iss match, IdP mode only)
+    authenticates via the IdP-token lane (g.auth_method "idp_token") —
+    same operator-grade authority as the JWT lane.
+
     Stores authenticated user information in flask.g:
     - g.user_id: User ID (UUID)
     - g.username: Username
     - g.is_admin: Admin status
-    - g.auth_method: "jwt", "api_key", or "web_session"
+    - g.auth_method: "jwt", "api_key", "web_session", or "idp_token"
     - g.actor: Audit identity (RFC-010) — Agent entity uuid for
       bound-key requests, username otherwise
     - g.actor_type: "agent" (bound key), "api_key" (unbound key),
@@ -88,6 +93,19 @@ def _authenticate_request():
             logger.warning("JWT token expired")
             raise AuthenticationError("Token has expired", {"code": "token_expired"})  # noqa: B904
         except jwt.InvalidTokenError as e:
+            # K3 IdP-token lane (slice spec 2026-12-15): a presented Bearer
+            # that fails local validation may be an IdP access token —
+            # discriminate on iss (local tokens carry none; the IdP always
+            # stamps its issuer). Only engages in IdP mode; a failed IdP
+            # validation 401s with the SAME "Invalid token" shape as a
+            # failed local JWT — the lanes never widen the error surface.
+            # Discrimination order decision-of-record: local HS256 first
+            # (secret-validated), then IdP ES256 when the UNVERIFIED iss
+            # matches the configured issuer (unverified decoding is
+            # discrimination only — whichever lane validates still checks
+            # the signature), else the unchanged local-lane error.
+            if _try_authenticate_idp_token(token_str):
+                return  # Authentication succeeded via the IdP lane
             logger.warning(f"Invalid JWT token: {e}")
             raise AuthenticationError("Invalid token", {"code": "invalid_token"})  # noqa: B904
 
@@ -247,14 +265,85 @@ def _authenticate_web_session():
     return None  # lane does not apply
 
 
+def _try_authenticate_idp_token(token_str: str) -> bool:
+    """K3 IdP-token lane (slice spec 2026-12-15): authenticate a Bearer
+    that is an IdP ACCESS token as the operator.
+
+    Engagement (decision-of-record): only when identity_mode selects the
+    IdP AND the token's UNVERIFIED iss equals the configured issuer —
+    local tokens never carry iss, so a present-and-matching iss is the
+    discriminator. Signature verification happens here (validate_idp_
+    access_token: ES256 via the IdP JWKS, typ at+jwt, iss strict-equal,
+    exp, aud ∈ settings.identity_token_audiences — the web client and
+    the RFC 8628 device client are both accepted; the set is config,
+    decision-of-record provisional(2026-12-15)).
+
+    The mapped principal is the operator via the SAME single-operator
+    rule K1 uses (service.get_admin_user — exactly one admin row), with
+    g.user_id set to the CORE user uuid (the IdP sub acc_* is not a Core
+    uuid). Authority: identical to the JWT lane — actor_type "operator",
+    grants None (sovereignty); never wider than the operator lane holds.
+
+    Returns:
+        True when the lane authenticated the request (flask.g populated).
+
+        False when the token is not an IdP token (no iss match, none-
+        mode) — the caller keeps its own error path with unchanged
+        shapes. A PRESENT-iss-matching token that FAILS validation
+        raises AuthenticationError (the presented credential failed as
+        its own format — no silent fallback to another lane).
+    """
+    # Lazy imports: decorators.py is imported early (events.py imports it);
+    # the idp module pulls Flask blueprints + web_session — same pattern as
+    # the platform/web_session lazy imports above.
+    from . import idp as idp_module
+
+    try:
+        looks_idp = idp_module.looks_like_idp_token(token_str)
+    except Exception:  # noqa: BLE001 — discrimination must never crash auth
+        return False
+    if not looks_idp:
+        return False
+
+    # A presented-iss-matching token that FAILS validation is exactly the
+    # local lane's failure: AuthenticationError 401, SAME "Invalid token"
+    # shape (never a raw PyJWT error 500, never a silent fallback).
+    try:
+        claims = idp_module.validate_idp_access_token(token_str)
+    except jwt.InvalidTokenError as e:
+        logger.warning(f"IdP token validation failed: {e}")
+        raise AuthenticationError("Invalid token", {"code": "invalid_token"})  # noqa: B904
+
+    with get_core() as core:
+        user = idp_module.resolve_operator_user(
+            core._conn, claims["sub"], claims.get("username", "")
+        )
+
+    g.user_id = user.id
+    g.username = user.username
+    g.is_admin = user.is_admin
+    g.auth_method = "idp_token"
+    g.actor = user.username
+    g.actor_type = "operator"
+    # Operator sovereignty, identical to the JWT lane (RFC-011 SG-11)
+    g.grants = None
+
+    logger.debug(
+        "IdP token authentication successful for user %s (idp_sub=%s)",
+        g.username, claims["sub"],
+    )
+    return True
+
+
 def _authenticate_jwt():
     """
     Operator authentication for sensitive operations — the operator
     credential in ANY format (client-platform spec §10.3/§10.6): a
-    password-derived Bearer JWT (the v1 format) or, on the platform
-    surface only, the BFF web session cookie (RFC-019 §3.4: a password-
-    minted session is an operator credential). API keys are never
-    accepted here.
+    password-derived Bearer JWT (the v1 format), an IdP access token
+    (K3 lane — the §10.2 enroll-app flow presents the device-flow
+    token here), or, on the platform surface only, the BFF web session
+    cookie (RFC-019 §3.4: a password-minted session is an operator
+    credential). API keys are never accepted here.
 
     Phase 2 makes exactly the enrollment review verbs cookie-reachable on
     the platform surface (the /auth/enrollments twin); phase 6 will
@@ -317,6 +406,18 @@ def _authenticate_jwt():
     try:
         payload = token.validate_access_token(jwt_token)
     except Exception as e:
+        # K3 IdP-token lane: an IdP access token is an operator credential
+        # in the §10.3/§10.6 "any format" sense — client-platform §10.2's
+        # enroll-app flow presents the device-flow access token HERE (the
+        # JWT-gated operator verbs). Same discrimination order as
+        # _authenticate_request; a token that is neither format fails with
+        # this lane's unchanged error shape.
+        if _try_authenticate_idp_token(jwt_token):
+            return SimpleNamespace(
+                sub=g.user_id,
+                username=g.username,
+                is_admin=g.is_admin,
+            )
         logger.warning(f"Invalid JWT token: {e}")
         raise AuthenticationError(  # noqa: B904
             "Invalid or expired token",
