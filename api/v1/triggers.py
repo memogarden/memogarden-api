@@ -9,10 +9,10 @@ and executes their actions — apps NEVER execute. The verbs:
   ({creator, source_key}; identical converged re-creates no-op
   silently; a changed payload merges + re-arms).
 - PATCH /api/v1/triggers/<uuid>          — upsert-merge, writer-
-  partitioned: intent fields (target_uuid/condition/action/refs) are
-  creator-lane writes; evaluation fields (status/status_reason) are the
-  CONTROL lane's writes (memo §4; Control's auto-cancels ride here with
-  reason resolved, idempotent — crash/restart never double-stamps).
+  partitioned: intent fields (target_uuid/mode/condition/action/refs)
+  are creator-lane writes; evaluation fields (status/status_reason) are
+  the CONTROL lane's writes (memo §4; Control's auto-cancels ride here
+  with reason resolved, idempotent — crash/restart never double-stamps).
   Mixing field classes in one body is a 400.
 - POST /api/v1/triggers/<uuid>/cancel    — the creator's terminal
   status write (reason pinned app_cancelled; re-cancel 409).
@@ -20,15 +20,18 @@ and executes their actions — apps NEVER execute. The verbs:
 Every change lands an EntityDelta in the provider_runtime diff shape
 (ops.changed = {field: {from, to}}) plus an Action fact; creates carry
 no delta (provider_runtime precedent — the change feed's entity_created
-row covers existence). Creates carry NO EntityDelta; metadata.source
-stamps the lane for the recursion guards ("notifications_api" creator
-lanes, "memogarden-control" the evaluation lane).
+row covers existence). metadata.source stamps the lane for the
+recursion guards ("notifications_api" creator lanes,
+"memogarden-control" the evaluation lane).
 
 Validation is fail-closed against the syntax of record
-(notes/notification-trigger-syntax-v0_1.md, S0): unknown condition/
-action vocabulary is refused with distinct codes; RESERVED vocabulary
-(on_event, digest) is refused until its round lands — the
-caps-without-routes lesson.
+(notes/notification-trigger-syntax-v0_1.md, v0.2): unknown condition/
+action vocabulary is refused with distinct codes; the three event
+kinds (on_fact / on_entity / on_relation) are SHAPE-VALIDATED then
+create-REJECTED with their reserved codes until the on_event evaluator
+slice lands; actions are verb-generic ({verb, args} — unknown_verb vs
+the /mg verb registry, verb_not_executable vs the v1 notify-family
+allowlist); mode ∈ {once, every} (default once).
 """
 
 import logging
@@ -53,10 +56,12 @@ from ..schemas.trigger import (
     UpdateTriggerRequest,
 )
 from ..trigger_syntax import (
+    args_target_override,
     check_target_datetime_field,
     condition_needs_target,
     validate_action,
     validate_condition,
+    validate_mode,
     validate_source_key,
 )
 from ..validation import validate_request
@@ -67,7 +72,7 @@ triggers_bp = Blueprint("triggers", __name__, url_prefix="/triggers")
 
 # Intent fields a creator owns (memo §4 writer partition); evaluation
 # state (status/status_reason) belongs to the control lane.
-_INTENT_FIELDS = ("target_uuid", "condition", "action", "refs")
+_INTENT_FIELDS = ("target_uuid", "mode", "condition", "action", "refs")
 _EVALUATION_FIELDS = ("status", "status_reason")
 
 # Core-prefix shape for target references (schema contract pattern).
@@ -172,10 +177,18 @@ def _intent_view(data: dict) -> dict:
     """The intent subset the etag synthesizes over."""
     return {
         "target_uuid": data.get("target_uuid"),
+        "mode": data.get("mode"),
         "condition": data.get("condition"),
         "action": data.get("action"),
         "refs": data.get("refs"),
     }
+
+
+def _effective_target(action: dict, trigger_target) -> str | None:
+    """The action's effective referent: the args.target_uuid override
+    when present, else the trigger's own target_uuid (v0.2 §3)."""
+    override = args_target_override(action)
+    return override if override is not None else trigger_target
 
 
 @triggers_bp.post("")
@@ -205,10 +218,20 @@ def create_trigger(data: CreateTriggerRequest):
         condition = validate_condition(data.condition)
         action = validate_action(data.action)
         target_plain = _validate_target_reference(core, data.target_uuid)
-        _validate_condition_against_target(core, condition, target_plain)
+        override_plain = _validate_target_reference(core, args_target_override(action))
+        # The condition's target cross-check runs against the EFFECTIVE
+        # referent: the args.target_uuid override when present, else the
+        # trigger's (v0.2 §3).
+        _validate_condition_against_target(
+            core,
+            condition,
+            override_plain if override_plain is not None else target_plain,
+        )
+        mode = validate_mode(data.mode)
 
         incoming = {
             "target_uuid": target_plain,
+            "mode": mode,
             "condition": condition,
             "action": action,
             "refs": data.refs,
@@ -380,6 +403,9 @@ def _update_intent(
         value = getattr(data, key)
         if key == "target_uuid" and value is not None:
             incoming[key] = _validate_target_reference(core, value)
+        elif key == "mode":
+            # mode is enum-or-default: an explicit null resets to once.
+            incoming[key] = validate_mode(value)
         else:
             incoming[key] = value
 
@@ -390,9 +416,13 @@ def _update_intent(
 
     merged = {**entity_data, **incoming}
     # Cross-checks AFTER the merge (an update may supply target and
-    # condition together; each alone must still satisfy the other).
+    # condition together; each alone must still satisfy the other). The
+    # condition's target cross-check runs against the EFFECTIVE
+    # referent (the merged action's args override when present).
     _validate_condition_against_target(
-        core, merged.get("condition") or {}, merged.get("target_uuid")
+        core,
+        merged.get("condition") or {},
+        _effective_target(merged.get("action") or {}, merged.get("target_uuid")),
     )
 
     new_etag = synthesize_etag(_intent_view(merged))

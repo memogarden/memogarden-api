@@ -1,10 +1,12 @@
-"""Request schemas for the Trigger verb family (Slice A N2).
+"""Request schemas for the Trigger verb family (Slice A N2, v0.2).
 
-Shapes pinned by notes/notification-trigger-syntax-v0_1.md (S0,
+Shapes pinned by notes/notification-trigger-syntax-v0_1.md (v0.2,
 provisional 2026-12-15). The condition/action objects ride through as
 loose dicts here — the fail-closed grammar validation lives in
-api/trigger_syntax.py (distinct refusal codes per class), so the pydantic
-layer pins envelope shape and the syntax layer pins vocabulary.
+api/trigger_syntax.py (distinct refusal codes per class), so the
+pydantic layer pins envelope shape and the syntax layer pins
+vocabulary. v0.2: actions are verb-generic ({verb, args}); the record
+gains `mode` (once | every, default once).
 """
 
 from typing import Literal
@@ -33,10 +35,17 @@ class CreateTriggerRequest(BaseModel):
     target_uuid: str | None = Field(
         default=None,
         description="The attention referent (core_-prefixed) — "
-        "required for target_field / recurrence_slot conditions.",
+        "required for target_field / recurrence_slot conditions "
+        "(overridable per-action via args.target_uuid).",
+    )
+    mode: Literal["once", "every"] | None = Field(
+        default=None,
+        description="Execution cadence (v0.2): once (default) = one "
+        "execution → fired; every = re-arms after each execution. "
+        "recurrence_slot conditions ignore it.",
     )
     condition: dict = Field(description="Condition object (fail-closed syntax validation).")
-    action: dict = Field(description="Action object (v1: kind=notify only).")
+    action: dict = Field(description="Action object (v0.2 verb-generic {verb, args}).")
     refs: dict | None = Field(
         default=None,
         description="Creator-local cross-references (refs.<system> house pattern).",
@@ -47,16 +56,17 @@ class UpdateTriggerRequest(BaseModel):
     """Body for PATCH /api/v1/triggers/<uuid> (upsert-merge).
 
     Field classes drive the writer partition (memo §4): intent fields
-    (target_uuid/condition/action/refs) are creator-lane writes;
+    (target_uuid/mode/condition/action/refs) are creator-lane writes;
     evaluation fields (status/status_reason) are control-lane writes;
     mixing classes in one body is a 400 (field-level single-writer).
     An explicit null clears a nullable intent field (refs, and
-    target_uuid where the condition does not need a target); condition
-    and action are replace-only (a trigger without them is outside the
-    contract).
+    target_uuid where the condition does not need a target; mode
+    resets to the default once); condition and action are replace-only
+    (a trigger without them is outside the contract).
     """
 
     target_uuid: str | None = None
+    mode: Literal["once", "every"] | None = None
     condition: dict | None = None
     action: dict | None = None
     refs: dict | None = None

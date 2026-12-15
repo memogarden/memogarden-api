@@ -30,8 +30,11 @@ def _condition(kind="target_field", field="start_at", **extra):
     return cond
 
 
-def _action(title="Task due: {target.title}", **extra):
-    action = {"kind": "notify", "title": title}
+def _action(title="Task due: {target.title}", verb="notify.create", args_extra=None, **extra):
+    args = {"title": title}
+    if args_extra:
+        args.update(args_extra)
+    action = {"verb": verb, "args": args}
     action.update(extra)
     return action
 
@@ -200,7 +203,9 @@ class TestTriggerCreate:
         assert data["status"] == "armed"
         assert data["status_reason"] is None
         assert data["condition"]["kind"] == "at_time"
-        assert data["action"]["kind"] == "notify"
+        assert data["action"]["verb"] == "notify.create"
+        assert data["action"]["args"]["title"] == "Task due: {target.title}"
+        assert data["mode"] == "once"
 
         # Creates carry no EntityDelta (provider_runtime precedent).
         assert _deltas_for(stored["uuid"]) == []
@@ -292,15 +297,93 @@ class TestTriggerSyntax:
         details = response.get_json()["error"]["details"]
         assert details["code"] == "unknown_condition_kind"
 
-    def test_on_event_reserved_400(self, client, auth_headers, target_uuid):
+    def test_on_fact_shape_valid_then_reserved(self, client, auth_headers, target_uuid):
+        """v0.2: on_fact is shape-VALIDATED first (a well-formed pin is
+        refused with reserved_on_fact, not a shape error); a malformed
+        shape gets the shape refusal."""
+        well_formed = _trigger_body(
+            target=f"core_{target_uuid}",
+            source_key="watch:note",
+            condition={
+                "kind": "on_fact",
+                "event": "superseded",
+                "id": "soil_11111111-1111-1111-1111-111111111111",
+            },
+            action=_action(title="A watched note died"),
+        )
+        response = _create_trigger(client, auth_headers, well_formed)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "reserved_on_fact"
+
+        malformed = _trigger_body(
+            target=f"core_{target_uuid}",
+            source_key="watch:note-bad",
+            condition={"kind": "on_fact"},  # no event, no selectors
+            action=_action(title="x"),
+        )
+        response = _create_trigger(client, auth_headers, malformed)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "invalid_event_condition"
+
+    def test_on_entity_reserved_400(self, client, auth_headers, target_uuid):
         body = _trigger_body(
             target=f"core_{target_uuid}",
-            condition={"kind": "on_event", "match": {"event_type": "x"}},
+            source_key="watch:entity",
+            condition={
+                "kind": "on_entity",
+                "event": "modified",
+                "type": "Task",
+                "match": {"status": "confirmed"},
+            },
+            action=_action(title="A task changed"),
         )
         response = _create_trigger(client, auth_headers, body)
         assert response.status_code == 400
         details = response.get_json()["error"]["details"]
-        assert details["code"] == "reserved_condition"
+        assert details["code"] == "reserved_on_entity"
+
+    def test_on_entity_bad_event_400(self, client, auth_headers, target_uuid):
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            source_key="watch:entity-bad",
+            condition={"kind": "on_entity", "event": "exploded"},
+            action=_action(title="x"),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "invalid_event_condition"
+
+    def test_on_relation_reserved_400(self, client, auth_headers, target_uuid):
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            source_key="watch:relation",
+            condition={
+                "kind": "on_relation",
+                "event": "created",
+                "relation_type": "originated_from",
+                "subject": {"type": "Transaction"},
+            },
+            action=_action(title="A relation appeared"),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "reserved_on_relation"
+
+    def test_on_relation_requires_constraint(self, client, auth_headers, target_uuid):
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            source_key="watch:relation-bad",
+            condition={"kind": "on_relation", "event": "created"},
+            action=_action(title="x"),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "invalid_event_condition"
 
     def test_digest_on_miss_reserved_400(self, client, auth_headers, target_uuid):
         body = _trigger_body(target=f"core_{target_uuid}", condition=_condition(on_miss="digest"))
@@ -313,15 +396,95 @@ class TestTriggerSyntax:
         body = _trigger_body(target=f"core_{target_uuid}", condition=_condition(on_miss="catch_up"))
         assert _create_trigger(client, auth_headers, body).status_code == 201
 
-    def test_unknown_action_kind_400(self, client, auth_headers, target_uuid):
+    def test_unknown_verb_400(self, client, auth_headers, target_uuid):
+        """v0.2: unknown dotted verb → unknown_verb (checked against the
+        /mg verb registry)."""
         body = _trigger_body(
             target=f"core_{target_uuid}",
-            action={"kind": "webhook", "url": "https://x"},
+            action=_action(verb="horoscope.draw"),
         )
         response = _create_trigger(client, auth_headers, body)
         assert response.status_code == 400
         details = response.get_json()["error"]["details"]
-        assert details["code"] == "unknown_action_kind"
+        assert details["code"] == "unknown_verb"
+
+    def test_known_but_not_allowlisted_verb_400(self, client, auth_headers, target_uuid):
+        """v0.2: a verb the /mg registry KNOWS but that isn't on the v1
+        execution allowlist → verb_not_executable."""
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            action={"verb": "edit", "args": {"set": {"title": "x"}}},
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "verb_not_executable"
+
+    def test_v01_kind_shape_retired_400(self, client, auth_headers, target_uuid):
+        """The v0.1 kind shape is RETIRED: no verb → unknown_verb; a
+        verb + junk extra field → unknown_action_field."""
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            action={"kind": "notify", "title": "old shape"},
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "unknown_verb"
+
+        junk = _trigger_body(
+            target=f"core_{target_uuid}",
+            action={"verb": "notify.create", "args": {"title": "x"}, "kind": "notify"},
+        )
+        response = _create_trigger(client, auth_headers, junk)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "unknown_action_field"
+
+    def test_args_missing_title_400(self, client, auth_headers, target_uuid):
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            action={"verb": "notify.create", "args": {"body": "no title"}},
+        )
+        assert _create_trigger(client, auth_headers, body).status_code == 400
+
+    def test_args_target_override_accepted(self, client, auth_headers, target_uuid):
+        """v0.2: args.target_uuid override names the effective referent
+        (existence-checked like the trigger's own target)."""
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            action=_action(args_extra={"target_uuid": f"core_{target_uuid}"}),
+        )
+        assert _create_trigger(client, auth_headers, body).status_code == 201
+
+    def test_args_target_override_unknown_400(self, client, auth_headers, target_uuid):
+        body = _trigger_body(
+            target=f"core_{target_uuid}",
+            action=_action(args_extra={"target_uuid": "core_00000000-0000-0000-0000-000000000000"}),
+        )
+        response = _create_trigger(client, auth_headers, body)
+        assert response.status_code == 400
+        details = response.get_json()["error"]["details"]
+        assert details["code"] == "unknown_target"
+
+    def test_mode_default_and_enum(self, client, auth_headers, target_uuid):
+        """v0.2: mode defaults to once; every accepted; junk refused."""
+        default_body = _trigger_body(target=f"core_{target_uuid}", source_key="m1:start")
+        response = _create_trigger(client, auth_headers, default_body)
+        assert response.status_code == 201
+        plain = response.get_json()["uuid"].replace("core_", "", 1)
+        assert _entities_of_type("Trigger")[plain]["data"]["mode"] == "once"
+
+        every_body = _trigger_body(
+            target=f"core_{target_uuid}", source_key="m2:start", mode="every"
+        )
+        response = _create_trigger(client, auth_headers, every_body)
+        assert response.status_code == 201
+        plain = response.get_json()["uuid"].replace("core_", "", 1)
+        assert _entities_of_type("Trigger")[plain]["data"]["mode"] == "every"
+
+        junk = _trigger_body(target=f"core_{target_uuid}", source_key="m3:start", mode="sometimes")
+        assert _create_trigger(client, auth_headers, junk).status_code == 400
 
     def test_naive_absolute_datetime_400(self, client, auth_headers, target_uuid):
         body = _trigger_body(
@@ -510,7 +673,7 @@ class TestTriggerUpdate:
         )
         assert response.status_code == 200, response.get_json()
         stored = _entities_of_type("Trigger")[plain]
-        assert stored["data"]["action"]["title"] == "Renamed: {target.title}"
+        assert stored["data"]["action"]["args"]["title"] == "Renamed: {target.title}"
         assert stored["data"]["condition"]["kind"] == "at_time"  # survived
         deltas = _deltas_for(plain)
         assert len(deltas) == 1

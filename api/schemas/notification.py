@@ -97,3 +97,29 @@ class UpdateNotificationRequest(BaseModel):
     category: str | None = None
     audience: Literal["operator", "agent", None] | None = None
     target_uuid: str | None = None
+
+
+class NotifyUpdateRequest(UpdateNotificationRequest):
+    """Body for the /mg op=notify.update — the content-field merge plus
+    the TARGET the verb addresses ({op, target, ...fields}; /mg verbs
+    address records through target, the /mg get convention)."""
+
+    target: str = Field(
+        description="The notification to update (core_-prefixed uuid).",
+    )
+
+
+class NotifyRetireRequest(BaseModel):
+    """Body for the /mg op=notify.retire — the withdraw semantics under
+    the retire operation stamp ({op, target, reason})."""
+
+    target: str = Field(
+        description="The notification to retire (core_-prefixed uuid).",
+    )
+    reason: Literal[
+        "dismissed", "app_cancelled", "resolved", "superseded", "expired", "handled"
+    ] = Field(
+        description="Why attention ended (contract data.status_reason "
+        "vocabulary — Control's reconciliations retire with resolved / "
+        "superseded).",
+    )

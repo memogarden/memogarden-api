@@ -36,10 +36,15 @@ from api.handlers import artifact as artifact_handlers
 from api.handlers import conversation as conversation_handlers
 from api.handlers import core as core_handlers
 from api.handlers import drain as drain_handlers
+from api.handlers import notify as notify_handlers
 from api.handlers import reconcile as reconcile_handlers
 from api.handlers import soil as soil_handlers
 from api.schemas.drain import DrainRequest
-from api.validation import validate_request
+from api.schemas.notification import (
+    CreateNotificationRequest,
+    NotifyRetireRequest,
+    NotifyUpdateRequest,
+)
 from api.schemas.semantic import (
     AddRequest,
     AmendRequest,
@@ -71,6 +76,7 @@ from api.schemas.semantic import (
     UnlinkRequest,
     UnreconcileRequest,
 )
+from api.validation import validate_request
 from system.exceptions import (
     AuthenticationError,
     MemoGardenError,
@@ -124,7 +130,22 @@ HANDLERS = {
     "stmt.meaning": reconcile_handlers.handle_stmt_meaning,
     "stmt.explain": reconcile_handlers.handle_stmt_explain,
     "stmt.unexplain": reconcile_handlers.handle_stmt_unexplain,
+    # Notification verb family (unified notification layer Slice A,
+    # v0.2 verb-generic action surface): the notify family lands
+    # DISPATCHABLE ON /MG alongside its /api/v1 app lanes (semantic
+    # dispatch precedent: POST /mg/drain = semantic.drain) — Control
+    # executes trigger actions through these ops with its lane key
+    # (syntax doc §3; both surfaces share api/notify_ops.py).
+    "notify.create": notify_handlers.handle_notify_create,
+    "notify.update": notify_handlers.handle_notify_update,
+    "notify.retire": notify_handlers.handle_notify_retire,
 }
+
+# The /mg verb registry — every op dispatchable through POST /mg
+# (HANDLERS plus the special-cased reads). The trigger action
+# validator's unknown_verb check (api/trigger_syntax.py) reads this at
+# create time — the single source of what counts as a "known" verb.
+MG_VERB_REGISTRY = frozenset(HANDLERS) | {"get", "query"}
 
 
 def _get_handler(op: str, request_json: dict):
@@ -160,6 +181,7 @@ def _get_handler(op: str, request_json: dict):
 # Authentication Middleware
 # ============================================================================
 
+
 @semantic_bp.before_request
 def authenticate():
     """
@@ -171,12 +193,14 @@ def authenticate():
     bound-key requests, the username otherwise.
     """
     from api.middleware.decorators import _authenticate_request
+
     _authenticate_request()
 
 
 # ============================================================================
 # Main Dispatcher
 # ============================================================================
+
 
 @semantic_bp.route("/drain", methods=["POST"])
 @validate_request
@@ -240,7 +264,7 @@ def semantic_api():
             error={
                 "type": "ValidationError",
                 "message": "Request body is required",
-            }
+            },
         )
         return jsonify(response.model_dump()), 400
 
@@ -254,7 +278,7 @@ def semantic_api():
                 error={
                     "type": "ValidationError",
                     "message": "Missing required field: op",
-                }
+                },
             )
             return jsonify(response.model_dump()), 400
 
@@ -272,8 +296,8 @@ def semantic_api():
                     "message": f"Unsupported operation: {op}",
                     "details": {
                         "supported_operations": sorted(set(HANDLERS.keys()) | {"get", "query"}),
-                    }
-                }
+                    },
+                },
             )
             return jsonify(response.model_dump()), 400
 
@@ -290,6 +314,7 @@ def semantic_api():
         # sweep, and the envelope carries no span errors.
         try:
             from api.artifact_spans import maybe_sync
+
             maybe_sync(op, request.json, result)
         except Exception:
             logger.exception("artifact span sync failed (spans stay pending)")
@@ -336,8 +361,8 @@ def semantic_api():
                 "details": {
                     "model": e.title,
                     "errors": error_list,
-                }
-            }
+                },
+            },
         )
         return jsonify(response.model_dump()), 400
 
@@ -362,7 +387,7 @@ def semantic_api():
             error={
                 "type": e.__class__.__name__,
                 "message": e.message,
-            }
+            },
         )
         if e.details:
             response.error["details"] = e.details  # type: ignore
@@ -377,7 +402,7 @@ def semantic_api():
             error={
                 "type": "ValueError",
                 "message": str(e),
-            }
+            },
         )
         return jsonify(response.model_dump()), 400
 
@@ -391,7 +416,7 @@ def semantic_api():
             error={
                 "type": "InternalServerError",
                 "message": "An unexpected error occurred",
-            }
+            },
         )
         return jsonify(response.model_dump()), 500
 
@@ -399,6 +424,7 @@ def semantic_api():
 # ============================================================================
 # Request Validation
 # ============================================================================
+
 
 def _validate_request(request_json: dict, op: str) -> SemanticRequest:
     """Validate request against appropriate Pydantic schema.
@@ -445,6 +471,12 @@ def _validate_request(request_json: dict, op: str) -> SemanticRequest:
         "stmt.meaning": StmtMeaningRequest,
         "stmt.explain": StmtExplainRequest,
         "stmt.unexplain": StmtUnexplainRequest,
+        # Notification verb family (v0.2): the shared notify schemas —
+        # notify.create reuses the REST CreateNotificationRequest body
+        # shape; update/retire address the record via /mg's `target`.
+        "notify.create": CreateNotificationRequest,
+        "notify.update": NotifyUpdateRequest,
+        "notify.retire": NotifyRetireRequest,
     }
 
     schema = request_schemas.get(op)

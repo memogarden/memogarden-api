@@ -1,16 +1,21 @@
-"""Trigger condition/action syntax validation (Slice A N2).
+"""Trigger condition/action syntax validation (Slice A N2, v0.2).
 
 Fail-closed validation of the condition/action grammar pinned by
-notes/notification-trigger-syntax-v0_1.md (S0, provisional 2026-12-15)
-— the memo §4 vocabulary: at_time forms (absolute | target_field |
-recurrence_slot), the `while` liveness clause, on_miss (drop|catch_up;
-digest reserved), and the v1 notify action with {target.<field>}
-template slots.
+notes/notification-trigger-syntax-v0_1.md (v0.2, provisional
+2026-12-15) — the memo §4 vocabulary: at_time forms (absolute |
+target_field | recurrence_slot), the `while` liveness clause, on_miss
+(drop|catch_up; digest reserved), VERB-GENERIC actions ({verb, args}
+on the /mg namespace — v0.1's kind shape retired pre-deploy), and the
+`mode` record field (once|every).
 
 The caps-without-routes lesson is normative here: RESERVED vocabulary
-(on_event conditions, digest on_miss, non-notify actions) is rejected
-with DISTINCT codes — never a silent accept of syntax no route can
-execute. Everything unknown is rejected outright.
+is rejected with DISTINCT codes — the three event-condition kinds
+(on_fact / on_entity / on_relation) are SHAPE-VALIDATED but
+create-REJECTED (`reserved_on_fact` / `reserved_on_entity` /
+`reserved_on_relation`) until the on_event evaluator slice lands; the
+action verb is checked against the /mg verb registry
+(`unknown_verb`) and the v1 execution allowlist
+(`verb_not_executable`). Everything unknown is rejected outright.
 
 Validation is payload-shape level (names, enums, datetime parseability,
 field-name charset). Existence checks that need a Core connection (the
@@ -36,10 +41,33 @@ _MAX_TEMPLATE_LEN = 2000
 
 _MAX_SOURCE_KEY_LEN = 256
 
-_CONDITION_KINDS = frozenset({"at_time", "on_event"})
+_CONDITION_KINDS = frozenset({"at_time", "on_fact", "on_entity", "on_relation"})
 _AT_TIME_KINDS = frozenset({"absolute", "target_field", "recurrence_slot"})
 _ON_MISS_VALUES = frozenset({"drop", "catch_up"})
-_ACTION_KINDS = frozenset({"notify"})
+
+# Event-kind vocabularies (shape-pinned; evaluation unimplemented).
+_ON_FACT_EVENTS = frozenset({"created", "superseded"})
+_ON_ENTITY_EVENTS = frozenset({"created", "modified", "retired"})
+_ON_RELATION_EVENTS = frozenset({"created", "modified"})
+
+# The v1 execution allowlist (v0.2 §3): the grammar is verb-generic;
+# this set is a rollout guardrail — widens by operator ruling only.
+EXECUTABLE_VERBS = frozenset({"notify.create", "notify.update", "notify.retire"})
+
+# The notify-family argument fields (the /mg notify.create body).
+_NOTIFY_ARG_FIELDS = frozenset(
+    {
+        "title",
+        "body",
+        "open_path",
+        "priority",
+        "category",
+        "audience",
+        "target_uuid",
+    }
+)
+
+_MODE_VALUES = frozenset({"once", "every"})
 
 # Datetime fields that must parse when present on the target at create
 # time — checked by the verb via check_target_datetime_field.
@@ -114,7 +142,11 @@ def validate_condition(condition) -> dict:
     """Fail-closed validation of one condition object (syntax doc §2).
 
     Returns the condition unchanged on success; raises ValidationError
-    with a distinct details code per refusal class.
+    with a distinct details code per refusal class. The three event
+    kinds (on_fact / on_entity / on_relation) are SHAPE-VALIDATED first
+    (their grammar is pinned) and then create-REJECTED with their
+    distinct reserved codes — the flip to accept-at-create lands with
+    the on_event evaluator slice.
     """
     if not isinstance(condition, dict):
         raise ValidationError(
@@ -127,15 +159,18 @@ def validate_condition(condition) -> dict:
             f"unknown condition.kind: {kind!r} (allowed: {sorted(_CONDITION_KINDS)})",
             {"field": "condition.kind", "code": "unknown_condition_kind"},
         )
-    if kind == "on_event":
-        # RESERVED (memo §10: lands after at_time). The match vocabulary
-        # is unpinned by design — nothing may create one yet.
+
+    if kind in ("on_fact", "on_entity", "on_relation"):
+        _validate_event_condition(kind, condition)
+        # Shape-valid but not executable yet — the reserved gate.
         raise ValidationError(
-            "condition.kind 'on_event' is reserved and unimplemented — "
-            "it lands after at_time (memo §10)",
-            {"field": "condition.kind", "code": "reserved_condition"},
+            f"condition.kind {kind!r} is shape-pinned but evaluation is "
+            "unimplemented — it is accepted at create when the on_event "
+            "evaluator slice lands (memo §10)",
+            {"field": "condition.kind", "code": f"reserved_{kind}"},
         )
 
+    # kind == "at_time"
     at_time = condition.get("at_time")
     if not isinstance(at_time, dict):
         raise ValidationError(
@@ -198,52 +233,225 @@ def validate_condition(condition) -> dict:
     return condition
 
 
+def _validate_event_condition(kind: str, condition: dict) -> None:
+    """Shape validation for the pinned event kinds (syntax doc §2.2–§2.4).
+    Raises ValidationError on shape problems; returns None when the shape
+    is well-formed (the caller then applies the reserved gate)."""
+    event = condition.get("event")
+    allowed_events = {
+        "on_fact": _ON_FACT_EVENTS,
+        "on_entity": _ON_ENTITY_EVENTS,
+        "on_relation": _ON_RELATION_EVENTS,
+    }[kind]
+    if event not in allowed_events:
+        raise ValidationError(
+            f"{kind}.event must be one of {sorted(allowed_events)}, got {event!r}",
+            {"field": f"{kind}.event", "code": "invalid_event_condition"},
+        )
+
+    if kind == "on_relation":
+        relation_type = condition.get("relation_type")
+        if not isinstance(relation_type, str) or not relation_type.strip():
+            raise ValidationError(
+                "on_relation.relation_type is required (a relations-registry name)",
+                {"field": "on_relation.relation_type", "code": "invalid_event_condition"},
+            )
+        selector_constraints = 1 if relation_type else 0
+        for endpoint in ("subject", "object"):
+            selector = condition.get(endpoint)
+            if selector is None:
+                continue
+            if not isinstance(selector, dict):
+                raise ValidationError(
+                    f"on_relation.{endpoint} must be a selector object {{{{id?, type?, match?}}}}",
+                    {"field": f"on_relation.{endpoint}", "code": "invalid_event_condition"},
+                )
+            unknown = sorted(set(selector) - {"id", "type", "match"})
+            if unknown:
+                raise ValidationError(
+                    f"on_relation.{endpoint} carries unknown selector field(s): {unknown}",
+                    {"field": f"on_relation.{endpoint}", "code": "invalid_event_condition"},
+                )
+            if any(v is not None for v in selector.values()):
+                selector_constraints += 1
+        if selector_constraints == 0:
+            raise ValidationError(
+                "on_relation requires at least one selector constraint "
+                "(relation_type counts; subject/object selectors optional)",
+                {"field": "on_relation", "code": "invalid_event_condition"},
+            )
+        unknown = sorted(set(condition) - {"kind", "event", "relation_type", "subject", "object"})
+    else:
+        selector_constraints = sum(
+            1 for key in ("id", "type", "match") if condition.get(key) is not None
+        )
+        if selector_constraints == 0:
+            raise ValidationError(
+                f"{kind} requires at least one of id / type / match "
+                "(pin the condition to one record or constrain a class)",
+                {"field": kind, "code": "invalid_event_condition"},
+            )
+        watch_id = condition.get("id")
+        if watch_id is not None:
+            expected_prefix = "soil_" if kind == "on_fact" else "core_"
+            if not isinstance(watch_id, str) or not watch_id.startswith(expected_prefix):
+                raise ValidationError(
+                    f"{kind}.id must be a {expected_prefix}-prefixed uuid",
+                    {"field": f"{kind}.id", "code": "invalid_event_condition"},
+                )
+        watch_type = condition.get("type")
+        if watch_type is not None and (
+            not isinstance(watch_type, str) or not _FIELD_NAME.fullmatch(watch_type)
+        ):
+            raise ValidationError(
+                f"{kind}.type must be a plain record type name",
+                {"field": f"{kind}.type", "code": "invalid_event_condition"},
+            )
+        match = condition.get("match")
+        if match is not None:
+            if not isinstance(match, dict):
+                raise ValidationError(
+                    f"{kind}.match must be an object of exact scalar "
+                    "equalities on top-level data fields",
+                    {"field": f"{kind}.match", "code": "invalid_event_condition"},
+                )
+            for field_name in match:
+                _check_field_name(field_name, f"{kind}.match field")
+            if any(isinstance(v, (dict, list)) for v in match.values()):
+                raise ValidationError(
+                    f"{kind}.match values must be JSON scalars "
+                    "(exact scalar equality — syntax doc §2)",
+                    {"field": f"{kind}.match", "code": "invalid_event_condition"},
+                )
+        unknown = sorted(set(condition) - {"kind", "event", "id", "type", "match"})
+
+    if unknown:
+        raise ValidationError(
+            f"unknown {kind} field(s): {unknown}",
+            {"field": kind, "code": "invalid_event_condition"},
+        )
+
+
 def validate_action(action) -> dict:
-    """Fail-closed validation of one action object (syntax doc §3)."""
+    """Fail-closed validation of one action object (syntax doc §3,
+    v0.2 verb-generic shape).
+
+    verb: required dotted /mg verb name — unknown → 400 unknown_verb
+    (checked against the LIVE /mg verb registry); known-but-not on the
+    v1 execution allowlist → 400 verb_not_executable. args: required
+    object; notify-family payloads carry the notification content
+    fields plus an optional target_uuid override. v0.1's kind shape is
+    RETIRED (an action carrying kind lands in the unknown-field refusal).
+    """
     if not isinstance(action, dict):
         raise ValidationError(
             "action must be an object",
             {"field": "action", "code": "invalid_action"},
         )
-    kind = action.get("kind")
-    if kind not in _ACTION_KINDS:
+    verb = action.get("verb")
+    if not isinstance(verb, str) or not verb.strip():
         raise ValidationError(
-            f"unknown action.kind: {kind!r} (v1 allows: {sorted(_ACTION_KINDS)})",
-            {"field": "action.kind", "code": "unknown_action_kind"},
+            "action.verb is required (a dotted /mg verb name)",
+            {"field": "action.verb", "code": "unknown_verb"},
         )
-    title = action.get("title")
+    registry = _mg_verb_registry()
+    if verb not in registry:
+        raise ValidationError(
+            f"unknown action.verb: {verb!r} — verbs live in the /mg "
+            "namespace (checked against the /mg verb registry)",
+            {"field": "action.verb", "code": "unknown_verb"},
+        )
+    if verb not in EXECUTABLE_VERBS:
+        raise ValidationError(
+            f"action.verb {verb!r} is a known /mg verb but is not on the "
+            "v1 execution allowlist (notify.create / notify.update / "
+            "notify.retire — widens by operator ruling only)",
+            {"field": "action.verb", "code": "verb_not_executable"},
+        )
+
+    args = action.get("args")
+    if not isinstance(args, dict):
+        raise ValidationError(
+            "action.args is required and must be an object",
+            {"field": "action.args", "code": "invalid_action"},
+        )
+    title = args.get("title")
     if not isinstance(title, str) or not title.strip():
         raise ValidationError(
-            "action.title is required and must be a non-empty string",
-            {"field": "action.title", "code": "invalid_action"},
+            "action.args.title is required and must be a non-empty string",
+            {"field": "action.args.title", "code": "invalid_action"},
         )
-    _check_template(title, "action.title")
+    _check_template(title, "action.args.title")
     for field in ("body", "open_path"):
-        value = action.get(field)
+        value = args.get(field)
         if value is not None:
-            _check_template(value, f"action.{field}")
+            _check_template(value, f"action.args.{field}")
     for field in ("priority", "category"):
-        value = action.get(field)
+        value = args.get(field)
         if value is not None and not isinstance(value, str):
             raise ValidationError(
-                f"action.{field} must be a string or null",
-                {"field": f"action.{field}"},
+                f"action.args.{field} must be a string or null",
+                {"field": f"action.args.{field}"},
             )
-    audience = action.get("audience")
+    audience = args.get("audience")
     if audience is not None and audience not in ("operator", "agent"):
         raise ValidationError(
-            "action.audience must be 'operator', 'agent', or null (contract enum)",
-            {"field": "action.audience"},
+            "action.args.audience must be 'operator', 'agent', or null (contract enum)",
+            {"field": "action.args.audience"},
         )
-    unknown = sorted(
-        set(action) - {"kind", "title", "body", "open_path", "priority", "category", "audience"}
-    )
+    override = args.get("target_uuid")
+    if override is not None and (not isinstance(override, str) or not override.startswith("core_")):
+        raise ValidationError(
+            "action.args.target_uuid override must be a core_-prefixed "
+            "entity uuid or null (null = the trigger's target)",
+            {"field": "action.args.target_uuid", "code": "invalid_target"},
+        )
+    unknown = sorted(set(args) - _NOTIFY_ARG_FIELDS)
     if unknown:
         raise ValidationError(
-            f"unknown action field(s): {unknown}",
+            f"unknown action.args field(s): {unknown}",
+            {"field": "action.args", "code": "unknown_action_field"},
+        )
+    unknown = sorted(set(action) - {"verb", "args"})
+    if unknown:
+        raise ValidationError(
+            f"unknown action field(s): {unknown} (allowed: verb, args — "
+            "the v0.1 kind shape is retired)",
             {"field": "action", "code": "unknown_action_field"},
         )
     return action
+
+
+def args_target_override(action: dict):
+    """The action's target_uuid override (None = inherit the trigger's)."""
+    args = action.get("args") or {}
+    return args.get("target_uuid")
+
+
+def validate_mode(value) -> str:
+    """mode ∈ {once, every} when present (default once) — syntax doc §6."""
+    if value is None:
+        return "once"
+    if value not in _MODE_VALUES:
+        raise ValidationError(
+            f"mode must be one of {sorted(_MODE_VALUES)}, got {value!r}",
+            {"field": "mode", "code": "invalid_mode"},
+        )
+    return value
+
+
+def condition_ignores_mode(condition: dict) -> bool:
+    """recurrence_slot conditions ignore mode (per-slot re-arm)."""
+    at_time = condition.get("at_time") or {}
+    return at_time.get("kind") == "recurrence_slot"
+
+
+def _mg_verb_registry() -> frozenset:
+    """The LIVE /mg verb registry (lazy import — api.semantic owns the
+    dispatcher; the registry is the create-time unknown_verb oracle)."""
+    from api.semantic import MG_VERB_REGISTRY
+
+    return MG_VERB_REGISTRY
 
 
 def condition_needs_target(condition: dict) -> bool:
