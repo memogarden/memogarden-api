@@ -473,6 +473,15 @@ def _register_blueprints(app):
 
     app.register_blueprint(web_session_bp)
 
+    # IdP keystone (K1/K3, slice spec 2026-12-15): the IdP-mode login
+    # entry (GET /auth/login → 302 to /authorize) and the OIDC callback
+    # (GET /auth/callback → validate → mint the SAME session cookie).
+    # Inert while identity_mode = "none" — the handlers gate on the mode
+    # (routes 404/405 exactly as before this blueprint existed).
+    from .middleware.idp import idp_bp
+
+    app.register_blueprint(idp_bp)
+
     # Installed-app hosting (spec §4, §11.2): /apps/<slug>/ static surfaces.
     from .apps import apps_bp
 

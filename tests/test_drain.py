@@ -689,10 +689,17 @@ class TestDrainSurfaces:
         assert response.get_json()["results"][0]["status"] == "mapped"
 
         # The platform guard still rejects unreserved top-level paths —
-        # the surface flip is real, not a no-op.
+        # the surface flip is real, not a no-op. (K2, 2026-12-15: the
+        # enrollments family is now a SERVED subset on the platform
+        # surface — auth-gated 401, not the router 404 — so the guard's
+        # fail-closed proof moved to a still-blocked family.)
+        assert (
+            pc.get("/api/v1/transactions", headers={
+                "Host": "localhost:7400"}).status_code == 404
+        )
         assert (
             pc.get("/api/v1/enrollments", headers={
-                "Host": "localhost:7400"}).status_code == 404
+                "Host": "localhost:7400"}).status_code == 401
         )
 
     def test_legacy_surface_also_serves(self, client, app_key):

@@ -383,12 +383,21 @@ def test_rolling_renewal(platform_client, test_user_app):
 def test_identity_mode_env(monkeypatch, tmp_path):
     """identity_mode resolution (spec §3.1): env MEMOGARDEN_IDENTITY_MODE
     takes precedence, TOML absent → "none"; invalid values fail fast at
-    settings load with ValueError."""
+    settings load with ValueError. K1 (slice spec 2026-12-15): IdP mode
+    additionally REQUIRES identity_client_id — a flip without it refuses
+    to boot (fail-closed, never 500 per login later)."""
     missing = tmp_path / "missing.toml"
+    config = tmp_path / "config.toml"
+    config.write_text('[platform]\nidentity_client_id = "cli_test"\n')
 
     monkeypatch.setenv("MEMOGARDEN_IDENTITY_MODE", "accounts.memogarden.net")
-    s = APISettings(config_path=missing, verb="run")
+    with pytest.raises(ValueError, match="identity_client_id"):
+        APISettings(config_path=missing, verb="run")
+    s = APISettings(config_path=config, verb="run")
     assert s.identity_mode == "accounts.memogarden.net"
+    assert s.identity_client_id == "cli_test"
+    # audiences default to the client id when unset
+    assert s.identity_token_audiences == ["cli_test"]
 
     monkeypatch.setenv("MEMOGARDEN_IDENTITY_MODE", "bogus-mode")
     with pytest.raises(ValueError):

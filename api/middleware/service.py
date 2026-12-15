@@ -303,6 +303,39 @@ def has_admin_user(conn: sqlite3.Connection) -> bool:
     return row["count"] > 0
 
 
+def get_admin_user(conn: sqlite3.Connection) -> UserResponse | None:
+    """The instance's operator (IdP keystone K1/K3, slice spec 2026-12-15).
+
+    Single-operator mapping rule (provisional(2026-12-15)): the IdP's
+    first-party user IS the operator — a validated IdP token for the
+    instance's client maps to THE admin users row. Exactly one admin row
+    must exist: zero (no operator provisioned) or multiple (a second
+    operator appeared) return None so the caller fails closed — a second
+    admin is the recorded revisit trigger (bind idp_sub per client-platform
+    spec §10.1 when the users.idp_sub column lands; NO DDL here).
+
+    Returns:
+        The admin UserResponse, or None when the mapping is ambiguous.
+    """
+    cursor = conn.execute(
+        """SELECT id, username, is_admin, created_at
+        FROM users
+        WHERE is_admin = 1
+        ORDER BY created_at ASC"""
+    )
+    rows = cursor.fetchall()
+    if len(rows) != 1:
+        return None
+
+    row = rows[0]
+    return UserResponse(
+        id=row["id"],
+        username=row["username"],
+        is_admin=bool(row["is_admin"]),
+        created_at=isodatetime.to_datetime(row["created_at"]),
+    )
+
+
 # ============================================================================
 # Authentication Verification
 # ============================================================================

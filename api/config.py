@@ -171,6 +171,50 @@ class APISettings(Settings):
             )
         self.identity_mode = identity_mode
 
+        # IdP keystone (K1/K3, slice spec 2026-12-15): the instance's OIDC
+        # client on the IdP. The client id is PUBLIC in OIDC (IdP spec §7.2:
+        # public clients only, PKCE S256, no secret — the id alone
+        # suffices). identity_redirect_uri is the redirect_uri the login
+        # entry presents to the IdP (byte-for-byte pinned there — IdP spec
+        # §9.2); when unset, the login entry derives it from the request
+        # origin + /auth/callback (the client-platform §10.4 shape). The
+        # IdP-token auth lane (K3) accepts tokens whose aud is in
+        # identity_token_audiences — defaulting to [identity_client_id];
+        # extend (TOML) when another client (e.g. the RFC 8628 device-flow
+        # client) needs operator access. Everything below is REQUIRED only
+        # when identity_mode selects the IdP: in "none" mode the keys are
+        # simply absent, and a flip with an incomplete config fails fast
+        # here at settings load (refuses to boot misconfigured rather than
+        # 500ing every login later).
+        self.identity_client_id = platform_config.get("identity_client_id")
+        self.identity_redirect_uri = platform_config.get("identity_redirect_uri")
+        identity_audiences = platform_config.get("identity_token_audiences")
+        if identity_audiences is not None and not (
+            isinstance(identity_audiences, list) and identity_audiences
+        ):
+            raise ValueError(
+                "[platform] identity_token_audiences must be a non-empty "
+                "list of client ids when set"
+            )
+        self.identity_token_audiences = list(identity_audiences or [])
+
+        if identity_mode == "accounts.memogarden.net":
+            if not self.identity_client_id:
+                raise ValueError(
+                    "[platform] identity_client_id is required when "
+                    "identity_mode = 'accounts.memogarden.net'"
+                )
+            if self.identity_redirect_uri is not None and not (
+                isinstance(self.identity_redirect_uri, str)
+                and self.identity_redirect_uri.startswith("https://")
+            ):
+                raise ValueError(
+                    "[platform] identity_redirect_uri must be an https URL "
+                    "(IdP spec §9.2 pins redirect_uri byte-for-byte)"
+                )
+            if not self.identity_token_audiences:
+                self.identity_token_audiences = [self.identity_client_id]
+
         # Platform listener port (spec §11.3: the memogarden listener binds
         # 127.0.0.1:7400 in webapp mode) and the extra public hostnames the
         # Host allowlist accepts when the instance is served over the tunnel.

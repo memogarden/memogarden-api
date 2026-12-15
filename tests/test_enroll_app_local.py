@@ -485,10 +485,14 @@ class TestPlatformTwin:
         assert poll.status_code == 200
         assert poll.get_json()["status"] == "pending"
 
-        # the legacy lane is defensively reserved on the platform
-        # surface (RFC-019 §11.1): it 404s, it does not serve
+        # the legacy lane on the platform surface: K2 (2026-12-15) serves
+        # the enrollments family there as a key/public subset — the
+        # review verbs are auth-gated (401 unauth), never the router 404;
+        # a still-blocked /api/v1 family proves the guard is real.
         legacy = platform_client.get("/api/v1/enrollments")
-        assert legacy.status_code == 404
+        assert legacy.status_code == 401
+        blocked = platform_client.get("/api/v1/transactions")
+        assert blocked.status_code == 404
 
     def test_cookie_review_flow_on_twin(self, platform_client, test_user_app):
         response = platform_client.post(
