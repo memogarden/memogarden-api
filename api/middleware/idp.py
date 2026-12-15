@@ -63,8 +63,13 @@ from system.exceptions import (
 from utils import isodatetime
 
 from ..config import settings
-from .platform import is_platform_request
+from .platform import API_VERSION, is_platform_request
 from .web_session import _secure_now, mint_session, set_session_cookies
+
+# Outbound UA: the IdP's Cloudflare edge 403s the default Python-urllib
+# user-agent (observed live 2026-12-16 — discovery + token exchange both
+# blocked); a named product UA passes. Kept truthful and specific.
+_HTTP_UA = f"memogarden-api/{API_VERSION} (IdP keystone)"
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +112,7 @@ def idp_issuer() -> str:
 
 def _fetch_json(url: str) -> dict:
     """Minimal stdlib HTTP GET → JSON dict (no requests dependency)."""
-    req = Request(url, headers={"Accept": "application/json"})
+    req = Request(url, headers={"Accept": "application/json", "User-Agent": _HTTP_UA})
     with urlopen(req, timeout=_HTTP_TIMEOUT_SECONDS) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -419,6 +424,7 @@ def exchange_code(code: str, flow: dict) -> dict:
         headers={
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
+            "User-Agent": _HTTP_UA,
         },
         method="POST",
     )

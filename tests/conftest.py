@@ -41,6 +41,14 @@ os.environ.setdefault(
 # file there = no lag reported; the lag tests point this at their tmp_path.
 os.environ["MEMOGARDEN_SEARCH_CACHE"] = str(
     Path(tempfile.gettempdir()) / "memogarden-tests-no-search-cache")
+# Identity-mode baseline (K1, 2026-12-16): the suite is hermetic w.r.t.
+# the LIVE config's [platform] identity keys — the operator's
+# identity_mode flip (TOML) must never leak into tests. The env override
+# wins over TOML (api/config.py), so the suite always runs none-mode
+# unless a test monkeypatches settings.identity_mode explicitly
+# (tests/test_identity_idp.py). Set unconditionally (not setdefault) —
+# same posture as MEMOGARDEN_SEARCH_CACHE above.
+os.environ["MEMOGARDEN_IDENTITY_MODE"] = "none"
 
 # Import isodatetime for test fixtures (must be after env vars are set)
 from utils import isodatetime  # noqa: E402

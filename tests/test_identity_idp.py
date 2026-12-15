@@ -694,3 +694,33 @@ def test_rfc9207_iss_deviation_recorded():
     # (covered by test_idp_token_rejections via the access-token lane;
     # the ID-token path asserts the same strictness below)
     assert idp_module.idp_issuer.__doc__ is not None  # module sanity
+
+
+def test_outbound_requests_carry_named_user_agent(monkeypatch):
+    """The IdP's Cloudflare edge 403s the default Python-urllib UA
+    (observed live 2026-12-16 on discovery) — every outbound IdP request
+    carries the named memogarden-api product UA (pin against silent
+    regression to the blocked default)."""
+    captured = {}
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    def fake_urlopen(req, timeout=None):
+        captured["ua"] = req.get_header("User-agent")
+        captured["accept"] = req.get_header("Accept")
+        return _FakeResp()
+
+    monkeypatch.setattr(idp_module, "urlopen", fake_urlopen)
+    doc = idp_module._fetch_json("https://example.invalid/-.well-known")
+    assert doc == {"ok": True}
+    assert captured["ua"] and "Python-urllib" not in captured["ua"]
+    assert captured["ua"].startswith("memogarden-api/")
+    assert captured["accept"] == "application/json"
