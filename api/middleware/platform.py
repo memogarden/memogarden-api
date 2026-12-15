@@ -46,8 +46,11 @@ RESERVED_TOP_LEVEL = frozenset({
     "_assets", "-", ".well-known",
 })
 
-# Reserved exact paths served by platform plumbing (RFC-019 §11.1).
-RESERVED_TOP_LEVEL_EXACT = frozenset({"/favicon.ico", "/robots.txt"})
+# Reserved exact paths served by platform plumbing (RFC-019 §11.1; the
+# launcher home "/" joins them by operator ruling 2026-12-16 — the
+# callback's default post-login landing needs a served root, decision
+# provisional(2026-12-16)).
+RESERVED_TOP_LEVEL_EXACT = frozenset({"/favicon.ico", "/robots.txt", "/"})
 
 # Defensively reserved (RFC-019 §11.1): UNSERVED — they 404 like every
 # unreserved path (they are reserved for slug-blocking, not serving), so
@@ -308,6 +311,93 @@ def get_instance_id() -> str:
 
     _INSTANCE_ID = uid.generate_uuid()
     return _INSTANCE_ID
+
+
+# ============================================================================
+# Launcher home page (GET /, platform surface only — operator ruling
+# 2026-12-16, provisional(2026-12-16))
+# ============================================================================
+
+
+def platform_home_response() -> Response:
+    """The platform launcher: the root the callback's default post-login
+    landing needs. Minimal inline HTML (no templating introduced — the
+    house pattern for platform plumbing pages is the plain-string
+    /robots.txt / favicon shape; the auth state reads the session cookie
+    read-only).
+
+    App listing comes from the SAME registry /apps/<slug>/ serves from
+    (apps.list_installed_apps — apps_dir scan, one bad install skipped),
+    so the launcher can never link an app the hosting doesn't serve.
+
+    Auth shape: a valid mg_app_session cookie shows a signed-in
+    indicator (username from the claims); absent/invalid/expired shows a
+    "Sign in" link to /auth/login (the IdP-mode entry; the password lane
+    stays reachable from the webapps' own forms).
+    """
+    import html as _html
+
+    from .web_session import SESSION_COOKIE, validate_session
+
+    signed_in_username: str | None = None
+    cookie_token = request.cookies.get(SESSION_COOKIE)
+    if cookie_token:
+        try:
+            claims = validate_session(cookie_token)
+            signed_in_username = claims.get("username")
+        except Exception:  # noqa: BLE001 — any invalid/expired cookie = signed out
+            signed_in_username = None
+
+    # The hosting registry (same source /apps/<slug>/ serves from).
+    from ..apps import list_installed_apps
+
+    try:
+        installed = list_installed_apps()
+    except Exception:  # noqa: BLE001 — the launcher must never 500 on apps
+        installed = {}
+    app_items = "".join(
+        f'<li><a href="/apps/{_html.escape(app.slug)}/">'
+        f'{_html.escape(str(app.manifest.get("name") or app.slug))}</a></li>'
+        for app in installed.values()
+    )
+    if not app_items:
+        app_items = '<li class="empty">No apps installed</li>'
+
+    if signed_in_username:
+        auth_html = (
+            f'<p class="auth">Signed in as <strong>'
+            f"{_html.escape(signed_in_username)}</strong></p>"
+        )
+    else:
+        auth_html = '<p class="auth"><a href="/auth/login">Sign in</a></p>'
+
+    return Response(
+        (
+            "<!DOCTYPE html>\n"
+            '<html lang="en">\n'
+            "<head>\n"
+            '<meta charset="utf-8">\n'
+            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            "<title>MemoGarden</title>\n"
+            "<style>\n"
+            "body{font-family:system-ui,sans-serif;max-width:40rem;"
+            "margin:4rem auto;padding:0 1rem;color:#1a1a1a}\n"
+            "h1{font-size:1.6rem}ul{list-style:none;padding:0}\n"
+            "li{margin:.4rem 0}li a{font-size:1.1rem;text-decoration:none}\n"
+            "li a:hover{text-decoration:underline}li.empty{color:#666}\n"
+            "</style>\n"
+            "</head>\n"
+            "<body>\n"
+            "<h1>MemoGarden</h1>\n"
+            f"{auth_html}\n"
+            "<ul>\n"
+            f"{app_items}\n"
+            "</ul>\n"
+            "</body>\n"
+            "</html>\n"
+        ),
+        mimetype="text/html",
+    )
 
 
 # ============================================================================

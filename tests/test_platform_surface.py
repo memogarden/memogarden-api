@@ -1039,3 +1039,97 @@ def test_k2_legacy_lane_byte_identical(k2_clients, test_user_app, auth_headers):
     assert resp.status_code == 201
     resp = legacy.get("/api/v1/enrollments", base_url=_LEGACY_URL)
     assert resp.status_code == 401
+
+
+# ============================================================================
+# Launcher home page at GET / (operator ruling 2026-12-16,
+# provisional(2026-12-16)): the callback's default post-login landing —
+# hosted apps from the SAME registry /apps/<slug>/ serves from, plus the
+# sign-in state. Platform surface only; the legacy root keeps its
+# RFC-015 redirect byte-identically.
+# ============================================================================
+
+
+@pytest.fixture
+def hosted_apps(tmp_path, monkeypatch):
+    """Two real installed apps (manifests + web dirs) in a temp apps_dir;
+    the hosting registry cache is reset around the test."""
+    from api import apps as apps_module
+
+    root = tmp_path / "apps"
+    for slug, name in (("readly", "Readly"), ("artilab", "Artilab")):
+        app_dir = root / slug
+        (app_dir / "web").mkdir(parents=True)
+        (app_dir / "memogarden.app.yaml").write_text(
+            f"slug: {slug}\nname: {name}\nversion: \"1.0.0\"\n"
+            "modes: [webapp]\n"
+            "grants:\n  request:\n    grants: []\n    capabilities: []\n"
+            "entry:\n  webapp: web\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(settings, "apps_dir", str(root))
+    apps_module.reset_registry_cache()
+    yield root
+    apps_module.reset_registry_cache()
+
+
+def test_launcher_unauth(platform_client, hosted_apps):
+    """Unauthenticated launcher: 200 HTML with the Sign-in link to
+    /auth/login and every hosted app linked at /apps/<slug>/ (labeled by
+    its manifest name) — the router passes "/" (no unreserved-path 404)."""
+    resp = platform_client.get("/")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/html"
+    body = resp.get_data(as_text=True)
+    assert 'href="/auth/login">Sign in</a>' in body
+    assert 'href="/apps/readly/">' in body and "Readly" in body
+    assert 'href="/apps/artilab/">' in body and "Artilab" in body
+    assert "Signed in as" not in body
+
+
+def test_launcher_signed_in(platform_client, hosted_apps, test_user_app):
+    """With a valid BFF session the launcher shows the signed-in indicator
+    (username from the cookie claims) instead of the Sign-in link."""
+    assert _login(platform_client).status_code == 200
+    resp = platform_client.get("/")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert f"Signed in as <strong>{TEST_USERNAME}</strong>" in body
+    assert "/auth/login" not in body
+    assert 'href="/apps/readly/">' in body
+
+
+def test_launcher_empty_apps_dir(platform_client, tmp_path, monkeypatch):
+    """No installed apps → the launcher renders an explicit empty note (and
+    never 500s on a missing/unreadable apps root)."""
+    from api import apps as apps_module
+
+    missing = tmp_path / "no-apps-here"
+    monkeypatch.setattr(settings, "apps_dir", str(missing))
+    apps_module.reset_registry_cache()
+    resp = platform_client.get("/")
+    assert resp.status_code == 200
+    assert "No apps installed" in resp.get_data(as_text=True)
+    apps_module.reset_registry_cache()
+
+
+def test_launcher_legacy_root_untouched(client):
+    """Legacy surface: GET / keeps its RFC-015 behavior byte-identically —
+    the 302 to /console (the launcher branch never engages off the
+    platform surface)."""
+    resp = client.get("/")
+    assert resp.status_code == 302
+    assert resp.headers["Location"].startswith("/console")
+
+
+def test_launcher_hostname_detected_surface(k2_clients):
+    """Real surface detection (hostname branch): GET / on the configured
+    public hostname serves the launcher; on the legacy port it stays the
+    console redirect."""
+    legacy, platform = k2_clients
+    resp = platform.get("/", base_url=_PLATFORM_URL)
+    assert resp.status_code == 200
+    assert "MemoGarden" in resp.get_data(as_text=True)
+    resp = legacy.get("/", base_url=_LEGACY_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"].startswith("/console")

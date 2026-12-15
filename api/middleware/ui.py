@@ -251,12 +251,24 @@ def login_page():
 @auth_views_bp.route("/", methods=["GET"])
 def index_page():
     """
-    Redirect to the operator console (RFC-015 consolidation).
+    Surface-branched root (operator ruling 2026-12-16):
+    - platform surface: the launcher home (middleware/platform.platform_
+      home_response — hosted apps + sign-in state; the callback's default
+      post-login landing). The router passes "/" via
+      RESERVED_TOP_LEVEL_EXACT on the platform surface only.
+    - legacy surface: redirect to the operator console (RFC-015
+      consolidation, byte-identical to the pre-launcher behavior).
 
-    Auth is client-side (localStorage JWT): the console shell forwards to
-    /login when no token is present, so a bare redirect covers both cases.
+    Auth is client-side on the console (localStorage JWT): the console
+    shell forwards to /login when no token is present, so a bare redirect
+    covers both cases there.
 
     Returns:
-        Redirect to /console
+        Platform surface: the launcher home page (200 HTML).
+        Legacy surface: redirect to /console
     """
+    from .platform import is_platform_request, platform_home_response
+
+    if is_platform_request():
+        return platform_home_response()
     return redirect("/console")
