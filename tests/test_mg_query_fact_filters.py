@@ -19,12 +19,11 @@ def _mg(client, auth_headers, body):
     return response
 
 
-def _add(client, auth_headers, ftype, data):
-    response = _mg(
-        client,
-        auth_headers,
-        {"op": "add", "type": ftype, "data": data},
-    )
+def _add(client, auth_headers, ftype, data, metadata=None):
+    body = {"op": "add", "type": ftype, "data": data}
+    if metadata is not None:
+        body["metadata"] = metadata
+    response = _mg(client, auth_headers, body)
     assert response.status_code == 200, response.get_json()
     return response.get_json()["result"]
 
@@ -194,3 +193,188 @@ class TestFactScopeFrameVisibility:
         assert agent_query.status_code == 200, agent_query.get_json()
         agent_result = agent_query.get_json()["result"]
         assert all(r["uuid"] != add["uuid"] for r in agent_result["results"])
+
+
+class TestFactQueryPlannerIndexes:
+    """P5 (2026-12-16): the fact query inlines the VALIDATED filter path as
+    a SQL literal so the metadata expression indexes can engage.
+
+    SQLite matches an expression index only when the query's expression is
+    byte-identical to the index DDL's literal — a bound path parameter can
+    never match, so the pre-P5 param-path form degenerated to a scan over
+    every item row (the tada companion walk cost 2-2.9 s/page on prod).
+    The indexes live in schemas/sql/soil.sql; the fixture creates the same
+    DDL locally because the suite resolves soil.sql through the main
+    system checkout, whose submodule pin may predate this slice (spec §5).
+
+    Planner-semantic, not perf: correctness is pinned separately as
+    index-independence — the indexes are accepted optimizations and
+    consumers stay correct without them (docs/database-indexes.md).
+    """
+
+    # Byte-exact with schemas/sql/soil.sql — the api's inlined literal
+    # (api/handlers/soil.py `path_literal`) must match these bytes for the
+    # index to engage.
+    INDEX_DDL = """
+    CREATE INDEX IF NOT EXISTS idx_item_metadata_source
+        ON item(json_extract(metadata, '$."source"'))
+        WHERE superseded_by IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_item_metadata_day
+        ON item(json_extract(metadata, '$."day"'))
+        WHERE superseded_by IS NULL;
+    """
+
+    def _create_indexes(self):
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            soil._get_connection().executescript(self.INDEX_DDL)
+
+    def _drop_indexes(self):
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            soil._get_connection().executescript(
+                "DROP INDEX IF EXISTS idx_item_metadata_source;"
+                "DROP INDEX IF EXISTS idx_item_metadata_day;"
+            )
+
+    def _fixture_index_names(self):
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            rows = soil._get_connection().execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' "
+                "AND tbl_name = 'item'"
+            ).fetchall()
+        return {row["name"] for row in rows}
+
+    def _explain(self, sql):
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            rows = soil._get_connection().execute(
+                "EXPLAIN QUERY PLAN " + sql, ["x"] * sql.count("?")
+            ).fetchall()
+        return "\n".join(row["detail"] for row in rows)
+
+    def _query_capturing_sql(self, monkeypatch, client, auth_headers, **params):
+        """Run the query verb and capture the SQL the handler actually
+        executes (trace callback on every Soil connection the request
+        opens — get_soil() hands out a fresh connection per context)."""
+        from system.soil.database import Soil
+
+        statements: list[str] = []
+        original_get_connection = Soil._get_connection
+
+        def _traced(soil):
+            conn = original_get_connection(soil)
+            conn.set_trace_callback(statements.append)
+            return conn
+
+        monkeypatch.setattr(Soil, "_get_connection", _traced)
+        result = _query(client, auth_headers, **params)
+        return result, statements
+
+    def _fact_selects(self, statements):
+        # The trace expands bound values and preserves the handler's
+        # multiline SQL, so match on the stable prefix, not the WHERE line.
+        selects = [s for s in statements if "SELECT * FROM item" in s]
+        assert selects, f"no fact SELECT captured in: {statements}"
+        return selects
+
+    def test_source_literal_engages_expression_index(
+        self, client, auth_headers, monkeypatch
+    ):
+        """The load-bearing P5 regression: the tada companion walk's query
+        (filters={'metadata.source': 'tada'}) must compile to a plan that
+        SEARCHes idx_item_metadata_source — impossible while the path was
+        a bound parameter, and it regresses to a full scan if the inlined
+        literal ever drifts from the soil.sql DDL bytes."""
+        tada = _add(client, auth_headers, "Event", {"summary": "tada one"},
+                    {"source": "tada", "day": "2026-12-15"})
+        _add(client, auth_headers, "Event", {"summary": "gmail one"},
+             {"source": "gmail"})
+        self._create_indexes()
+
+        result, statements = self._query_capturing_sql(
+            monkeypatch, client, auth_headers,
+            filters={"metadata.source": "tada"},
+        )
+        assert result["total"] == 1
+        assert result["results"][0]["uuid"] == tada["uuid"]
+
+        # The handler's own SQL carries the byte-exact literal.
+        for select in self._fact_selects(statements):
+            assert "json_extract(metadata, '$.\"source\"')" in select
+
+        # ... and the plan SEARCHes the partial expression index.
+        plan = self._explain(self._fact_selects(statements)[0])
+        assert "idx_item_metadata_source" in plan
+
+        # The documented negative: the same query shape with the path as a
+        # bound parameter can never SEARCH the expression index
+        # (byte-exactness) — the pre-P5 plan that cost 2-2.9 s/page.
+        param_sql = (
+            "SELECT * FROM item WHERE json_extract(metadata, ?) = ? "
+            "AND superseded_by IS NULL ORDER BY realized_at DESC LIMIT ? OFFSET ?"
+        )
+        param_plan = self._explain(param_sql)
+        assert "SEARCH item USING INDEX idx_item_metadata_source" not in param_plan
+
+    def test_day_literal_engages_expression_index(
+        self, client, auth_headers, monkeypatch
+    ):
+        """The P4-stopgap day narrow (filters={'metadata.day': D} — the
+        equality shape the /mg query verb carries; the verb has no range
+        operators) must SEARCH idx_item_metadata_day: same inlining rule,
+        second index."""
+        hit = _add(client, auth_headers, "Event", {"summary": "that day"},
+                   {"source": "tada", "day": "2026-12-15"})
+        _add(client, auth_headers, "Event", {"summary": "other day"},
+             {"source": "tada", "day": "2026-12-14"})
+        self._create_indexes()
+
+        result, statements = self._query_capturing_sql(
+            monkeypatch, client, auth_headers,
+            filters={"metadata.day": "2026-12-15"},
+        )
+        assert result["total"] == 1
+        assert result["results"][0]["uuid"] == hit["uuid"]
+
+        for select in self._fact_selects(statements):
+            assert "json_extract(metadata, '$.\"day\"')" in select
+        plan = self._explain(self._fact_selects(statements)[0])
+        assert "idx_item_metadata_day" in plan
+
+    def test_results_identical_without_indexes(self, client, auth_headers):
+        """Correctness never depends on the index: with both indexes
+        dropped, the same queries return the same facts. DROP first — the
+        suite resolves soil.sql through the main system checkout, so the
+        fixture schema will carry these indexes once the submodule pin
+        lands (spec §5)."""
+        first = _add(client, auth_headers, "Event", {"summary": "tada a"},
+                     {"source": "tada"})
+        second = _add(client, auth_headers, "Event", {"summary": "tada b"},
+                      {"source": "tada", "day": "2026-12-15"})
+        _add(client, auth_headers, "Event", {"summary": "gmail c"},
+             {"source": "gmail"})
+
+        self._drop_indexes()
+        names = self._fixture_index_names()
+        assert "idx_item_metadata_source" not in names
+        assert "idx_item_metadata_day" not in names
+
+        source_result = _query(
+            client, auth_headers, filters={"metadata.source": "tada"}
+        )
+        assert source_result["total"] == 2
+        assert {r["uuid"] for r in source_result["results"]} == {
+            first["uuid"], second["uuid"],
+        }
+
+        day_result = _query(
+            client, auth_headers, filters={"metadata.day": "2026-12-15"}
+        )
+        assert day_result["total"] == 1
+        assert day_result["results"][0]["uuid"] == second["uuid"]

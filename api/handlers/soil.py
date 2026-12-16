@@ -440,9 +440,9 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
             where_parts.append("_type = ?")
             params.append(type_filter)
 
-        # RFC-010: equality filters on fact data fields (fully parameterized
-        # json_extract paths; dotted keys address nested fields, e.g.
-        # "params.resource"). Powers per-agent traceability:
+        # RFC-010: equality filters on fact data fields (dotted keys
+        # address nested fields, e.g. "params.resource"). Powers per-agent
+        # traceability:
         #   {"op": "query", "target_type": "fact", "type": "Action",
         #    "filters": {"actor": "core_...", "actor_type": "agent"}}
         # The reserved `metadata.` dotted prefix addresses the metadata
@@ -457,6 +457,16 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         # double-quoted in the JSON path (SQLite accepts quoted labels
         # for every segment the regex admits; quotes themselves are
         # excluded, so the quoting cannot be escaped).
+        # P5 (2026-12-16): the VALIDATED path is inlined as a literal
+        # instead of bound. SQLite matches expression indexes only against
+        # byte-identical literals — a bound path parameter can never
+        # engage idx_item_metadata_source / idx_item_metadata_day
+        # (schemas/sql/soil.sql), so every metadata/data-path filter
+        # degenerated to a full item scan (the tada companion walk cost
+        # 2-2.9 s/page on prod). Inlining is injection-safe because the
+        # regex guard above admits only [A-Za-z0-9_.-] segments and each
+        # is double-quoted (quotes cannot enter a segment); VALUES stay
+        # bound parameters.
         if data_filters:
             for field, value in data_filters.items():
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", field):
@@ -474,10 +484,10 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
                 else:
                     column = "data"
                     path = field
-                where_parts.append(f"json_extract({column}, ?) = ?")
-                params.append(
+                path_literal = (
                     "$." + ".".join('"%s"' % seg for seg in path.split("."))
                 )
+                where_parts.append(f"json_extract({column}, '{path_literal}') = ?")
                 params.append(value)
 
         # Filter by superseded status (default: exclude superseded)
