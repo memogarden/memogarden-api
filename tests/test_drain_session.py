@@ -782,3 +782,199 @@ class TestSessionLaneAdopt:
         assert result["status"] == "duplicate"
         assert result["via"] == "adopt"
         assert result["global_uuid"] == adopted_uuid
+
+
+# ============================================================================
+# 7. Entity amend adopt-on-native-uid (the 2026-12-16 series-edit blocker)
+# ============================================================================
+
+
+def _seed_importer_entity(
+    pc, rtype, source_id, source=APP, **extra
+):
+    """Pre-seed an importer-era ENTITY exactly like the provider runtime
+    stores a tada-importer upsert: metadata merged FLAT into data
+    (provider_runtime._upsert_entity — entities have one JSON data
+    column), so data carries source_id + source = app_id and NO
+    data.refs.<app_id> (the importer never wrote the stamp). Returns the
+    core_-prefixed global uuid."""
+    data = {
+        "source_id": source_id,
+        "source": source,
+        "title": f"importer-era {rtype.lower()}",
+    }
+    data.update(extra)
+    created = pc.post(
+        "/mg",
+        json={"op": "create", "type": rtype, "data": data},
+        headers={"Authorization": "Bearer " + _login_jwt(pc)},
+    )
+    assert created.status_code == 200
+    return created.get_json()["result"]["uuid"]
+
+
+def _source_id_count(source_id):
+    """Live entities sharing one data.source_id (the no-dup-mint guard)."""
+    conn = _app_conn()
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM entity WHERE "
+            "json_extract(data, '$.source_id') = ? AND superseded_by IS NULL",
+            (source_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestSessionLaneNativeUidAdopt:
+    def test_amend_native_uid_adopts_importer_entity_and_stamps_refs(self, bff):
+        """The operator's live blocker, end to end: a series edit that
+        addresses an importer-era Recurrence by its NATIVE uid (no
+        data.refs.tada exists — the importer never wrote one) was
+        rejected "amend for unknown internal uuid". Now the amend
+        ADOPTS the entity via the (data.source, data.source_id) natural
+        key: mapped to the pre-existing global uuid, payload merged, the
+        drain block stamped, and — the point of the fix —
+        data.refs.<app_id> = the native uid BACKFILLED, so the
+        native-uid idempotency mapping starts existing."""
+        pc, csrf = bff
+        native_uid = "task-native-uid-0001"
+        global_uuid = _seed_importer_entity(
+            pc, "Recurrence", native_uid, rrule="FREQ=DAILY"
+        )
+        assert _entity_by_ref(APP, native_uid) is None  # the defect precondition
+
+        response = _drain_session(
+            pc,
+            _sbatch(
+                [
+                    _amend(
+                        native_uid,
+                        {"title": "edited series", "rrule": "FREQ=WEEKLY;BYDAY=MO"},
+                        rtype="Recurrence",
+                    )
+                ]
+            ),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"] == global_uuid  # adopted, not re-minted
+
+        entity = _importer_entity(global_uuid)
+        # set-merge: payload fields won, importer keys survived...
+        assert entity["data"]["title"] == "edited series"
+        assert entity["data"]["rrule"] == "FREQ=WEEKLY;BYDAY=MO"
+        assert entity["data"]["source_id"] == native_uid
+        assert entity["data"]["source"] == APP
+        # ...the drain provenance landed...
+        assert entity["data"]["drain"]["lane"] == "session"
+        # ...and the BACKFILL: the stamp the importer era never wrote.
+        assert entity["data"]["refs"] == {APP: native_uid}
+
+    def test_second_amend_resolves_via_refs_idempotent(self, bff):
+        """After the adopt-amend backfilled data.refs.<app_id>, the NEXT
+        amend resolves through find_by_ref like any drained record —
+        mapped again to the same entity, no duplicate mint, and the
+        backfilled stamp is stable (re-asserted, not duplicated)."""
+        pc, csrf = bff
+        native_uid = "task-native-uid-0002"
+        global_uuid = _seed_importer_entity(pc, "Task", native_uid)
+        for label in ("v2", "v3"):
+            response = _drain_session(
+                pc,
+                _sbatch([_amend(native_uid, {"label": label}, rtype="Task")]),
+                csrf,
+                referer=_referer(),
+            )
+            result = response.get_json()["results"][0]
+            assert result["status"] == "mapped"
+            assert result["global_uuid"] == global_uuid
+        entity = _importer_entity(global_uuid)
+        assert entity["data"]["label"] == "v3"
+        assert entity["data"]["refs"] == {APP: native_uid}
+        assert _source_id_count(native_uid) == 1  # never re-minted
+
+    def test_adopt_ambiguous_source_id_rejected(self, bff):
+        """Never-mint-on-ambiguity (the find_fact_by_source discipline):
+        two live entities sharing one (type, source, source_id) natural
+        key is a contract violation — the amend is a per-record
+        rejected, and neither entity is touched."""
+        pc, csrf = bff
+        _seed_importer_entity(pc, "Task", "dup-native-uid", title="first")
+        second_uuid = _seed_importer_entity(
+            pc, "Task", "dup-native-uid", title="second"
+        )
+        response = _drain_session(
+            pc,
+            _sbatch([_amend("dup-native-uid", {"label": "x"}, rtype="Task")]),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "ambiguous" in result["reason"]
+        # Neither candidate was amended.
+        assert _importer_entity(second_uuid)["data"]["title"] == "second"
+        assert _source_id_count("dup-native-uid") == 2
+
+    def test_adopt_type_mismatch_rejected(self, bff):
+        """The adopt lookup is type-filtered (find_fact_by_source's
+        item_type discipline): a native uid that exists as a Task does
+        NOT adopt for a Recurrence amend — rejected, not applied."""
+        pc, csrf = bff
+        native_uid = "task-native-uid-0003"
+        task_uuid = _seed_importer_entity(pc, "Task", native_uid)
+        response = _drain_session(
+            pc,
+            _sbatch(
+                [
+                    _amend(
+                        native_uid,
+                        {"rrule": "FREQ=DAILY"},
+                        rtype="Recurrence",
+                    )
+                ]
+            ),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown internal uuid" in result["reason"]
+        # Not applied — the Task is untouched and gained no refs stamp.
+        entity = _importer_entity(task_uuid)
+        assert "rrule" not in entity["data"]
+        assert "refs" not in entity["data"]
+
+    def test_amend_unknown_native_uid_rejected_unchanged(self, bff):
+        """No candidate at all: the pre-fix reject path is byte-identical
+        ("amend for unknown internal uuid (no prior drained create)") —
+        and an entity whose source does not match the draining app is no
+        candidate either (the natural key includes data.source = app_id;
+        another app's record must not be adoptable through tada's
+        drain)."""
+        pc, csrf = bff
+        foreign_uuid = _seed_importer_entity(
+            pc, "Task", "foreign-native-uid", source="other-app"
+        )
+        response = _drain_session(
+            pc,
+            _sbatch(
+                [
+                    _amend("no-such-native-uid", {"label": "x"}, rtype="Task"),
+                    _amend("foreign-native-uid", {"label": "x"}, rtype="Task"),
+                ]
+            ),
+            csrf,
+            referer=_referer(),
+        )
+        results = response.get_json()["results"]
+        assert [r["status"] for r in results] == ["rejected", "rejected"]
+        assert "no prior drained create" in results[0]["reason"]
+        assert "no prior drained create" in results[1]["reason"]
+        # The foreign entity is untouched, still unstamped.
+        entity = _importer_entity(foreign_uuid)
+        assert entity["data"]["title"] == "importer-era task"
+        assert "refs" not in entity["data"]

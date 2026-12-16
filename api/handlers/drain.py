@@ -870,6 +870,35 @@ def _resolve_relations(core, app_id: str, payload: dict, overlay: dict):
     return resolved, None
 
 
+def _find_adoptable_entity(
+    core, app_id: str, internal_uuid: str, rtype: str
+) -> tuple[dict | None, str | None]:
+    """Source-id adopt lookup for the ENTITY amend path (the tada
+    series-edit blocker, 2026-12-16): importer-era entities were keyed by
+    the provider runtime's natural key — metadata merged FLAT into data,
+    so the tada importer's upserts carry ``data.source`` = app_id +
+    ``data.source_id`` = the native uid and NO ``data.refs.<app_id>``
+    stamp — meaning ``find_by_ref`` resolves nothing for a native-uid
+    amend. This mirrors the fact lane's ``find_fact_by_source``
+    discipline: a type-filtered natural-key lookup (type = the record's
+    rtype, so a Task-native-uid amended as Recurrence finds nothing),
+    ``None`` on no candidate, and the never-mint-on-ambiguity rule —
+    >1 live entity matching one native uid is a contract violation,
+    surfaced as (None, reason) for a per-record rejected, never a
+    speculative adopt.
+
+    Returns (entity, None) on a hit; (None, None) on no candidate (the
+    caller keeps its existing unknown-uuid reject); (None, reason) on
+    ambiguity.
+    """
+    try:
+        return core.entity.find_by_data(
+            rtype, {"source_id": internal_uuid, "source": app_id}
+        ), None
+    except ValueError as exc:
+        return None, f"ambiguous source ref: {exc}"
+
+
 def handle_drain(body) -> dict:
     """Process one drain batch (spec §7.3). Returns the report body:
 
@@ -1029,6 +1058,37 @@ def handle_drain(body) -> dict:
                     found = core.entity.find_by_ref(body.app_id, internal_uuid)
                     if found is not None:
                         existing = found["uuid"]
+
+                # ADOPT-on-native-uid amend (the 2026-12-16 series-edit
+                # blocker): an importer-era entity carries NO
+                # data.refs.<app_id> — the tada importer keyed its upserts
+                # on (data.source, data.source_id) and never wrote the
+                # refs stamp — so find_by_ref misses and a native-uid
+                # amend died as "unknown internal uuid". Fall back to the
+                # type-filtered source-id adopt lookup (the fact lane's
+                # find_fact_by_source discipline). Adopts ARE recorded in
+                # the overlay (same-batch relation targets + re-amends
+                # resolve), and the shared amend-apply below then
+                # re-asserts data.refs.<app_id> = internal_uuid on the
+                # adopted record — the BACKFILL that makes the
+                # native-uid idempotency mapping start existing. This is
+                # the one place a refs write on amend is correct: the
+                # importer era never wrote the stamp, and without it
+                # every future amend of the same record would re-adopt
+                # instead of resolving through find_by_ref like any
+                # drained record.
+                if existing is None and op == "amend":
+                    adopted, ambiguity = _find_adoptable_entity(
+                        core, body.app_id, internal_uuid, rtype
+                    )
+                    if ambiguity is not None:
+                        results[idx] = _result(
+                            internal_uuid, "rejected", reason=ambiguity
+                        )
+                        continue
+                    if adopted is not None:
+                        existing = adopted["uuid"]
+                        entity_overlay[internal_uuid] = existing
 
                 if op == "create" and existing is not None:
                     results[idx] = _result(
