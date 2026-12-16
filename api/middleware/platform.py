@@ -78,18 +78,20 @@ RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 #
 # Billy extension (billy 5.2 webapp migration P1b, impl spec
 # notes/billy-impl-spec.md §WORK P1b): the billy reverse-proxy blueprint
-# passes as a PREFIX (same mechanism as the artilab families, commit
-# ac67add) — the platform-hosted billy webapp reaches billy's backend
+# passed as a PREFIX (same mechanism as the artilab families, commit
+# ac67add) — the platform-hosted billy webapp reached billy's backend
 # (:7430) through api/billy_proxy.py, gated by the BFF cookie lane. The
-# blueprint owns exactly three routes (cmd/events/health); anything else
-# under the prefix hits Flask's natural 404 (fail-closed). This lane
-# retires at the P4 cutover with /cmd itself.
+# blueprint owns exactly three routes (cmd/events/health). RETIRED at the
+# P4 cutover (2026-12-16, flip_id 2b2a26da): Core is write-truth for
+# billy (/-/health advertises apps.billy.write_lane), the backend is
+# retired, and the prefix admission is removed — the router 404s the
+# prefix defensively; the blueprint module itself stays (inert, never
+# routed) until the post-success cleanup commit.
 SERVED_API_PREFIXES = (
     "/api/v1/artifacts",
     "/api/v1/documents",
     "/api/v1/chains",
     "/api/v1/enrollments",
-    "/api/v1/billy",
 )
 
 # Exact-shape served paths (K2, slice spec 2026-12-15): POST

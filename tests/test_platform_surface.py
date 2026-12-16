@@ -13,11 +13,7 @@ House rules: no mocks — real Flask test client, real database via the
 conftest fixtures, real JWTs signed with the configured secret.
 """
 
-import json as _json
 import socket
-import threading
-import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jwt as pyjwt
 import pytest
@@ -77,10 +73,17 @@ def _set_session_cookie(client, token):
 # ============================================================================
 
 
-def test_health_advertisement(platform_client, client):
+def test_health_advertisement(platform_client, client, monkeypatch):
     """/-/health returns the exact advertisement shape, unauthenticated
     (spec §8.2). Works on the platform surface and on the legacy lane
-    (the route is registered app-wide)."""
+    (the route is registered app-wide). Hermetic baseline (the K1
+    posture, apps edition): the settings singleton loads the LIVE
+    config.toml, and since the billy Core-era flip (2026-12-16) it
+    carries [apps.billy] write_lane = true — pinned to none-flipped here
+    so this test stays the base §8.2 shape regardless of the operator's
+    flip state (the C4 ``apps`` advertisement branches live in
+    test_platform_health_apps.py)."""
+    monkeypatch.setattr(settings, "apps", {})
     for resp in (platform_client.get("/-/health"), client.get("/-/health")):
         assert resp.status_code == 200
         body = resp.get_json()
@@ -484,17 +487,27 @@ def test_platform_surfaces_only_port_scoped(flask_app, monkeypatch):
 def test_served_api_prefixes_pinned():
     """Drift guard: SERVED_API_PREFIXES admits ONLY the artilab gated
     families (operator AUQ 2026-12-14, artilab option A; spec §11.1
-    annotation), the K2 enrollments family (slice spec 2026-12-15:
-    fresh pairings from anywhere), and the billy reverse-proxy prefix
-    (billy 5.2 P1b, impl spec notes/billy-impl-spec.md §WORK P1b).
-    Defensive slug blocking of 'api' stays intact."""
+    annotation) and the K2 enrollments family (slice spec 2026-12-15:
+    fresh pairings from anywhere). The billy reverse-proxy prefix is
+    RETIRED (P4 cutover 2026-12-16, flip_id 2b2a26da): Core is
+    write-truth for billy and the prefix admission is gone — pinned
+    negatively so a re-addition cannot slip through. Defensive slug
+    blocking of 'api' stays intact."""
     assert SERVED_API_PREFIXES == (
         "/api/v1/artifacts",
         "/api/v1/documents",
         "/api/v1/chains",
         "/api/v1/enrollments",
-        "/api/v1/billy",
     )
+    # Billy retirement drift guard: not in the tuple, and the path
+    # predicate admits nothing under the prefix (sibling names never
+    # were admitted).
+    assert "/api/v1/billy" not in SERVED_API_PREFIXES
+    assert is_served_api_path("/api/v1/billy") is False
+    assert is_served_api_path("/api/v1/billy/cmd") is False
+    assert is_served_api_path("/api/v1/billy/events") is False
+    assert is_served_api_path("/api/v1/billy/health") is False
+    assert is_served_api_path("/api/v1/billy-evil") is False
     assert "api" in RESERVED_DEFENSIVE
     assert "api" in SLUG_RESERVED_NAMES
 
@@ -1144,116 +1157,22 @@ def test_launcher_hostname_detected_surface(k2_clients):
 
 
 # ============================================================================
-# Billy reverse proxy (billy 5.2 webapp migration P1b — impl spec
-# notes/billy-impl-spec.md §WORK P1b): "/api/v1/billy" rides
-# SERVED_API_PREFIXES (the artilab option-A mechanism, commit ac67add);
-# api/billy_proxy.py owns exactly three routes gated by the BFF cookie
-# lane, forwarding to billy's backend over stdlib http.client. The stub
-# backend below binds 127.0.0.1:0 (ephemeral) and is closed in teardown
-# — never the live :7430; proxy key files live in tmp_path — never the
-# real agents.d custody file.
+# Billy proxy prefix RETIREMENT (billy 5.2 P4 cutover, 2026-12-16, flip_id
+# 2b2a26da): Core is write-truth for billy (/-/health advertises
+# apps.billy.write_lane), billy.service is disabled, and the
+# "/api/v1/billy" admission was REMOVED from SERVED_API_PREFIXES — the
+# reserved-path router 404s everything under the prefix again (the
+# pre-P1b fail-closed posture). The blueprint module (api/billy_proxy.py)
+# STAYS registered-but-unroutable until the post-success cleanup commit;
+# these pins hold the retirement in place: the prefix is not admitted
+# (drift guard in test_served_api_prefixes_pinned) and nothing under
+# /api/v1/billy — authenticated or not — gets past the router, so the
+# proxy (and with it the retired backend) is unreachable. The pins point
+# BILLY_PROXY_TARGET at a closed loopback port: any accidental proxy
+# engagement would surface as a loud 502 billy_backend_unreachable,
+# never the router's JSON 404 — the exact router-404 shape IS the proof
+# the backend is never contacted.
 # ============================================================================
-
-_BILLY_STUB_KEY = "billy-stub-proxy-key-0123456789abcdef"
-
-# How long the stub holds the /events stream open after writing its one
-# small frame (well under the ~2s ceiling for a sleep-based test).
-_EVENTS_HOLD_S = 0.6
-
-
-class _StubBillyHandler(BaseHTTPRequestHandler):
-    """Loopback stub of billy's backend route map (serve.ts:127-215):
-    POST /cmd, GET /health, GET /events. Records every request for
-    header/body assertions. HTTP/1.1: /cmd and /health answer with an
-    explicit Content-Length; /events deliberately reproduces billy's
-    real SSE shape — one small close-delimited burst, connection held
-    open (see _stream_events)."""
-
-    protocol_version = "HTTP/1.1"
-
-    def _record(self, body: bytes = b"") -> None:
-        self.server.requests.append({
-            "method": self.command,
-            "path": self.path,
-            "body": body,
-            "headers": {k.lower(): v for k, v in self.headers.items()},
-        })
-
-    def _reply(self, status: int, content_type: str, payload: bytes) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.end_headers()
-        self.wfile.write(payload)
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length)
-        self._record(body)
-        # A NON-200 status proves the proxy preserves the upstream status
-        # verbatim; the response body is the request body verbatim
-        # (pass-through fidelity in both directions).
-        self._reply(201, "application/json", body)
-
-    def do_GET(self):
-        self._record()
-        if self.path.startswith("/events"):
-            self._stream_events()
-        else:
-            self._reply(200, "application/json", b'{"status": "ok", "backend": "stub"}')
-
-    def _stream_events(self):
-        """Real billy /events shape (the live-found P1b bug, reproduced):
-        ONE small frame (< 8 KiB) with NO Content-Length — the stream is
-        close-delimited and the connection is then HELD OPEN for
-        _EVENTS_HOLD_S before closing. A proxy that reads with
-        HTTPResponse.read(n) blocks until n bytes or EOF and cannot
-        deliver the frame while the stream is open; read1 must."""
-        frame = b'retry: 3000\n\nevent: changed\ndata: {"backend": "stub"}\n\n'
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        self.wfile.write(frame)
-        self.wfile.flush()
-        time.sleep(_EVENTS_HOLD_S)  # hold the stream open past first byte
-        self.server.events_closed.set()  # closed BEFORE the socket closes
-        self.close_connection = True  # close-delimited body ends at EOF
-
-    def log_message(self, format, *args):  # noqa: A002 — stdlib signature
-        pass  # keep the stub silent on stderr
-
-
-@pytest.fixture
-def billy_stub():
-    """A live loopback stub of billy's backend on an ephemeral port,
-    closed in teardown (shell discipline: never bind the live :7430)."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _StubBillyHandler)
-    server.requests = []
-    server.events_closed = threading.Event()  # set BEFORE the socket closes
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield server
-    server.shutdown()
-    server.server_close()
-    thread.join(timeout=5)
-
-
-@pytest.fixture
-def billy_proxy(billy_stub, monkeypatch, tmp_path):
-    """Proxy env wiring for tests: BILLY_PROXY_TARGET at the stub, the
-    proxy key file at a 0600 tmp file (never the real custody lane).
-    Returns the stub server (its .requests list carries the forwarded
-    requests the proxy made)."""
-    monkeypatch.setenv(
-        "BILLY_PROXY_TARGET", f"http://127.0.0.1:{billy_stub.server_port}"
-    )
-    key_file = tmp_path / "billy-proxy.env"
-    key_file.write_text(
-        f"BILLY_PROXY_KEY={_BILLY_STUB_KEY}\n", encoding="utf-8"
-    )
-    key_file.chmod(0o600)
-    monkeypatch.setenv("BILLY_PROXY_KEY_FILE", str(key_file))
-    return billy_stub
 
 
 def _closed_loopback_port() -> int:
@@ -1263,288 +1182,99 @@ def _closed_loopback_port() -> int:
         return sock.getsockname()[1]
 
 
-def test_billy_prefix_admitted_cookie_lane_only(platform_client, test_user_app):
-    """The prefix passes the reserved-path router (a request under
-    /api/v1/billy reaches the blueprint's auth gate, never the router
-    404) and the gate is the BFF COOKIE lane only: no cookie → 401
-    missing_auth, and API-key / Bearer JWT credentials are rejected too
-    — the proxy lane exists for the hosted webapp, not CLI/console
-    clients."""
-    # Prefix admission (is_served_api_path boundaries).
-    assert is_served_api_path("/api/v1/billy") is True
-    assert is_served_api_path("/api/v1/billy/cmd") is True
-    assert is_served_api_path("/api/v1/billy/events") is True
-    assert is_served_api_path("/api/v1/billy-evil") is False
-    assert is_served_api_path("/api/v1/billy2/health") is False
-
-    # No cookie → the blueprint gate's 401 missing_auth (NOT the router's
-    # 'unreserved top-level path' 404 — the prefix was admitted).
-    resp = platform_client.get("/api/v1/billy/health")
-    assert resp.status_code == 401
-    err = resp.get_json()["error"]
-    assert err["type"] == "AuthenticationError"
-    assert err["details"]["code"] == "missing_auth"
-
-    # POST /cmd unauthenticated → same gate (never a router 404).
-    resp = platform_client.post("/api/v1/billy/cmd", json={"op": "inventory"})
-    assert resp.status_code == 401
-    assert resp.get_json()["error"]["details"]["code"] == "missing_auth"
-
-    # API key lane → rejected (cookie lane only, zero new auth code).
-    resp = platform_client.post(
-        "/api/v1/billy/cmd", json={"op": "inventory"},
-        headers={"X-API-Key": "any-key"},
-    )
-    assert resp.status_code == 401
-
-
-def test_billy_cmd_pass_through_fidelity(
-    platform_client, billy_proxy, test_user_app
-):
-    """POST /api/v1/billy/cmd passes the BFF gate and forwards verbatim
-    to the stub backend: method and sub-path (/api/v1/billy/cmd → /cmd),
-    JSON body byte-identical upstream, upstream status (201) and body
-    preserved verbatim downstream, and X-Billy-Proxy-Key attached from
-    the custody file."""
-    assert _login(platform_client).status_code == 200
-    csrf = platform_client.get("/auth/session").get_json()["csrf_token"]
-
-    sent = {"op": "inventory", "args": {"cursor": "1700000000|abc", "limit": 50}}
-    sent_body = _json.dumps(sent).encode()
-    resp = platform_client.post(
-        "/api/v1/billy/cmd", data=sent_body,
-        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN,
-                 "Content-Type": "application/json"},
-    )
-
-    # Upstream status + body verbatim (the stub echoes 201 + the request
-    # bytes back — no re-serialization anywhere in the proxy).
-    assert resp.status_code == 201
-    assert resp.data == sent_body
-    assert resp.headers["Content-Type"].startswith("application/json")
-
-    # What the stub received: method, sub-path, body, forwarded headers.
-    assert len(billy_proxy.requests) == 1
-    seen = billy_proxy.requests[0]
-    assert seen["method"] == "POST"
-    assert seen["path"] == "/cmd"
-    assert seen["body"] == sent_body
-    assert seen["headers"]["content-type"] == "application/json"
-    assert seen["headers"]["x-billy-proxy-key"] == _BILLY_STUB_KEY
-
-
-def test_billy_health_pass_through(platform_client, billy_proxy, test_user_app):
-    """GET /api/v1/billy/health passes through to the backend's /health
-    with the query string preserved and the proxy key attached (cookie
-    lane needs no CSRF on safe methods)."""
-    assert _login(platform_client).status_code == 200
-
-    resp = platform_client.get("/api/v1/billy/health?probe=1")
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert body["status"] == "ok"
-    assert body["backend"] == "stub"
-
-    assert len(billy_proxy.requests) == 1
-    seen = billy_proxy.requests[0]
-    assert seen["method"] == "GET"
-    assert seen["path"] == "/health?probe=1"
-    assert seen["headers"]["x-billy-proxy-key"] == _BILLY_STUB_KEY
-
-
-def test_billy_events_streaming(platform_client, billy_proxy, test_user_app):
-    """GET /api/v1/billy/events streams the upstream SSE response BEFORE
-    the upstream closes — the live-found P1b regression (impl-spec
-    follow-up): billy's /events writes one small connect burst (< 8 KiB,
-    no Content-Length) and then holds the stream open, so the proxy must
-    deliver the frame while the upstream is still open. The stub
-    reproduces that shape exactly; the old ``read(_SSE_READ_CHUNK)`` is
-    BufferedReader.read — it blocks until a full 8 KiB or EOF and the
-    client saw nothing until the upstream went away. read1 returns the
-    available bytes at once. Also pins the pass-through surface:
-    text/event-stream content type + upstream status, chunk-by-chunk via
-    stream_with_context/direct_passthrough (the test consumes the raw
-    app iterator — direct passthrough never buffers)."""
-    assert _login(platform_client).status_code == 200
-
-    resp = platform_client.get("/api/v1/billy/events")
-    assert resp.status_code == 200
-    assert resp.headers["Content-Type"].startswith("text/event-stream")
-    assert resp.headers["Cache-Control"] == "no-cache"
-
-    # Direct passthrough: consume the raw iterator (get_data would raise).
-    # Read chunks until the data frame arrives, then check WHEN it
-    # arrived: the stub must still be holding the stream open.
-    chunks = iter(resp.response)
-    received = b""
-    for chunk in chunks:
-        received += chunk
-        if b'data: {"backend": "stub"}' in received:
-            break
-    assert not billy_proxy.events_closed.is_set(), (
-        "first SSE chunk arrived only after the upstream closed — the "
-        "proxy is waiting for a full read chunk instead of streaming "
-        "with read1"
-    )
-
-    # The stream then runs to the stub's close (close-delimited body);
-    # EOF is observable only after the stub's close, which happens after
-    # events_closed is set — so a set flag here proves the hold really
-    # elapsed (the test is not vacuous).
-    body = received + b"".join(chunks)
-    assert billy_proxy.events_closed.is_set()
-    assert b"retry: 3000" in body
-    assert b"event: changed" in body
-
-    assert len(billy_proxy.requests) == 1
-    assert billy_proxy.requests[0]["path"] == "/events"
-
-
-def test_billy_csrf_negative(platform_client, billy_proxy, test_user_app):
-    """CSRF negative on the one unsafe proxied method: a session cookie
-    without X-MG-CSRF (or with a wrong token) → 403 csrf_failed raised
-    in the auth layer BEFORE the route body runs — nothing reaches the
-    backend."""
-    assert _login(platform_client).status_code == 200
-
-    for csrf_header in (None, {"X-MG-CSRF": "wrong-token"}):
-        headers = {"Origin": SAME_ORIGIN}
-        headers.update(csrf_header or {})
-        resp = platform_client.post(
-            "/api/v1/billy/cmd", json={"op": "tx.add"}, headers=headers
-        )
-        assert resp.status_code == 403
-        err = resp.get_json()["error"]
-        assert err["type"] == "PermissionDenied"
-        assert err["details"]["code"] == "csrf_failed"
-
-    # The backend never saw a request: the gate stopped both.
-    assert billy_proxy.requests == []
-
-
-def test_billy_backend_down_502(platform_client, monkeypatch, test_user_app):
-    """Backend connection failure → 502 with the pinned JSON error body
-    (the client's outbox pause semantics treat it like a network error).
-    BILLY_PROXY_TARGET pointed at a closed loopback port; both the GET
-    and the POST lanes fail identically, after auth."""
+def test_billy_prefix_retired_fail_closed(platform_client, test_user_app, monkeypatch):
+    """Retirement pin (P4 cutover, flip_id 2b2a26da): GET and POST under
+    /api/v1/billy stop at the reserved-path router with the defensive
+    404 'unreserved top-level path' — unauthenticated AND with a valid
+    BFF session (the router guards before auth, so the cookie changes
+    nothing). The exact router-404 JSON shape is the fingerprint that
+    dispatch never reached the still-registered (unroutable) blueprint,
+    so the retired backend is never contacted."""
+    # Belt and braces: even a hypothetical proxy engagement must never
+    # touch :7430 — BILLY_PROXY_TARGET rides a closed loopback port, so
+    # any engagement would surface as 502 billy_backend_unreachable and
+    # break the 404 pins below.
     monkeypatch.setenv(
         "BILLY_PROXY_TARGET", f"http://127.0.0.1:{_closed_loopback_port()}"
     )
     monkeypatch.setenv("BILLY_PROXY_KEY_FILE", "/nonexistent/billy-proxy.env")
 
-    assert _login(platform_client).status_code == 200
-    csrf = platform_client.get("/auth/session").get_json()["csrf_token"]
-
-    expected = {
-        "ok": False,
-        "error": "billy backend unreachable",
-        "code": "billy_backend_unreachable",
-    }
-
-    resp = platform_client.get("/api/v1/billy/health")
-    assert resp.status_code == 502
-    assert resp.get_json() == expected
-
-    resp = platform_client.post(
-        "/api/v1/billy/cmd", json={"op": "inventory"},
-        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN},
-    )
-    assert resp.status_code == 502
-    assert resp.get_json() == expected
-
-
-def test_billy_key_file_absent_header_not_attached(
-    platform_client, billy_proxy, monkeypatch, tmp_path, test_user_app
-):
-    """Key custody fail-open contract (impl spec P1b: enforcement off by
-    design): an absent/unreadable key file → the proxy STILL forwards
-    (pass-through unaffected) but X-Billy-Proxy-Key is NOT attached, and
-    nothing about the key material is ever surfaced."""
-    monkeypatch.setenv(
-        "BILLY_PROXY_KEY_FILE", str(tmp_path / "absent-billy-proxy.env")
-    )
-    assert _login(platform_client).status_code == 200
-    csrf = platform_client.get("/auth/session").get_json()["csrf_token"]
-
-    sent_body = b'{"op": "inventory"}'
-    resp = platform_client.post(
-        "/api/v1/billy/cmd", data=sent_body,
-        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN,
-                 "Content-Type": "application/json"},
-    )
-    assert resp.status_code == 201  # forwarding unaffected
-    assert resp.data == sent_body
-
-    seen = billy_proxy.requests[0]
-    assert "x-billy-proxy-key" not in seen["headers"]
-
-
-def test_billy_fail_closed_subpaths_and_methods(
-    platform_client, billy_proxy, test_user_app
-):
-    """The blueprint owns EXACTLY three routes (fail-closed): anything
-    else under the admitted prefix hits Flask's natural 404 (not the
-    router's JSON shape, and not the backend), sibling-name prefixes
-    stay router-404, and wrong methods are Flask 405 (methods are
-    Flask-routing-owned, never a router 404)."""
-    assert _login(platform_client).status_code == 200
-    csrf = platform_client.get("/auth/session").get_json()["csrf_token"]
-
-    # Unowned sub-path: admitted by the router, then Flask's natural 404.
-    resp = platform_client.get("/api/v1/billy/anything-else")
-    assert resp.status_code == 404
-    assert "unreserved top-level path" not in resp.get_data(as_text=True)
-    assert billy_proxy.requests == []
-
-    # Sibling-name boundary: never admitted by the prefix.
-    resp = platform_client.get("/api/v1/billy-evil")
-    assert resp.status_code == 404
-    assert resp.get_json()["error"]["message"] == "unreserved top-level path"
-
-    # Wrong methods → 405 (the routes exist; the method does not). The
-    # POST probes carry valid CSRF: the blueprint gate runs before
-    # Flask's routing 405, so an unsafe method must clear CSRF to reach it.
-    assert platform_client.get("/api/v1/billy/cmd").status_code == 405
-    assert platform_client.post(
+    closed_paths = (
+        "/api/v1/billy",
         "/api/v1/billy/health",
-        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN},
-    ).status_code == 405
-    assert platform_client.post(
+        "/api/v1/billy/cmd",
         "/api/v1/billy/events",
-        headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN},
-    ).status_code == 405
+        "/api/v1/billy/anything-else",
+        "/api/v1/billy/deep/nested",
+    )
+
+    def _assert_router_404(resp, path):
+        assert resp.status_code == 404, path
+        err = resp.get_json()["error"]
+        assert err["type"] == "NotFound", path
+        assert err["message"] == "unreserved top-level path", path
+
+    # Unauthenticated: router 404 on every path and method the old lane
+    # served (GET health/events, POST cmd) plus the bare prefix and
+    # unowned sub-paths.
+    for path in closed_paths:
+        _assert_router_404(platform_client.get(path), path)
+    _assert_router_404(
+        platform_client.post("/api/v1/billy/cmd", json={"op": "inventory"}),
+        "/api/v1/billy/cmd",
+    )
+
+    # With a valid BFF session: identical router 404 — the session cookie
+    # is never consulted (the guard runs before auth), and CSRF with it.
+    assert _login(platform_client).status_code == 200
+    csrf = platform_client.get("/auth/session").get_json()["csrf_token"]
+    for path in closed_paths:
+        _assert_router_404(platform_client.get(path), path)
+    _assert_router_404(
+        platform_client.post(
+            "/api/v1/billy/cmd",
+            json={"op": "inventory"},
+            headers={"X-MG-CSRF": csrf, "Origin": SAME_ORIGIN},
+        ),
+        "/api/v1/billy/cmd",
+    )
 
 
-def test_billy_proxy_platform_surface_only(
+def test_billy_retired_interim_surface_posture(
     k2_clients, test_user_app, auth_headers, monkeypatch
 ):
-    """Real surface detection: the proxy lane answers on the platform
-    hostname (cookie lane) and is sealed off the legacy listener — the
-    cookie is never consulted there and the gate fails closed 401 even
-    for a Bearer JWT (the legacy superset does not grow)."""
+    """Interim posture until the cleanup commit (the blueprint stays
+    registered in main.py, unroutable by design): on the platform surface
+    (real hostname detection) the retired prefix 404s at the router even
+    with a valid BFF session; on the legacy listener the blueprint's
+    cookie gate still answers (401 missing_auth with or without a Bearer
+    JWT — the legacy superset never grew), and the retired backend is
+    never contacted (closed-port proxy target: any engagement would be a
+    502, breaking the pins)."""
     legacy, platform = k2_clients
-    # Keep the proxy OFF the live backend: point it at a closed loopback
-    # port (never :7430) and a nonexistent key file for this test.
     monkeypatch.setenv(
         "BILLY_PROXY_TARGET", f"http://127.0.0.1:{_closed_loopback_port()}"
     )
     monkeypatch.setenv("BILLY_PROXY_KEY_FILE", "/nonexistent/billy-proxy.env")
 
+    # Platform hostname + valid session: router 404 (the cookie changes
+    # nothing — the prefix is no longer admitted).
     login_resp = platform.post(
         "/auth/session", base_url=_PLATFORM_URL,
         json={"username": TEST_USERNAME, "password": TEST_PASSWORD},
         headers={"Origin": _PLATFORM_URL},
     )
     assert login_resp.status_code == 200
-
-    # Platform hostname + cookie → the gate passes (502 backend-down
-    # proves the request went THROUGH the gate to the proxy).
     resp = platform.get("/api/v1/billy/health", base_url=_PLATFORM_URL)
-    assert resp.status_code == 502
-    assert resp.get_json()["code"] == "billy_backend_unreachable"
+    assert resp.status_code == 404
+    err = resp.get_json()["error"]
+    assert err["type"] == "NotFound"
+    assert err["message"] == "unreserved top-level path"
 
-    # Legacy listener: cookie NOT consulted, Bearer NOT accepted — 401
-    # with a credential presented (the lane does not apply off-platform).
+    # Legacy listener: the blueprint routes exist app-wide until the
+    # cleanup commit, so Flask routing reaches the cookie gate — 401
+    # missing_auth unauthenticated AND with a Bearer JWT (never a proxy
+    # or backend response).
     resp = legacy.get("/api/v1/billy/health", base_url=_LEGACY_URL)
     assert resp.status_code == 401
     assert resp.get_json()["error"]["details"]["code"] == "missing_auth"
