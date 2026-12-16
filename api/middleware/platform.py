@@ -85,8 +85,9 @@ RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 # P4 cutover (2026-12-16, flip_id 2b2a26da): Core is write-truth for
 # billy (/-/health advertises apps.billy.write_lane), the backend is
 # retired, and the prefix admission is removed — the router 404s the
-# prefix defensively; the blueprint module itself stays (inert, never
-# routed) until the post-success cleanup commit.
+# prefix defensively; the blueprint module was removed outright in the
+# post-success cleanup commit (nothing under the prefix is routable on
+# either surface).
 SERVED_API_PREFIXES = (
     "/api/v1/artifacts",
     "/api/v1/documents",

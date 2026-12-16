@@ -13,8 +13,6 @@ House rules: no mocks — real Flask test client, real database via the
 conftest fixtures, real JWTs signed with the configured secret.
 """
 
-import socket
-
 import jwt as pyjwt
 import pytest
 
@@ -1157,48 +1155,29 @@ def test_launcher_hostname_detected_surface(k2_clients):
 
 
 # ============================================================================
-# Billy proxy prefix RETIREMENT (billy 5.2 P4 cutover, 2026-12-16, flip_id
-# 2b2a26da): Core is write-truth for billy (/-/health advertises
-# apps.billy.write_lane), billy.service is disabled, and the
-# "/api/v1/billy" admission was REMOVED from SERVED_API_PREFIXES — the
-# reserved-path router 404s everything under the prefix again (the
-# pre-P1b fail-closed posture). The blueprint module (api/billy_proxy.py)
-# STAYS registered-but-unroutable until the post-success cleanup commit;
-# these pins hold the retirement in place: the prefix is not admitted
-# (drift guard in test_served_api_prefixes_pinned) and nothing under
-# /api/v1/billy — authenticated or not — gets past the router, so the
-# proxy (and with it the retired backend) is unreachable. The pins point
-# BILLY_PROXY_TARGET at a closed loopback port: any accidental proxy
-# engagement would surface as a loud 502 billy_backend_unreachable,
-# never the router's JSON 404 — the exact router-404 shape IS the proof
-# the backend is never contacted.
+# Billy proxy REMOVED (billy 5.2 P4 cutover 2026-12-16, flip_id 2b2a26da;
+# post-success cleanup): Core is write-truth for billy (/-/health
+# advertises apps.billy.write_lane), billy.service is disabled, the
+# "/api/v1/billy" admission is gone from SERVED_API_PREFIXES, and the
+# blueprint module (api/billy_proxy.py) + its registration are DELETED —
+# the pre-P1b fail-closed posture is fully restored. These pins hold the
+# final posture in place: the prefix is not admitted (drift guard in
+# test_served_api_prefixes_pinned); nothing under /api/v1/billy —
+# authenticated or not — gets past the router on the platform surface;
+# and on the legacy lane the paths are plain unknown routes (Flask's
+# natural 404). There is no proxy left to engage: the exact router-404
+# shape on the platform surface and the natural 404 on legacy ARE the
+# proof the retired backend is never contacted.
 # ============================================================================
 
 
-def _closed_loopback_port() -> int:
-    """A port that is (near-certainly) closed: bind ephemeral, release."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def test_billy_prefix_retired_fail_closed(platform_client, test_user_app, monkeypatch):
+def test_billy_prefix_retired_fail_closed(platform_client, test_user_app):
     """Retirement pin (P4 cutover, flip_id 2b2a26da): GET and POST under
     /api/v1/billy stop at the reserved-path router with the defensive
     404 'unreserved top-level path' — unauthenticated AND with a valid
     BFF session (the router guards before auth, so the cookie changes
     nothing). The exact router-404 JSON shape is the fingerprint that
-    dispatch never reached the still-registered (unroutable) blueprint,
-    so the retired backend is never contacted."""
-    # Belt and braces: even a hypothetical proxy engagement must never
-    # touch :7430 — BILLY_PROXY_TARGET rides a closed loopback port, so
-    # any engagement would surface as 502 billy_backend_unreachable and
-    # break the 404 pins below.
-    monkeypatch.setenv(
-        "BILLY_PROXY_TARGET", f"http://127.0.0.1:{_closed_loopback_port()}"
-    )
-    monkeypatch.setenv("BILLY_PROXY_KEY_FILE", "/nonexistent/billy-proxy.env")
-
+    dispatch never reaches any route under the prefix."""
     closed_paths = (
         "/api/v1/billy",
         "/api/v1/billy/health",
@@ -1240,46 +1219,43 @@ def test_billy_prefix_retired_fail_closed(platform_client, test_user_app, monkey
     )
 
 
-def test_billy_retired_interim_surface_posture(
-    k2_clients, test_user_app, auth_headers, monkeypatch
+def test_billy_proxy_fully_removed_final_posture(
+    k2_clients, test_user_app, auth_headers
 ):
-    """Interim posture until the cleanup commit (the blueprint stays
-    registered in main.py, unroutable by design): on the platform surface
-    (real hostname detection) the retired prefix 404s at the router even
-    with a valid BFF session; on the legacy listener the blueprint's
-    cookie gate still answers (401 missing_auth with or without a Bearer
-    JWT — the legacy superset never grew), and the retired backend is
-    never contacted (closed-port proxy target: any engagement would be a
-    502, breaking the pins)."""
+    """Final posture (post-success cleanup): the blueprint module and its
+    registration are deleted. On the platform surface (real hostname
+    detection) a valid BFF session still gets only the router's defensive
+    404 under the retired prefix; on the legacy listener the paths are
+    plain unknown /api/v1 routes — Flask's natural 404, NOT the router's
+    JSON 404 and NOT the old blueprint gate's 401 missing_auth. There is
+    no route left to answer under the prefix, with any credential."""
     legacy, platform = k2_clients
-    monkeypatch.setenv(
-        "BILLY_PROXY_TARGET", f"http://127.0.0.1:{_closed_loopback_port()}"
-    )
-    monkeypatch.setenv("BILLY_PROXY_KEY_FILE", "/nonexistent/billy-proxy.env")
 
     # Platform hostname + valid session: router 404 (the cookie changes
-    # nothing — the prefix is no longer admitted).
+    # nothing — the prefix is not admitted).
     login_resp = platform.post(
         "/auth/session", base_url=_PLATFORM_URL,
         json={"username": TEST_USERNAME, "password": TEST_PASSWORD},
         headers={"Origin": _PLATFORM_URL},
     )
     assert login_resp.status_code == 200
-    resp = platform.get("/api/v1/billy/health", base_url=_PLATFORM_URL)
-    assert resp.status_code == 404
-    err = resp.get_json()["error"]
-    assert err["type"] == "NotFound"
-    assert err["message"] == "unreserved top-level path"
+    for path in ("/api/v1/billy/health", "/api/v1/billy/cmd"):
+        resp = platform.get(path, base_url=_PLATFORM_URL)
+        assert resp.status_code == 404, path
+        err = resp.get_json()["error"]
+        assert err["type"] == "NotFound", path
+        assert err["message"] == "unreserved top-level path", path
 
-    # Legacy listener: the blueprint routes exist app-wide until the
-    # cleanup commit, so Flask routing reaches the cookie gate — 401
-    # missing_auth unauthenticated AND with a Bearer JWT (never a proxy
-    # or backend response).
-    resp = legacy.get("/api/v1/billy/health", base_url=_LEGACY_URL)
-    assert resp.status_code == 401
-    assert resp.get_json()["error"]["details"]["code"] == "missing_auth"
-    resp = legacy.get(
-        "/api/v1/billy/health", headers=auth_headers, base_url=_LEGACY_URL
-    )
-    assert resp.status_code == 401
-    assert resp.get_json()["error"]["details"]["code"] == "missing_auth"
+    # Legacy listener: the blueprint routes no longer exist app-wide, so
+    # Flask routing finds nothing — the natural unknown-route 404 for an
+    # unadmitted /api/v1 path, unauthenticated AND with a Bearer JWT
+    # (never the old gate's 401 missing_auth, never the router's JSON
+    # shape).
+    for headers in (None, auth_headers):
+        resp = legacy.get(
+            "/api/v1/billy/health", headers=headers, base_url=_LEGACY_URL
+        )
+        assert resp.status_code == 404
+        body = resp.get_data(as_text=True)
+        assert "unreserved top-level path" not in body
+        assert "missing_auth" not in body
