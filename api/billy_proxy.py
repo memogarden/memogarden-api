@@ -187,7 +187,14 @@ def _open_upstream(method: str, body: bytes | None = None):
 
     Connect bounded at _CONNECT_TIMEOUT_S; the first byte (response
     status line + headers) bounded at _FIRST_BYTE_TIMEOUT_S. Returns
-    (connection, response) — the caller owns closing the connection.
+    (conn, response, sock) — sock is the upstream socket captured while
+    conn.sock is still attached: for a close-delimited response (no
+    Content-Length — exactly billy's /events) py3.13+/3.14's http.client
+    decides ``will_close`` and getresponse() "passes the connection to
+    the response", detaching conn.sock; the captured socket object stays
+    live (the response's fp holds the fd open) and still accepts timeout
+    changes, so the caller lifts the SSE read timeout on it. The caller
+    owns closing conn and response (both idempotent).
 
     Raises _UPSTREAM_ERRORS on connect/request/first-byte failure.
     """
@@ -195,13 +202,14 @@ def _open_upstream(method: str, body: bytes | None = None):
     conn = http.client.HTTPConnection(host, port, timeout=_CONNECT_TIMEOUT_S)
     try:
         conn.connect()
-        conn.sock.settimeout(_FIRST_BYTE_TIMEOUT_S)
+        sock = conn.sock
+        sock.settimeout(_FIRST_BYTE_TIMEOUT_S)
         conn.request(method, _upstream_path(), body=body, headers=_upstream_headers())
         response = conn.getresponse()
     except _UPSTREAM_ERRORS:
         conn.close()
         raise
-    return conn, response
+    return conn, response, sock
 
 
 def _backend_unreachable(exc: Exception) -> tuple[Response, int]:
@@ -258,7 +266,7 @@ def _proxy_json(method: str) -> Response | tuple[Response, int]:
     returned as-is (no re-serialization)."""
     body = request.get_data() if method == "POST" else None
     try:
-        conn, upstream = _open_upstream(method, body=body)
+        conn, upstream, _sock = _open_upstream(method, body=body)
     except _UPSTREAM_ERRORS as exc:
         return _backend_unreachable(exc)
     try:
@@ -299,18 +307,31 @@ def proxy_events():
     chunks to the WSGI server without Flask buffering them.
     """
     try:
-        conn, upstream = _open_upstream("GET")
+        conn, upstream, sock = _open_upstream("GET")
     except _UPSTREAM_ERRORS as exc:
         return _backend_unreachable(exc)
 
     status = upstream.status
     content_type = upstream.getheader("Content-Type") or "text/event-stream"
-    conn.sock.settimeout(None)  # long-lived stream: no read timeout
+    # Lift the read timeout on the CAPTURED socket, never conn.sock: for
+    # a close-delimited response (no Content-Length — billy's /events)
+    # py3.13+/3.14's http.client detaches conn.sock inside getresponse()
+    # ("passes the connection to the response"); the captured object
+    # stays live (the response's fp holds the fd open) and still accepts
+    # the timeout change.
+    sock.settimeout(None)  # long-lived stream: no read timeout
 
     def generate():
         try:
             while True:
-                chunk = upstream.read(_SSE_READ_CHUNK)
+                # read1 (NOT read): read(n) is BufferedReader.read — it
+                # blocks until exactly n bytes or EOF, so a live SSE
+                # stream that sends a small burst and holds the
+                # connection open yields nothing until 8 KiB accumulate
+                # (found live in the P1 verify: billy's 26-byte connect
+                # burst never reached the client). read1 does at most one
+                # syscall and returns whatever is available immediately.
+                chunk = upstream.read1(_SSE_READ_CHUNK)
                 if not chunk:
                     break
                 yield chunk

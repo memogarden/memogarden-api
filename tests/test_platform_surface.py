@@ -16,6 +16,7 @@ conftest fixtures, real JWTs signed with the configured secret.
 import json as _json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jwt as pyjwt
@@ -1155,12 +1156,18 @@ def test_launcher_hostname_detected_surface(k2_clients):
 
 _BILLY_STUB_KEY = "billy-stub-proxy-key-0123456789abcdef"
 
+# How long the stub holds the /events stream open after writing its one
+# small frame (well under the ~2s ceiling for a sleep-based test).
+_EVENTS_HOLD_S = 0.6
+
 
 class _StubBillyHandler(BaseHTTPRequestHandler):
     """Loopback stub of billy's backend route map (serve.ts:127-215):
     POST /cmd, GET /health, GET /events. Records every request for
-    header/body assertions. HTTP/1.1 with explicit Content-Length so the
-    proxy's reads terminate cleanly without relying on EOF."""
+    header/body assertions. HTTP/1.1: /cmd and /health answer with an
+    explicit Content-Length; /events deliberately reproduces billy's
+    real SSE shape — one small close-delimited burst, connection held
+    open (see _stream_events)."""
 
     protocol_version = "HTTP/1.1"
 
@@ -1191,13 +1198,26 @@ class _StubBillyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._record()
         if self.path.startswith("/events"):
-            frames = (
-                b'event: changed\ndata: {"backend": "stub"}\n\n'
-                b": ping\n\n"
-            )
-            self._reply(200, "text/event-stream", frames)
+            self._stream_events()
         else:
             self._reply(200, "application/json", b'{"status": "ok", "backend": "stub"}')
+
+    def _stream_events(self):
+        """Real billy /events shape (the live-found P1b bug, reproduced):
+        ONE small frame (< 8 KiB) with NO Content-Length — the stream is
+        close-delimited and the connection is then HELD OPEN for
+        _EVENTS_HOLD_S before closing. A proxy that reads with
+        HTTPResponse.read(n) blocks until n bytes or EOF and cannot
+        deliver the frame while the stream is open; read1 must."""
+        frame = b'retry: 3000\n\nevent: changed\ndata: {"backend": "stub"}\n\n'
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(frame)
+        self.wfile.flush()
+        time.sleep(_EVENTS_HOLD_S)  # hold the stream open past first byte
+        self.server.events_closed.set()  # closed BEFORE the socket closes
+        self.close_connection = True  # close-delimited body ends at EOF
 
     def log_message(self, format, *args):  # noqa: A002 — stdlib signature
         pass  # keep the stub silent on stderr
@@ -1209,6 +1229,7 @@ def billy_stub():
     closed in teardown (shell discipline: never bind the live :7430)."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _StubBillyHandler)
     server.requests = []
+    server.events_closed = threading.Event()  # set BEFORE the socket closes
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield server
@@ -1332,7 +1353,15 @@ def test_billy_health_pass_through(platform_client, billy_proxy, test_user_app):
 
 
 def test_billy_events_streaming(platform_client, billy_proxy, test_user_app):
-    """GET /api/v1/billy/events streams the upstream SSE response:
+    """GET /api/v1/billy/events streams the upstream SSE response BEFORE
+    the upstream closes — the live-found P1b regression (impl-spec
+    follow-up): billy's /events writes one small connect burst (< 8 KiB,
+    no Content-Length) and then holds the stream open, so the proxy must
+    deliver the frame while the upstream is still open. The stub
+    reproduces that shape exactly; the old ``read(_SSE_READ_CHUNK)`` is
+    BufferedReader.read — it blocks until a full 8 KiB or EOF and the
+    client saw nothing until the upstream went away. read1 returns the
+    available bytes at once. Also pins the pass-through surface:
     text/event-stream content type + upstream status, chunk-by-chunk via
     stream_with_context/direct_passthrough (the test consumes the raw
     app iterator — direct passthrough never buffers)."""
@@ -1344,10 +1373,28 @@ def test_billy_events_streaming(platform_client, billy_proxy, test_user_app):
     assert resp.headers["Cache-Control"] == "no-cache"
 
     # Direct passthrough: consume the raw iterator (get_data would raise).
-    body = b"".join(resp.response)
+    # Read chunks until the data frame arrives, then check WHEN it
+    # arrived: the stub must still be holding the stream open.
+    chunks = iter(resp.response)
+    received = b""
+    for chunk in chunks:
+        received += chunk
+        if b'data: {"backend": "stub"}' in received:
+            break
+    assert not billy_proxy.events_closed.is_set(), (
+        "first SSE chunk arrived only after the upstream closed — the "
+        "proxy is waiting for a full read chunk instead of streaming "
+        "with read1"
+    )
+
+    # The stream then runs to the stub's close (close-delimited body);
+    # EOF is observable only after the stub's close, which happens after
+    # events_closed is set — so a set flag here proves the hold really
+    # elapsed (the test is not vacuous).
+    body = received + b"".join(chunks)
+    assert billy_proxy.events_closed.is_set()
+    assert b"retry: 3000" in body
     assert b"event: changed" in body
-    assert b'"backend": "stub"' in body  # at least one data frame
-    assert b": ping" in body
 
     assert len(billy_proxy.requests) == 1
     assert billy_proxy.requests[0]["path"] == "/events"
