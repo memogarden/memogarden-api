@@ -75,11 +75,21 @@ RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 # prefix entries for whole-blueprint families, exact-shape regex for
 # single-endpoint subsets; methods stay Flask-routing-owned so both surfaces
 # answer identically (405 for a wrong method, never a router 404).
+#
+# Billy extension (billy 5.2 webapp migration P1b, impl spec
+# notes/billy-impl-spec.md §WORK P1b): the billy reverse-proxy blueprint
+# passes as a PREFIX (same mechanism as the artilab families, commit
+# ac67add) — the platform-hosted billy webapp reaches billy's backend
+# (:7430) through api/billy_proxy.py, gated by the BFF cookie lane. The
+# blueprint owns exactly three routes (cmd/events/health); anything else
+# under the prefix hits Flask's natural 404 (fail-closed). This lane
+# retires at the P4 cutover with /cmd itself.
 SERVED_API_PREFIXES = (
     "/api/v1/artifacts",
     "/api/v1/documents",
     "/api/v1/chains",
     "/api/v1/enrollments",
+    "/api/v1/billy",
 )
 
 # Exact-shape served paths (K2, slice spec 2026-12-15): POST

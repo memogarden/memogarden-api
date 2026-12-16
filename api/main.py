@@ -487,6 +487,17 @@ def _register_blueprints(app):
 
     app.register_blueprint(apps_bp)
 
+    # Billy reverse proxy (billy 5.2 webapp migration P1b, impl spec
+    # notes/billy-impl-spec.md §WORK P1b): the platform-hosted billy
+    # webapp reaches billy's backend (:7430) through this pass-through —
+    # the artilab option-A served-prefix mechanism (commit ac67add)
+    # adapted to a separate backend process. BFF cookie lane only;
+    # exactly three routes (cmd/events/health), fail-closed otherwise.
+    # Retires at the P4 cutover with /cmd itself.
+    from .billy_proxy import billy_proxy_bp
+
+    app.register_blueprint(billy_proxy_bp)
+
     # Semantic API (/mg endpoint)
     app.register_blueprint(semantic.semantic_bp)
 
