@@ -136,6 +136,59 @@ def _row_to_fact_response(row) -> dict:
     }
 
 
+def _fact_relations_by_source(conn, fact_uuids: list) -> dict:
+    """Batched system_relation edges for one page of facts (F fold-in,
+    P4 slice C item 8): ONE query per page over idx_sysrel_source,
+    grouped by stored item uuid — never one query per row.
+
+    Storage-uuid reality this must absorb: soil item rows carry their
+    uuid PREFIXED (soil_…), and system_relation endpoints are written
+    prefixed by modern writers (audit result_of, amend's supersedes) but
+    BARE by importer-era rows — so the match admits both spellings per
+    uuid, still one query (2N placeholders). Results are keyed by the
+    prefixed stored form.
+
+    Every requested uuid is pre-seeded so each returned row carries
+    `relations: []` when it has no edges. Targets are prefixed per their
+    target_type ('item' → soil_, 'entity' → core_; both helpers are
+    idempotent, so bare storage forms normalize cleanly) to match the /mg
+    uuid convention the client keys records by; free-form pointer spaces
+    (e.g. stmt_row addresses) are neither plane's uuid space, so they are
+    returned raw rather than mis-prefixed by a heuristic.
+    """
+    grouped: dict = {u: [] for u in fact_uuids}
+    if not fact_uuids:
+        return grouped
+    # Either spelling of a page uuid maps back to its prefixed stored form.
+    key_for: dict = {}
+    for u in fact_uuids:
+        key_for[u] = u
+        key_for[uid.strip_prefix(u)] = u
+    bare = [uid.strip_prefix(u) for u in fact_uuids]
+    prefixed_placeholders = ",".join("?" * len(fact_uuids))
+    bare_placeholders = ",".join("?" * len(bare))
+    rows = conn.execute(
+        f"SELECT source, kind, target, target_type FROM system_relation "
+        f"WHERE source IN ({prefixed_placeholders}) "
+        f"OR source IN ({bare_placeholders})",
+        [*fact_uuids, *bare],
+    ).fetchall()
+    for row in rows:
+        canonical = key_for.get(row["source"])
+        if canonical is None:
+            continue  # defensive: IN clause can only return page uuids
+        if row["target_type"] == "item":
+            target = uid.add_soil_prefix(row["target"])
+        elif row["target_type"] == "entity":
+            target = uid.add_core_prefix(row["target"])
+        else:
+            target = row["target"]
+        grouped[canonical].append(
+            {"relation_type": row["kind"], "target": target}
+        )
+    return grouped
+
+
 # ============================================================================
 # Verb Handlers
 # ============================================================================
@@ -411,12 +464,42 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         actor: Authenticated user/agent UUID
 
     Returns:
-        dict with query results (results, total, start_index, count)
+        dict with query results (results, total, start_index, count).
+        Delta pulls (since_seq present) additionally carry `vanished`
+        (filter-scoped drop list — uuids whose current row is not live)
+        and `next_seq` (the Soil change_log MAX(seq) at query time);
+        legacy pulls omit both fields for a byte-identical shape.
     """
     with get_soil() as soil:
-        # Build WHERE clause
+        # P4 delta (slice C): read the feed watermark FIRST, at query time.
+        # Any write committing after this point gets seq > next_seq, so the
+        # next pull re-examines it — reading MAX(seq) after the scans below
+        # could stamp the cursor past rows those scans never saw.
+        next_seq = None
+        if request.since_seq is not None:
+            next_seq = soil.max_change_seq()
+            # §6(a) empty-range fast path (load-bearing for probe-v2 idle
+            # ticks): no feed rows beyond the cursor → the delta answer is
+            # trivially empty. Return without touching `item` at all —
+            # one MAX query, done.
+            if next_seq <= request.since_seq:
+                return {
+                    "results": [],
+                    "total": 0,
+                    "start_index": request.start_index,
+                    "count": 0,
+                    "vanished": [],
+                    "next_seq": next_seq,
+                }
+
+        # Build WHERE clause — filter_parts holds the type + data-field
+        # predicates and is REUSED VERBATIM by the vanished query below,
+        # so the P5-inlined path literals stay byte-identical across both
+        # (each dotted segment double-quoted; only [A-Za-z0-9_.-] admitted).
+        filter_parts = []
+        filter_params: list = []
         where_parts = []
-        params = []
+        params: list = []
 
         # #111: resolve the documented {"_type": T} filter as the type
         # filter, parity with the entity branch of handle_query — fact
@@ -437,8 +520,8 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
 
         # Filter by type
         if type_filter:
-            where_parts.append("_type = ?")
-            params.append(type_filter)
+            filter_parts.append("_type = ?")
+            filter_params.append(type_filter)
 
         # RFC-010: equality filters on fact data fields (dotted keys
         # address nested fields, e.g. "params.resource"). Powers per-agent
@@ -487,8 +570,23 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
                 path_literal = (
                     "$." + ".".join('"%s"' % seg for seg in path.split("."))
                 )
-                where_parts.append(f"json_extract({column}, '{path_literal}') = ?")
-                params.append(value)
+                filter_parts.append(f"json_extract({column}, '{path_literal}') = ?")
+                filter_params.append(value)
+
+        # Compose the item predicate: the shared filter parts + the delta
+        # restriction (P4: restrict to uuids the Soil change_log touched
+        # after the cursor — PK-range on change_log.seq, cheap for small
+        # gaps) + the liveness filter. The metadata/data expressions keep
+        # their exact P5 literal bytes so the expression indexes stay
+        # eligible regardless of the added conjuncts.
+        where_parts = list(filter_parts)
+        params = list(filter_params)
+        if request.since_seq is not None:
+            where_parts.append(
+                "uuid IN (SELECT uuid FROM change_log "
+                "WHERE seq > ? AND tbl = 'item')"
+            )
+            params.append(request.since_seq)
 
         # Filter by superseded status (default: exclude superseded)
         where_parts.append("superseded_by IS NULL")
@@ -528,12 +626,59 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
 
         visible_rows = filter_visible(rows, actor, _row_scopes)
 
-        # Convert rows to response format
-        results = [_row_to_fact_response(row) for row in visible_rows]
+        # Convert rows to response format; F fold-in (P4 slice C item 8):
+        # each fact row gains `relations` — its system_relation edges,
+        # batched as ONE query per page over idx_sysrel_source.
+        relations_by_source = _fact_relations_by_source(
+            soil._get_connection(), [row["uuid"] for row in visible_rows]
+        )
+        results = []
+        for row in visible_rows:
+            response_row = _row_to_fact_response(row)
+            response_row["relations"] = relations_by_source.get(row["uuid"], [])
+            results.append(response_row)
 
-        return {
+        result = {
             "results": results,
             "total": total,
             "start_index": request.start_index,
             "count": len(results),
         }
+
+        # P4 delta: the vanished drop list (spec §6(c) — filter-scoped).
+        # One query over the same change_log range: uuids whose current row
+        # is NOT live. A row still present (superseded) is scoped by the
+        # SAME filter parts as results, judged against its own current
+        # columns (an amend replaces the uuid, so a stale row keeps the
+        # metadata it had); a hard-deleted row is gone, so its former
+        # filter membership is unknowable without a tombstone table
+        # (ratified non-goal) — it rides the list unconditionally, which is
+        # safe: dropping a uuid the client never held is a no-op. No cap
+        # (deletes ride whole; the page limit applies to `results` only).
+        if request.since_seq is not None:
+            filter_clause = " AND ".join(filter_parts) if filter_parts else "1=1"
+            vanished_rows = soil._get_connection().execute(
+                f"""
+                SELECT DISTINCT cl.uuid AS uuid, i.metadata AS metadata
+                FROM change_log cl
+                LEFT JOIN item i ON i.uuid = cl.uuid
+                WHERE cl.seq > ? AND cl.tbl = 'item'
+                  AND (
+                    i.uuid IS NULL
+                    OR (i.superseded_by IS NOT NULL AND ({filter_clause}))
+                  )
+                """,
+                [request.since_seq, *filter_params],
+            ).fetchall()
+            # Same visibility posture as results (SG-10): a scoped
+            # candidate outside the requester's frame must not surface.
+            # `_row_scopes` reads the aliased metadata column, so absent
+            # rows (metadata NULL → no labels) pass — nothing left to gate.
+            vanished = [
+                uid.add_soil_prefix(row["uuid"])
+                for row in filter_visible(vanished_rows, actor, _row_scopes)
+            ]
+            result["vanished"] = vanished
+            result["next_seq"] = next_seq
+
+        return result

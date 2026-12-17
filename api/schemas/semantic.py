@@ -148,6 +148,25 @@ class QueryRequest(SemanticRequest):
     )
     start_index: int = Field(default=0, description="Pagination start index", ge=0)
     count: int = Field(default=20, description="Max results to return", ge=1, le=100)
+    # P4 delta walks (slice C, 2026-12-17): optional change-feed sync cursor.
+    # When present, the query is restricted to rows whose uuid appears in the
+    # TARGET PLANE's change_log with seq > since_seq (soil.change_log for
+    # facts, core.change_log for entities), composing with every existing
+    # filter / visibility rule / pagination parameter. The response then
+    # carries next_seq (the plane's change_log MAX(seq) at query time — the
+    # next pull's cursor) and vanished (uuids in the change range whose
+    # current row is NOT live — superseded or hard-deleted — the explicit
+    # drop list). When since_seq is ABSENT the handlers omit both fields
+    # entirely: legacy callers see a byte-identical response shape.
+    since_seq: int | None = Field(
+        default=None,
+        description=(
+            "Delta-cursor: restrict to rows changed in the plane's change_log "
+            "after this seq (response gains next_seq + vanished). None = full "
+            "query (legacy shape)."
+        ),
+        ge=0,
+    )
 
 
 class AddRequest(SemanticRequest):
@@ -785,12 +804,32 @@ class SemanticResponse(BaseModel):
 
 
 class QueryResult(BaseModel):
-    """Response envelope for query operations."""
+    """Response envelope for query operations.
+
+    Delta pulls (request carried since_seq) additionally return `vanished`
+    and `next_seq`; legacy pulls (no since_seq) omit both fields entirely
+    (byte-compat — a null field would still change the response shape).
+    """
 
     results: list[dict[str, Any]] = Field(default_factory=list, description="Query results")
     total: int = Field(..., description="Total matching results")
     start_index: int = Field(..., description="Pagination start index")
     count: int = Field(..., description="Number of results returned")
+    vanished: list[str] | None = Field(
+        default=None,
+        description=(
+            "Delta pulls only: prefixed uuids in the since_seq change range "
+            "whose current row is NOT live (superseded or hard-deleted), "
+            "scoped to the query's filters — the client's drop list"
+        ),
+    )
+    next_seq: int | None = Field(
+        default=None,
+        description=(
+            "Delta pulls only: the plane's change_log MAX(seq) at query time "
+            "(0 for an empty feed) — the cursor for the next delta pull"
+        ),
+    )
 
 
 # ============================================================================

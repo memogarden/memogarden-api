@@ -20,6 +20,7 @@ Publishes SSE events for context and scope operations:
 import base64
 import json
 import logging
+import re
 import sqlite3
 from contextlib import nullcontext
 
@@ -539,6 +540,75 @@ def handle_forget(request: ForgetRequest, actor: str) -> dict:
         return _add_core_prefix(row)
 
 
+def _entity_delta_filter_clause(
+    entity_type: str | None, data_filters: dict
+) -> tuple[str, list]:
+    """The plain filter conjuncts (type + data-field equality) shared by
+    the P4 delta results query and its vanished sibling, so both scope
+    identically. Path rule matches Core.entity.query_with_filters'
+    ([A-Za-z0-9_.]+ — find_by_data's rule); the ValueError there maps to
+    ValidationError on the non-delta path, so this predicate raises it
+    directly for the same 400 outcome.
+
+    Returns (clause_sql, params); no liveness conjunct here — each caller
+    adds its own (results require live, vanished requires NOT live).
+    """
+    parts: list = []
+    params: list = []
+    if entity_type:
+        parts.append("type = ?")
+        params.append(entity_type)
+    for field, value in (data_filters or {}).items():
+        if not re.fullmatch(r"[A-Za-z0-9_.]+", field):
+            raise ValidationError(
+                f"invalid data field path: {field!r}", {"filters": data_filters}
+            )
+        path = "$." + ".".join('"%s"' % seg for seg in field.split("."))
+        parts.append("json_extract(data, ?) = ?")
+        params.extend([path, value])
+    return (" AND ".join(parts) if parts else "1=1"), params
+
+
+def _query_entities_delta(
+    core, request: QueryRequest, entity_type: str | None, data_filters: dict
+) -> tuple[list[dict], int]:
+    """P4 slice C: delta-restricted entity query — query_with_filters'
+    WHERE semantics (same type filter, same data-field path rule and
+    json_extract shape, same ORDER BY created_at DESC, same
+    include_superseded=False liveness) plus the core.change_log
+    restriction the system method has no parameter for. Built handler-side
+    because this slice changes no system code; the filter clause helper
+    above must track query_with_filters if the system predicate evolves.
+
+    Returns (entity dicts with parsed data, total over the fetched set).
+    """
+    clause, clause_params = _entity_delta_filter_clause(entity_type, data_filters)
+    predicate = (
+        f"({clause}) AND superseded_by IS NULL AND "
+        "uuid IN (SELECT uuid FROM change_log WHERE seq > ? AND tbl = 'entity')"
+    )
+    predicate_params = [*clause_params, request.since_seq]
+
+    rows = core._conn.execute(
+        f"SELECT * FROM entity WHERE {predicate} "
+        "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        [*predicate_params, request.count, request.start_index],
+    ).fetchall()
+
+    entities = []
+    for row in rows:
+        entity = dict(row)
+        if entity.get("data"):
+            entity["data"] = json.loads(entity["data"])
+        entities.append(entity)
+
+    total_row = core._conn.execute(
+        f"SELECT COUNT(*) AS total FROM entity WHERE {predicate}",
+        predicate_params,
+    ).fetchone()
+    return entities, total_row["total"]
+
+
 @with_audit
 def handle_query(request: QueryRequest, actor: str) -> dict:
     """Handle query verb - query entities with filters.
@@ -547,19 +617,28 @@ def handle_query(request: QueryRequest, actor: str) -> dict:
     Filters are applied to entity.type and JSON data fields (#27): the
     documented `{"_type": T}` filter resolves as the type filter; every
     other key is a data-field equality match (find_by_data's path rule —
-    [A-Za-z0-9_.]+, dotted segments = nested paths). All filters are
+    [A-Za-z0-9_.]+, dotted segments = nested json paths). All filters are
     WHERE-level, so filtering happens BEFORE pagination. Fact queries
     (target_type="fact", handle_query_facts) mirror this contract —
     `type` and `filters._type` resolve as the item._type filter there
     too (#111) — but with their own data-field path rule
     ([A-Za-z_][A-Za-z0-9_.-]*, plus the reserved `metadata.` prefix).
 
+    P4 delta walks (slice C): when the request carries since_seq, results
+    are restricted to uuids the core.change_log touched after that seq
+    (tbl='entity'), composing with every filter / visibility rule /
+    pagination parameter; the response then also carries `vanished` (the
+    filter-scoped drop list — change-range uuids whose entity row is not
+    live) and `next_seq` (the feed's MAX(seq) at query time). Without
+    since_seq both fields are omitted (legacy byte-compat).
+
     Args:
         request: Validated QueryRequest
         actor: Authenticated user/agent UUID
 
     Returns:
-        dict with query results (results, total, start_index, count)
+        dict with query results (results, total, start_index, count;
+        delta pulls add vanished + next_seq)
     """
     with get_core() as core:
         entity_type = request.type
@@ -580,18 +659,40 @@ def handle_query(request: QueryRequest, actor: str) -> dict:
                 )
             data_filters[field] = value
 
-        # Use public API method to query entities
-        try:
-            rows, total = core.entity.query_with_filters(
-                entity_type=entity_type,
-                include_superseded=False,
-                limit=request.count,
-                offset=request.start_index,
-                data_filters=data_filters or None,
-            )
-        except ValueError as e:
-            # Bad data-field path (house rule shared with find_by_data)
-            raise ValidationError(str(e), {"filters": request.filters}) from e
+        # P4 delta: read the feed watermark FIRST, at query time — any
+        # write committing after this point has seq > next_seq, so the
+        # next pull re-examines it (a late watermark could stamp past
+        # rows the scan never saw). §6(a) empty-range fast path: no feed
+        # rows beyond the cursor → trivially empty answer, returned
+        # WITHOUT touching `entity` (one MAX query, done).
+        next_seq = None
+        if request.since_seq is not None:
+            next_seq = core.max_change_seq()
+            if next_seq <= request.since_seq:
+                return {
+                    "results": [],
+                    "total": 0,
+                    "start_index": request.start_index,
+                    "count": 0,
+                    "vanished": [],
+                    "next_seq": next_seq,
+                }
+
+        if request.since_seq is not None:
+            rows, total = _query_entities_delta(core, request, entity_type, data_filters)
+        else:
+            # Use public API method to query entities
+            try:
+                rows, total = core.entity.query_with_filters(
+                    entity_type=entity_type,
+                    include_superseded=False,
+                    limit=request.count,
+                    offset=request.start_index,
+                    data_filters=data_filters or None,
+                )
+            except ValueError as e:
+                # Bad data-field path (house rule shared with find_by_data)
+                raise ValidationError(str(e), {"filters": request.filters}) from e
 
         # Convert rows to response format (already dicts with parsed JSON)
         results = [_add_core_prefix(entity) for entity in rows]
@@ -605,12 +706,55 @@ def handle_query(request: QueryRequest, actor: str) -> dict:
             results, actor, lambda r: (r.get("data") or {}).get("scopes")
         )
 
-        return {
+        result = {
             "results": results,
             "total": total,
             "start_index": request.start_index,
             "count": len(results),
         }
+
+        # P4 delta: the vanished drop list (spec §6(c) — filter-scoped).
+        # One query over the same change_log range: uuids whose current
+        # entity row is NOT live. A row still present (superseded — forget
+        # or supersede) is scoped by the SAME filter clause as results; a
+        # hard-deleted row is gone, so its former filter membership is
+        # unknowable without a tombstone table (ratified non-goal) — it
+        # rides the list unconditionally, which is safe: dropping a uuid
+        # the client never held is a no-op. No cap (deletes ride whole;
+        # the page limit applies to `results` only).
+        if request.since_seq is not None:
+            clause, clause_params = _entity_delta_filter_clause(
+                entity_type, data_filters
+            )
+            vanished_rows = core._conn.execute(
+                f"""
+                SELECT DISTINCT cl.uuid AS uuid, e.data AS data
+                FROM change_log cl
+                LEFT JOIN entity e ON e.uuid = cl.uuid
+                WHERE cl.seq > ? AND cl.tbl = 'entity'
+                  AND (
+                    e.uuid IS NULL
+                    OR (e.superseded_by IS NOT NULL AND ({clause}))
+                  )
+                """,
+                [request.since_seq, *clause_params],
+            ).fetchall()
+
+            # Same visibility posture as results (§4.9(2)): a scoped
+            # candidate outside the requester's frame must not surface —
+            # judged by the row's own data.scopes, exactly like the results
+            # lambda. Absent rows carry no labels and pass.
+            def _vanished_scopes(row):
+                data = json.loads(row["data"]) if row["data"] else {}
+                return (data or {}).get("scopes")
+
+            result["vanished"] = [
+                uid.add_core_prefix(row["uuid"])
+                for row in filter_visible(vanished_rows, actor, _vanished_scopes)
+            ]
+            result["next_seq"] = next_seq
+
+        return result
 
 
 @with_audit
