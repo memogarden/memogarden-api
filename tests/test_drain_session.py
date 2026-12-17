@@ -40,6 +40,7 @@ from tests.test_drain import (
     _entity_by_ref,
     _fact,
     _importer_event_payload,
+    _retire,
     _status_map,
 )
 from tests.test_enroll_app_local import (
@@ -978,3 +979,69 @@ class TestSessionLaneNativeUidAdopt:
         entity = _importer_entity(foreign_uuid)
         assert entity["data"]["title"] == "importer-era task"
         assert "refs" not in entity["data"]
+
+
+# ============================================================================
+# 8. Session-lane retire (the 2026-12-17 lane-completion slice): the
+#    operator's own lane retires too, and operator sovereignty (grants
+#    None) keeps the RFC-011 write gate inactive — a scoped entity is
+#    still the operator's to retire through the session.
+# ============================================================================
+
+
+class TestSessionLaneRetire:
+    def test_retire_by_refs_via_session_lane(self, bff):
+        """A drained record retired through the session lane: mapped,
+        superseded, one tombstone — lane-agnostic like the amend."""
+        pc, csrf = bff
+        created = _drain_session(
+            pc,
+            _sbatch([_create("u-retire", payload={"label": "v1"}, type="Task")]),
+            csrf,
+            referer=_referer(),
+        )
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+        response = _drain_session(
+            pc,
+            _sbatch([_retire("u-retire", rtype="Task")]),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"] == global_uuid
+        assert _importer_entity(global_uuid)["superseded_by"] is not None
+
+    def test_retire_scoped_entity_allowed_for_operator_session(
+        self, bff, monkeypatch
+    ):
+        """With enforcement on, the session lane still retires a scoped
+        entity: the BFF session rides operator identity (g.grants None —
+        requester_has_all_scopes(), same as JWT), so forget's §4.9(2)
+        gate is inactive here exactly as it is for forget itself."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
+        pc, csrf = bff
+        target_uuid = _mint_entity_via_mg(
+            pc, {"label": "scoped", "scopes": ["scope-label-9"]}
+        )
+        response = _drain_session(
+            pc,
+            _sbatch([_retire(target_uuid, rtype="Transaction")]),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert _importer_entity(target_uuid)["superseded_by"] is not None
+
+    def test_retire_unknown_rejected_on_session_lane(self, bff):
+        pc, csrf = bff
+        response = _drain_session(
+            pc,
+            _sbatch([_retire("u-never", rtype="Task")]),
+            csrf,
+            referer=_referer(),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown internal uuid" in result["reason"]

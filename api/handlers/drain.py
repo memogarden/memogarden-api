@@ -90,6 +90,44 @@ days-since-epoch ``created_at``). Results gain an additive ``via`` field
 (``ref`` | ``adopt`` | ``mint``); ``duplicate``/``mapped`` facts always
 carry their ``soil_``-prefixed ``global_uuid`` (remap re-derivation
 depends on it).
+
+Retire effect (the 2026-12-17 lane-completion slice): records with
+``op = "retire"`` end an entity in Core's own grammar — the Task grammar
+ends by CONVERSION (schemas/task.yaml: "retire the entity, the fact
+carries the memory; a Task never records that anything happened"), so a
+companion done/cancel must not amend status; it must supersede. The
+record resolves its target exactly like an amend (refs → native-uid
+ADOPT with the ambiguity-reject rule; ``core_``-prefixed internal uuid =
+direct global address), then performs handle_forget's exact writes
+(``api/handlers/core.py``): a bare ``Tombstone`` entity +
+``core.entity.supersede(target, tombstone)``. No data is merged — the
+forget mechanics are deliberately bare, and attribution rides the
+change_log rows the supersede writes (the audit-trail posture forget
+itself uses). Idempotent replay: the target row is live-only for the
+first application; once superseded, the live lookups miss by
+construction, so the replay falls to the SUPERSEDED-AWARE lookups
+(``_find_retired_entity``) and reports ``duplicate`` — no second
+tombstone, no error. Identity/scope-governance guards are unreachable
+through drain (Agent/Operator/Scope are not in ``DRAINABLE_ENTITY_TYPES``);
+the RFC-011 §4.9(2) write gate mirrors forget's check, surfaced per-record
+(a scope-gate denial rejects the record; drain's contract is per-record
+independence, never a whole-batch abort). Retirement ordering is
+order-independent within a batch: the entity lane (retire included) runs
+inside ``core.write_txn()`` before the fact lane opens, and a retire
+record carries no relations — the fact pair it rides with references
+only its own Event.
+
+Create-side native-uid adoption (the duplicate-twins follow-up, same
+slice): a CREATE whose ref/native-uid lookups all miss falls back to
+``_find_adoptable_entity`` — the importer-era twin that already holds
+the native uid is ADOPTED instead of minted (the laundry-detergent
+defect): its data is set-merged with the create payload (the client's
+full mirror wins — what the user typed locally is what Core converges
+to), the ``refs.<app_id>`` backfill + drain provenance stamp are
+re-asserted exactly like the amend adopt, and the result reports
+``duplicate`` with ``via="adopt"`` (the fact lane's adopt shape) so the
+SDK's feedback re-keys the client row to the adopted global. Ambiguous
+native uid → per-record ``rejected``, never mint-on-ambiguity.
 """
 
 import json
@@ -130,7 +168,7 @@ DRAINABLE_ENTITY_TYPES = frozenset(BASELINE_ENTITY_TYPES - {"Scope"})
 # rejected (per-record discriminator, design decision 1).
 DRAINABLE_FACT_TYPES = frozenset({"Event", "Note"})
 
-_DRAIN_OPS = frozenset({"create", "amend"})
+_DRAIN_OPS = frozenset({"create", "amend", "retire"})
 
 # Facts are immutable (ruling R1): create is the only valid op.
 _FACT_OP = "create"
@@ -204,6 +242,13 @@ def _validate_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     payload = rec.get("payload")
     if not isinstance(payload, dict):
         return "payload must be an object", None
+
+    # A retire resolves a target and supersedes it — it carries no data.
+    # A non-empty payload is a caller bug (a done/cancel that tried to
+    # smuggle an amend through the retire op); loud, never silently
+    # dropped (the fact-lane closed-shape reasoning).
+    if op == "retire" and payload:
+        return "retire payload must be empty (the forget mechanics take no data)", None
 
     # Drain-owned namespaces on the minted entity's data — the app may
     # not collide with the mapping key or the provenance block.
@@ -899,6 +944,90 @@ def _find_adoptable_entity(
         return None, f"ambiguous source ref: {exc}"
 
 
+def _find_retired_entity(
+    core, app_id: str, internal_uuid: str, rtype: str
+) -> tuple[dict | None, str | None]:
+    """The retire op's idempotent-replay lookup: the SUPERSEDED row a
+    prior retire of this same record left behind. The live lookups
+    (overlay / find_by_ref / adopt) miss a retired row by construction —
+    both ``find_by_ref`` and ``find_by_data`` default to
+    ``include_superseded=False`` — so without this lookup every replay
+    of a settled retire would die as "unknown internal uuid" instead of
+    reporting no-op success. Two shapes, in the amend-adopt's order:
+    the refs mapping (type-agnostic — the lane backfilled it on the
+    records it drained), then the type-filtered native uid (importer-era
+    rows retired through adopt or global-uuid addressing). Any hit here
+    is necessarily superseded (the live paths ran first and missed).
+    Ambiguity stays the loud contract violation it is on the live side
+    (two retired twins matching one native uid — the laundry-detergent
+    pair — cannot be disambiguated).
+
+    Returns (entity, None) on a hit; (None, None) on no candidate (the
+    caller rejects as unknown); (None, reason) on ambiguity.
+    """
+    try:
+        row = core.entity.find_by_ref(
+            app_id, internal_uuid, include_superseded=True
+        )
+    except ValueError as exc:
+        return None, f"ambiguous source ref: {exc}"
+    if row is not None:
+        return row, None
+    try:
+        row = core.entity.find_by_data(
+            rtype,
+            {"source_id": internal_uuid, "source": app_id},
+            include_superseded=True,
+        )
+    except ValueError as exc:
+        return None, f"ambiguous source ref: {exc}"
+    return row, None
+
+
+def _apply_forget_mechanics(core, entity_id: str) -> None:
+    """handle_forget's exact writes (api/handlers/core.py:532-535), the
+    retire op's application: a bare ``Tombstone`` entity, then
+    ``core.entity.supersede(target, tombstone)``. Deliberately bare —
+    no data merge, no provenance stamp: the forget mechanics touch only
+    the supersession columns (+ the hash chain), and attribution rides
+    the change_log rows both writes produce. The identity
+    (Agent/Operator) and Scope-governance guards upstream of forget's
+    writes are unreachable here: none of those types are in
+    ``DRAINABLE_ENTITY_TYPES``.
+    """
+    tombstone_id = core.entity.create(entity_type="Tombstone")
+    core.entity.supersede(entity_id, tombstone_id)
+
+
+def _retire_scope_denial(current: dict, actor: str | None) -> str | None:
+    """The RFC-011 §4.9(2) write gate, mirrored from handle_forget verbatim:
+    retiring a scoped entity is a write on it — strict frame gate, edit/
+    amend precedent, no public-visibility short-circuit on writes. In the
+    drain context the outcome is PER-RECORD (the reason string for a
+    ``rejected`` result), never the whole-batch PermissionDenied forget
+    raises — drain's contract is per-record independence. Session-lane
+    callers ride operator sovereignty (g.grants None → the gate is
+    inactive, same as JWT); app-key lanes with enforcement on are unframed
+    (active_scope_for(None) → None), so scoped entities are not theirs to
+    retire — the same verdict an api-key actor gets from forget itself.
+    """
+    from ..middleware.scope_access import (
+        active_scope_for,
+        enforcement_enabled,
+        item_visible,
+        requester_has_all_scopes,
+    )
+
+    if enforcement_enabled() and not requester_has_all_scopes():
+        retire_scopes = (current.get("data") or {}).get("scopes") or []
+        if not item_visible(retire_scopes, active_scope_for(actor)):
+            return (
+                "entity is in a scope you are not inside "
+                "(scope_write_denied)"
+            )
+    return None
+
+
 def handle_drain(body) -> dict:
     """Process one drain batch (spec §7.3). Returns the report body:
 
@@ -1007,9 +1136,51 @@ def handle_drain(body) -> dict:
                             internal_uuid,
                             "rejected",
                             reason=(
-                                f"amend for unknown global uuid: "
+                                f"{op} for unknown global uuid: "
                                 f"{internal_uuid}"
                             ),
+                        )
+                        continue
+                    if op == "retire":
+                        # Retire by global uuid: the forget mechanics on
+                        # the directly-addressed entity. No relation
+                        # resolution (the payload is empty by
+                        # validation). Type-checked protectively — a
+                        # record retires as the type it names.
+                        if current.get("type") != rtype:
+                            results[idx] = _result(
+                                internal_uuid,
+                                "rejected",
+                                reason=(
+                                    "type mismatch: entity is "
+                                    f"{current.get('type')}, retire as "
+                                    f"{rtype}"
+                                ),
+                            )
+                            continue
+                        # Idempotent replay: the target is already
+                        # superseded — no-op success (no second
+                        # tombstone).
+                        if current.get("superseded_by"):
+                            results[idx] = _result(
+                                internal_uuid,
+                                "duplicate",
+                                global_uuid=internal_uuid,
+                            )
+                            continue
+                        denial = _retire_scope_denial(current, actor)
+                        if denial is not None:
+                            results[idx] = _result(
+                                internal_uuid, "rejected", reason=denial
+                            )
+                            continue
+                        _apply_forget_mechanics(
+                            core, uid.strip_prefix(internal_uuid)
+                        )
+                        results[idx] = _result(
+                            internal_uuid,
+                            "mapped",
+                            global_uuid=internal_uuid,
                         )
                         continue
                     resolved, failure = _resolve_relations(
@@ -1059,25 +1230,36 @@ def handle_drain(body) -> dict:
                     if found is not None:
                         existing = found["uuid"]
 
-                # ADOPT-on-native-uid amend (the 2026-12-16 series-edit
-                # blocker): an importer-era entity carries NO
-                # data.refs.<app_id> — the tada importer keyed its upserts
-                # on (data.source, data.source_id) and never wrote the
+                # ADOPT-on-native-uid (the 2026-12-16 series-edit
+                # blocker, widened 2026-12-17 to all three ops): an
+                # importer-era entity carries NO data.refs.<app_id> —
+                # the tada importer keyed its upserts on
+                # (data.source, data.source_id) and never wrote the
                 # refs stamp — so find_by_ref misses and a native-uid
-                # amend died as "unknown internal uuid". Fall back to the
-                # type-filtered source-id adopt lookup (the fact lane's
-                # find_fact_by_source discipline). Adopts ARE recorded in
-                # the overlay (same-batch relation targets + re-amends
-                # resolve), and the shared amend-apply below then
+                # amend died as "unknown internal uuid". Fall back to
+                # the type-filtered source-id adopt lookup (the fact
+                # lane's find_fact_by_source discipline). Adopts ARE
+                # recorded in the overlay (same-batch relation targets
+                # + re-amends resolve), and the apply below then
                 # re-asserts data.refs.<app_id> = internal_uuid on the
                 # adopted record — the BACKFILL that makes the
                 # native-uid idempotency mapping start existing. This is
-                # the one place a refs write on amend is correct: the
-                # importer era never wrote the stamp, and without it
-                # every future amend of the same record would re-adopt
+                # the one place a refs write is correct: the importer
+                # era never wrote the stamp, and without it every
+                # future record for the same uid would re-adopt
                 # instead of resolving through find_by_ref like any
                 # drained record.
-                if existing is None and op == "amend":
+                #
+                # CREATE-side adoption (the duplicate-twins defect, the
+                # repair log's finding 1): a lane create whose native
+                # uid an importer-era entity already holds adopts it
+                # instead of minting a twin — the apply below merges
+                # the create's full-mirror payload into the adopted
+                # row (the client's view wins; what the user typed
+                # locally is what Core converges to). Amends merge
+                # exactly as before; retires supersede the twin.
+                via_adopt = False
+                if existing is None and op in ("amend", "create", "retire"):
                     adopted, ambiguity = _find_adoptable_entity(
                         core, body.app_id, internal_uuid, rtype
                     )
@@ -1089,8 +1271,9 @@ def handle_drain(body) -> dict:
                     if adopted is not None:
                         existing = adopted["uuid"]
                         entity_overlay[internal_uuid] = existing
+                        via_adopt = True
 
-                if op == "create" and existing is not None:
+                if op == "create" and existing is not None and not via_adopt:
                     results[idx] = _result(
                         internal_uuid,
                         "duplicate",
@@ -1107,6 +1290,79 @@ def handle_drain(body) -> dict:
                         ),
                     )
                     continue
+                if op == "retire":
+                    if existing is None:
+                        # No live target: the record may be a REPLAY of
+                        # an already-settled retire — the superseded-
+                        # aware lookup finds the row the first
+                        # application retired. A miss is a genuine
+                        # unknown (nothing live or retired holds this
+                        # identity).
+                        retired, ambiguity = _find_retired_entity(
+                            core, body.app_id, internal_uuid, rtype
+                        )
+                        if ambiguity is not None:
+                            results[idx] = _result(
+                                internal_uuid, "rejected", reason=ambiguity
+                            )
+                            continue
+                        if retired is not None:
+                            results[idx] = _result(
+                                internal_uuid,
+                                "duplicate",
+                                global_uuid=uid.add_core_prefix(
+                                    retired["uuid"]
+                                ),
+                            )
+                            continue
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "retire for unknown internal uuid (no "
+                                "prior drained create)"
+                            ),
+                        )
+                        continue
+                    current = core.entity.get_by_id(existing)
+                    # Protective reject: the record retires as the type
+                    # it names (refs lookup is type-agnostic).
+                    if current.get("type") != rtype:
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "type mismatch: drained as "
+                                f"{current.get('type')}, retire as "
+                                f"{rtype}"
+                            ),
+                        )
+                        continue
+                    # Idempotent replay through a live-resolvable
+                    # address (overlay/refs/adopt cannot see it, but a
+                    # same-batch earlier retire left the overlay entry,
+                    # or the refs row was retired mid-batch): already
+                    # superseded → no-op success, no second tombstone.
+                    if current.get("superseded_by"):
+                        results[idx] = _result(
+                            internal_uuid,
+                            "duplicate",
+                            global_uuid=uid.add_core_prefix(existing),
+                        )
+                        continue
+                    denial = _retire_scope_denial(current, actor)
+                    if denial is not None:
+                        results[idx] = _result(
+                            internal_uuid, "rejected", reason=denial
+                        )
+                        continue
+                    _apply_forget_mechanics(core, existing)
+                    results[idx] = _result(
+                        internal_uuid,
+                        "mapped",
+                        global_uuid=uid.add_core_prefix(existing),
+                    )
+                    continue
 
                 resolved, failure = _resolve_relations(
                     core, body.app_id, payload, entity_overlay
@@ -1115,6 +1371,49 @@ def handle_drain(body) -> dict:
                     status, reason = failure
                     results[idx] = _result(
                         internal_uuid, status, reason=reason
+                    )
+                    continue
+
+                if op == "create" and existing is not None:
+                    # CREATE-side adopt (via_adopt is necessarily True
+                    # here — the plain replay-duplicate case continued
+                    # above): merge the full-mirror payload into the
+                    # adopted row with the amend's set semantics (the
+                    # client's view wins), re-assert the refs backfill +
+                    # drain provenance exactly like the amend adopt, and
+                    # report `duplicate` with via="adopt" — the fact
+                    # lane's adopt shape — so the SDK's feedback re-keys
+                    # the optimistic client row onto the adopted global.
+                    current = core.entity.get_by_id(existing)
+                    if current.get("type") != rtype:
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "type mismatch: drained as "
+                                f"{current.get('type')}, create as "
+                                f"{rtype}"
+                            ),
+                        )
+                        continue
+                    merged = {**(current.get("data") or {}), **payload}
+                    merged["refs"] = {
+                        **(merged.get("refs") or {}),
+                        body.app_id: internal_uuid,
+                    }
+                    if drain_block:
+                        merged["drain"] = {
+                            **(merged.get("drain") or {}),
+                            **drain_block,
+                        }
+                    if "relations" in payload:
+                        merged["relations"] = resolved or []
+                    core.entity.update_data(existing, merged)
+                    results[idx] = _result(
+                        internal_uuid,
+                        "duplicate",
+                        global_uuid=uid.add_core_prefix(existing),
+                        via="adopt",
                     )
                     continue
 

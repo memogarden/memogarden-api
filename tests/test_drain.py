@@ -1328,3 +1328,427 @@ class TestDrainFactValidation:
         assert result["status"] == "rejected", result
         assert fragment in result["reason"]
         assert _soil_count("Event") == 0
+
+
+# ============================================================================
+# 8. Retire effect (the 2026-12-17 lane-completion slice): op="retire"
+#    resolves like an amend (refs → global uuid → native-uid adopt) and
+#    applies handle_forget's exact mechanics — a bare Tombstone +
+#    core.entity.supersede. Task grammar: ends by CONVERSION.
+# ============================================================================
+
+
+def _retire(internal_uuid, rtype="Transaction"):
+    return {
+        "internal_uuid": internal_uuid,
+        "type": rtype,
+        "op": "retire",
+        "payload": {},
+    }
+
+
+def _entity_row(global_uuid):
+    """The raw entity row (supersession columns included), uuid-prefixed
+    or plain."""
+    plain = global_uuid.split("core_", 1)[-1]
+    conn = _app_conn()
+    try:
+        row = conn.execute(
+            "SELECT * FROM entity WHERE uuid = ?", (plain,)
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def _seed_entity(client, auth_headers, rtype, source_id, source=APP, **extra):
+    """Pre-seed an importer-era entity exactly like the provider runtime
+    stores a tada-importer upsert: metadata merged FLAT into data, so
+    data carries source_id + source = app_id and NO data.refs.<app_id>.
+    Returns the core_-prefixed global uuid."""
+    data = {
+        "source_id": source_id,
+        "source": source,
+        "title": f"importer-era {rtype.lower()}",
+    }
+    data.update(extra)
+    created = client.post(
+        "/mg",
+        json={"op": "create", "type": rtype, "data": data},
+        headers=auth_headers,
+    )
+    assert created.status_code == 200
+    return created.get_json()["result"]["uuid"]
+
+
+def _live_source_id_count(source_id):
+    conn = _app_conn()
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM entity WHERE "
+            "json_extract(data, '$.source_id') = ? "
+            "AND superseded_by IS NULL",
+            (source_id,),
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _tombstone_count():
+    conn = _app_conn()
+    try:
+        return conn.execute(
+            "SELECT COUNT(*) FROM entity WHERE type = 'Tombstone'"
+        ).fetchone()[0]
+    finally:
+        conn.close()
+
+
+class TestDrainRetire:
+    def test_retire_by_refs_supersedes_and_tombstones(self, client, app_key):
+        """The lane-completion contract: a drained Task, retired by its
+        drained refs identity — mapped, the row superseded (Task ends by
+        CONVERSION), and handle_forget's exact writes: exactly one bare
+        Tombstone whose uuid the row's superseded_by carries."""
+        created = _drain(
+            client, app_key, _batch([_create("task-1", type="Task")])
+        )
+        assert created.get_json()["results"][0]["status"] == "mapped"
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+
+        response = _drain(
+            client, app_key, _batch([_retire("task-1", rtype="Task")])
+        )
+        assert response.status_code == 200
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"] == global_uuid
+
+        row = _entity_row(global_uuid)
+        assert row["superseded_by"] is not None  # CONVERSION, not a status
+        assert _tombstone_count() == 1
+        tombstone = _entity_row(row["superseded_by"])
+        assert tombstone is not None
+        assert tombstone["type"] == "Tombstone"
+        # the forget mechanics are bare: no data on the tombstone
+        assert json.loads(tombstone["data"] or "{}") == {}
+        # superseded rows drop from live queries (the resurrection fix)
+        assert _live_source_id_count("task-1") == 0
+
+    def test_retire_by_global_uuid(self, client, app_key, auth_headers):
+        """An importer-era entity addressed by its core_-prefixed global
+        uuid (the C2 contract) retires directly — existence-checked,
+        type-checked, NO refs write (a global uuid is not an app-local
+        idempotency key)."""
+        global_uuid = _seed_entity(client, auth_headers, "Task", "native-g")
+        response = _drain(
+            client,
+            app_key,
+            _batch([_retire(global_uuid, rtype="Task")]),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"] == global_uuid
+        row = _entity_row(global_uuid)
+        assert row["superseded_by"] is not None
+        assert _tombstone_count() == 1
+        # the mapping namespace is untouched
+        assert "refs" not in json.loads(row["data"] or "{}")
+
+    def test_retire_by_global_uuid_idempotent_replay(self, client, app_key, auth_headers):
+        """Replaying the same global-uuid retire: the direct address
+        resolves the (now superseded) row — no-op duplicate, no second
+        tombstone."""
+        global_uuid = _seed_entity(client, auth_headers, "Task", "native-g2")
+        for expected in ("mapped", "duplicate"):
+            response = _drain(
+                client,
+                app_key,
+                _batch([_retire(global_uuid, rtype="Task")]),
+            )
+            result = response.get_json()["results"][0]
+            assert result["status"] == expected
+            assert result["global_uuid"] == global_uuid
+        assert _tombstone_count() == 1
+
+    def test_retire_by_native_uid_adopts_importer_entity(self, client, app_key, auth_headers):
+        """A retire keyed on the bare native uid (no data.refs.tada —
+        the importer never wrote one) adopts the importer-era entity via
+        the (data.source, data.source_id) natural key and supersedes IT —
+        the same resolution ladder an amend uses."""
+        native = "native-retire-1"
+        global_uuid = _seed_entity(client, auth_headers, "Task", native)
+        response = _drain(
+            client, app_key, _batch([_retire(native, rtype="Task")])
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"
+        assert result["global_uuid"] == global_uuid  # adopted, not re-minted
+        assert _entity_row(global_uuid)["superseded_by"] is not None
+
+    def test_retire_replay_after_supersession_is_duplicate(self, client, app_key):
+        """The idempotency replay for the refs-addressed retire: the first
+        application superseded the row, so the LIVE lookups (find_by_ref,
+        adopt) miss by construction — the replay resolves through the
+        superseded-aware lookup and reports no-op success."""
+        created = _drain(
+            client, app_key, _batch([_create("task-replay", type="Task")])
+        )
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+        for expected in ("mapped", "duplicate", "duplicate"):
+            response = _drain(
+                client, app_key, _batch([_retire("task-replay", rtype="Task")])
+            )
+            result = response.get_json()["results"][0]
+            assert result["status"] == expected, result
+            assert result["global_uuid"] == global_uuid
+        assert _tombstone_count() == 1
+
+    def test_retire_replay_native_uid_importer_row(self, client, app_key, auth_headers):
+        """Same replay discipline for the adopt-addressed shape: an
+        importer-era row retired by native uid replays as duplicate via
+        the superseded-aware native-uid lookup."""
+        native = "native-retire-replay"
+        global_uuid = _seed_entity(client, auth_headers, "Task", native)
+        for expected in ("mapped", "duplicate"):
+            response = _drain(
+                client, app_key, _batch([_retire(native, rtype="Task")])
+            )
+            result = response.get_json()["results"][0]
+            assert result["status"] == expected
+            assert result["global_uuid"] == global_uuid
+        assert _tombstone_count() == 1
+
+    def test_retire_unknown_internal_uuid_rejected(self, client, app_key):
+        response = _drain(
+            client, app_key, _batch([_retire("never-drained", rtype="Task")])
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        # the dead-letter taxonomy needle ("unknown internal uuid")
+        assert "unknown internal uuid" in result["reason"]
+
+    def test_retire_unknown_global_uuid_rejected(self, client, app_key):
+        response = _drain(
+            client,
+            app_key,
+            _batch(
+                [_retire("core_00000000-0000-4000-8000-000000000000", rtype="Task")]
+            ),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown global uuid" in result["reason"]
+
+    def test_retire_with_nonempty_payload_rejected(self, client, app_key):
+        """A retire carries no data — a non-empty payload is a caller
+        bug (a done/cancel trying to smuggle an amend), loud, never
+        silently dropped."""
+        rec = _retire("task-x", rtype="Task")
+        rec["payload"] = {"status": "confirmed"}
+        response = _drain(client, app_key, _batch([rec]))
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "retire payload must be empty" in result["reason"]
+
+    def test_retire_type_mismatch_rejected(self, client, app_key):
+        """Protective reject, mirroring the amend: a record retires as
+        the type its target was minted as."""
+        created = _drain(
+            client, app_key, _batch([_create("txn-1", type="Transaction")])
+        )
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+        response = _drain(
+            client, app_key, _batch([_retire("txn-1", rtype="Task")])
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "type mismatch" in result["reason"]
+        assert _entity_row(global_uuid)["superseded_by"] is None
+
+    def test_retire_non_drainable_type_rejected(self, client, app_key):
+        """The type whitelist gates before any op logic — Scope (and
+        Agent/Operator, absent from BASELINE entirely) are unreachable,
+        which is what makes forget's identity/scope-governance guards
+        unreachable here."""
+        response = _drain(
+            client, app_key, _batch([_retire("scope-x", rtype="Scope")])
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown or non-drainable type" in result["reason"]
+
+    def test_retire_scoped_entity_denied_without_frame(
+        self, client, app_key, auth_headers, monkeypatch
+    ):
+        """The RFC-011 §4.9(2) write gate, mirrored from forget: with
+        enforcement on, an app-key caller is unframed — a scoped entity
+        is not theirs to retire. Per-record rejected (drain's contract),
+        the entity untouched."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
+        global_uuid = _seed_entity(
+            client, auth_headers, "Task", "scoped-1", scopes=["scope-label-1"]
+        )
+        response = _drain(
+            client, app_key, _batch([_retire("scoped-1", rtype="Task")])
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "scope you are not inside" in result["reason"]
+        assert _entity_row(global_uuid)["superseded_by"] is None
+        assert _tombstone_count() == 0
+
+    def test_retire_and_fact_pair_in_one_batch(self, client, app_key):
+        """The done wire shape in one batch: the retire (entity lane) and
+        the Event/Note fact pair (soil lane), retire record FIRST to pin
+        order-independence — the entity lane's write txn closes before
+        the fact lane opens, and neither record references the other, so
+        no topological constraint exists."""
+        created = _drain(
+            client, app_key, _batch([_create("task-pair", type="Task")])
+        )
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+        pair = [
+            _event("ev-1", "task-pair"),
+            {
+                "internal_uuid": "ev-1::note",
+                "type": "Note",
+                "op": "create",
+                "payload": {
+                    "data": {"description": "why"},
+                    "metadata": {"source": APP, "day": "2026-12-17"},
+                    "relations": [
+                        {"relation_type": "contained_by", "target": "ev-1"}
+                    ],
+                },
+            },
+        ]
+        response = _drain(
+            client,
+            app_key,
+            _batch([_retire("task-pair", rtype="Task"), *pair]),
+        )
+        results = {r["internal_uuid"]: r for r in response.get_json()["results"]}
+        assert results["task-pair"]["status"] == "mapped"
+        assert results["task-pair"]["global_uuid"] == global_uuid
+        assert results["ev-1"]["status"] == "mapped"
+        assert results["ev-1::note"]["status"] == "mapped"
+        assert _entity_row(global_uuid)["superseded_by"] is not None
+        assert _soil_count("Event") == 1
+        assert _soil_count("Note") == 1
+
+
+# ============================================================================
+# 9. Create-side native-uid adoption (the duplicate-twins defect, the
+#    repair log's finding 1): a create whose native uid an importer-era
+#    entity already holds ADOPTS it instead of minting a twin.
+# ============================================================================
+
+
+class TestDrainCreateAdopt:
+    def test_create_native_uid_adopts_importer_entity(self, client, app_key, auth_headers):
+        """The laundry-detergent defect, pinned: re-creating a record
+        whose native uid an importer-era entity holds adopts the twin —
+        duplicate via="adopt" carrying the adopted global, the create's
+        full-mirror payload set-merged (the client's view wins), the
+        refs backfill stamped, and NO second live entity minted."""
+        native = "adopt-create-1"
+        seeded_uuid = _seed_entity(client, auth_headers, "Task", native)
+        response = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _create(
+                        native,
+                        payload={"source_id": native, "title": "re-created"},
+                        type="Task",
+                    )
+                ]
+            ),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "duplicate"
+        assert result["via"] == "adopt"
+        assert result["global_uuid"] == seeded_uuid
+        row = _entity_row(seeded_uuid)
+        data = json.loads(row["data"])
+        # the client's full mirror won the merge...
+        assert data["title"] == "re-created"
+        # ...importer keys survived...
+        assert data["source_id"] == native
+        assert data["source"] == APP
+        # ...the backfill started the mapping...
+        assert data["refs"] == {APP: native}
+        # ...and there is exactly ONE live entity for the uid (no twin).
+        assert _live_source_id_count(native) == 1
+
+    def test_create_adopt_replay_resolves_via_refs(self, client, app_key, auth_headers):
+        """After the adopt stamped data.refs.<app_id>, the next create
+        replay resolves through find_by_ref — plain duplicate, no via."""
+        native = "adopt-create-2"
+        seeded_uuid = _seed_entity(client, auth_headers, "Task", native)
+        body = _batch(
+            [
+                _create(
+                    native,
+                    payload={"source_id": native, "title": "re-created"},
+                    type="Task",
+                )
+            ]
+        )
+        first = _drain(client, app_key, body).get_json()["results"][0]
+        assert first["status"] == "duplicate"
+        assert first["via"] == "adopt"
+        second = _drain(client, app_key, body).get_json()["results"][0]
+        assert second["status"] == "duplicate"
+        assert "via" not in second  # the refs-replay path, not an adopt
+        assert second["global_uuid"] == seeded_uuid
+
+    def test_create_adopt_ambiguous_native_uid_rejected(self, client, app_key, auth_headers):
+        """Never-mint-on-ambiguity: two live entities sharing the native
+        uid is a contract violation — the create is rejected, and no
+        third twin is minted."""
+        _seed_entity(client, auth_headers, "Task", "dup-create", title="first")
+        _seed_entity(client, auth_headers, "Task", "dup-create", title="second")
+        response = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _create(
+                        "dup-create",
+                        payload={"source_id": "dup-create", "title": "third"},
+                        type="Task",
+                    )
+                ]
+            ),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "ambiguous" in result["reason"]
+        assert _live_source_id_count("dup-create") == 2
+
+    def test_create_type_filtered_no_cross_type_adopt(self, client, app_key, auth_headers):
+        """The adopt lookup is type-filtered: a Task-native-uid create
+        typed as Recurrence finds nothing (they are different entities)
+        and mints fresh."""
+        native = "typed-native"
+        _seed_entity(client, auth_headers, "Task", native)
+        response = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _create(
+                        native,
+                        payload={"source_id": native, "rrule": "FREQ=DAILY"},
+                        type="Recurrence",
+                    )
+                ]
+            ),
+        )
+        result = response.get_json()["results"][0]
+        assert result["status"] == "mapped"  # minted, not adopted
+        assert _live_source_id_count(native) == 2  # the Task AND the Recurrence
+
