@@ -128,9 +128,46 @@ class TestAuditFacts:
             get_results = [ar for ar in actionresult_items if ar.data.get("result_summary", "").startswith("get")]
             assert len(get_results) >= 1
 
-    def test_query_operation_creates_audit_facts(self, client, auth_headers):
-        """Test that query operation creates audit facts."""
-        # First create some test data
+    def test_get_relation_operation_creates_audit_facts(self, client, auth_headers):
+        """Focused reads stay audited (read-audit policy): get_relation
+        is an id-addressed single-relation fetch — the ruling's
+        "opening a detail view" shape."""
+        link_response = client.post(
+            "/mg",
+            json={
+                "op": "link",
+                "source": "core_00000000-0000-0000-0000-000000000001",
+                "source_type": "entity",
+                "target": "core_00000000-0000-0000-0000-000000000002",
+                "target_type": "entity",
+                "initial_horizon_days": 14,
+            },
+            headers=auth_headers
+        )
+        assert link_response.status_code == 200
+        relation_uuid = link_response.get_json()["result"]["uuid"]
+
+        response = client.post(
+            "/mg",
+            json={"op": "get_relation", "target": relation_uuid},
+            headers=auth_headers
+        )
+        assert response.status_code == 200
+
+        with get_soil() as soil:
+            action_items = [a for a in soil.list_items() if a._type == "Action"]
+            get_relation_actions = [a for a in action_items
+                                    if a.data.get("operation") == "get_relation"]
+            assert len(get_relation_actions) >= 1
+            actionresult_items = [ar for ar in soil.list_items() if ar._type == "ActionResult"]
+            assert any(ar.data.get("result_summary", "").startswith("get_relation")
+                       for ar in actionresult_items)
+
+    def test_query_operation_creates_no_audit_facts(self, client, auth_headers):
+        """Bulk reads do not audit (read-audit policy, operator ruling
+        2026-12-17): query is a scan, not a read action — no Action, no
+        ActionResult, no result_of relation."""
+        # First create some test data (the create itself audits)
         client.post(
             "/mg",
             json={
@@ -147,9 +184,9 @@ class TestAuditFacts:
             headers=auth_headers
         )
 
-        # Clear previous audit facts
         with get_soil() as soil:
             previous_actions = len([i for i in soil.list_items() if i._type == "Action"])
+            previous_results = len([i for i in soil.list_items() if i._type == "ActionResult"])
 
         # Query transactions
         response = client.post(
@@ -164,13 +201,65 @@ class TestAuditFacts:
 
         assert response.status_code == 200
 
-        # Verify audit facts were created
+        # Verify NO audit facts were created
         with get_soil() as soil:
             action_items = [i for i in soil.list_items() if i._type == "Action"]
-            assert len(action_items) == previous_actions + 1
-            # Find the query action (most recent by realized_at)
-            query_actions = [a for a in action_items if a.data.get("operation") == "query"]
-            assert len(query_actions) >= 1
+            assert len(action_items) == previous_actions
+            assert not [a for a in action_items if a.data.get("operation") == "query"]
+            actionresult_items = [i for i in soil.list_items() if i._type == "ActionResult"]
+            assert len(actionresult_items) == previous_results
+
+    def test_bulk_read_ops_create_no_audit_facts(self, client, auth_headers):
+        """Every bulk/scan read op skips the audit trail (read-audit
+        policy): query (fact lane), query_relation, explore, and search
+        all complete successfully while writing zero audit facts."""
+        # An anchor entity for explore
+        create = client.post(
+            "/mg",
+            json={
+                "op": "create",
+                "type": "Transaction",
+                "data": {"date": "2026-02-08", "amount": 1.00,
+                         "currency": "USD", "account": "T", "category": "C"},
+            },
+            headers=auth_headers
+        )
+        assert create.status_code == 200
+        anchor_uuid = create.get_json()["result"]["uuid"]
+
+        with get_soil() as soil:
+            previous_actions = len([i for i in soil.list_items() if i._type == "Action"])
+            previous_results = len([i for i in soil.list_items() if i._type == "ActionResult"])
+
+        bulk_reads = [
+            # fact lane of the same query verb (soil handle_query_facts)
+            {"op": "query", "target_type": "fact", "type": "Note"},
+            {"op": "query_relation"},
+            {"op": "explore", "anchor": anchor_uuid, "radius": 1},
+            {"op": "search", "query": "zzzqqqxyzwy", "strategy": "fuzzy"},
+        ]
+        for payload in bulk_reads:
+            response = client.post("/mg", json=payload, headers=auth_headers)
+            assert response.status_code == 200, (payload, response.get_json())
+
+        with get_soil() as soil:
+            action_items = [i for i in soil.list_items() if i._type == "Action"]
+            assert len(action_items) == previous_actions
+            audited_ops = {a.data.get("operation") for a in action_items}
+            assert audited_ops & {"query", "query_relation", "explore", "search"} == set()
+            actionresult_items = [i for i in soil.list_items() if i._type == "ActionResult"]
+            assert len(actionresult_items) == previous_results
+
+    def test_bulk_read_ops_policy_set_is_exact(self):
+        """Pin the no-audit op set: classification is the single
+        BULK_READ_OPS choke point in the audit layer, so any membership
+        change is a deliberate, reviewable policy diff."""
+        from api.handlers.decorators import BULK_READ_OPS
+
+        assert BULK_READ_OPS == frozenset({
+            "query", "query_relation", "explore", "search", "match.candidates",
+        })
+
 
     def test_audit_facts_on_error(self, client, auth_headers):
         """Test that audit facts are created even when operation fails."""
@@ -301,10 +390,13 @@ class TestAuditFacts:
             response = client.post("/mg", json=op, headers=auth_headers)
             assert response.status_code == 200
 
-        # Verify distinct Action facts with unique request IDs
+        # Verify distinct Action facts with unique request IDs. The query
+        # in the list is a bulk read — it must contribute no Action
+        # (read-audit policy); only the two creates audit.
         with get_soil() as soil:
             action_items = [i for i in soil.list_items() if i._type == "Action"]
-            assert len(action_items) >= 3
+            assert len(action_items) >= 2
+            assert not [a for a in action_items if a.data.get("operation") == "query"]
 
             # Extract request IDs
             request_ids = [action.data.get("request_id") for action in action_items]

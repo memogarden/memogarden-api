@@ -369,10 +369,9 @@ class TestSearchLexical:
         assert uuid in uuids
 
     def test_lexical_no_hits(self, client, auth_headers):
-        """Unrelated content is not matched. (The verb's own request is
-        audited into an Action fact that echoes the query string, so a
-        fact-target search can legitimately see that one record — the
-        contract is that nothing else matches.)"""
+        """Unrelated content is not matched. (Search no longer audits —
+        read-audit policy, operator ruling 2026-12-17 — so the verb's own
+        request cannot appear in its own result list either.)"""
         self._make_fact("ordinary note")
 
         response = self._search(client, auth_headers, query="zzzqqqxyzwy")
@@ -720,9 +719,10 @@ class TestSearchContinuation:
     call serves facts alone."""
 
     def _notes(self, token, n=5):
-        """n notes newer than any audit Action the searches themselves
-        write, so the LIKE/FTS result lists cannot be reordered between
-        pages by the request's own audit trail."""
+        """n future-dated notes forming the page corpus. (Search no
+        longer audits — read-audit policy, operator ruling 2026-12-17 —
+        so the request's own trail cannot reorder pages; kept
+        future-dated so real audit rows never outrank them either.)"""
         out = []
         with get_soil() as soil:
             for i in range(n):
@@ -773,10 +773,9 @@ class TestSearchContinuation:
             result = self._page(client, auth_headers, payload, token)
             page_notes = [r["uuid"] for r in result["results"]
                           if r.get("type") == "Note"]
-            # Audit Actions match the query too (the query string lands in
-            # their params) and sit below the future-dated notes, so the
-            # corpus-backed walk has rows long after the notes are done —
-            # stop at the first page that contributes no notes.
+            # Stop at the first page that contributes no notes: search no
+            # longer audits (read-audit policy), so the corpus is the
+            # notes alone and the walk ends naturally.
             if not page_notes:
                 break
             pages.append(page_notes)
@@ -792,15 +791,11 @@ class TestSearchContinuation:
                    "target_type": "fact", "limit": 2}
         seen, token = [], None
         for _ in range(8):
-            # The verb writes an audit Action fact per call that MATCHES
-            # the query (the query string lands in its params) and would
-            # shift the rank ordering between pages — drop audit rows so
-            # the corpus is static and the offset honest. (Their presence
-            # in corpus-backed search results is a separate, known wart.)
-            with get_soil() as soil:
-                soil._get_connection().execute(
-                    "DELETE FROM item WHERE _type = 'Action'")
-                soil._get_connection().commit()
+            # Search no longer audits (read-audit policy, operator ruling
+            # 2026-12-17) — the verb's own calls used to land in the
+            # corpus (the query string rode their params) and shift rank
+            # ordering between pages. The corpus is static now and the
+            # offset honest by construction.
             result = self._page(client, auth_headers, payload, token)
             seen += [r["uuid"] for r in result["results"]]
             token = result["continuation_token"]

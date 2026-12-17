@@ -27,11 +27,21 @@ The old cleanup decorators (with_core_cleanup, with_soil_cleanup) have been remo
 
 Session 6: Audit Facts (RFC-005 v7 Section 7)
 ----------------------------------------------
-The with_audit decorator adds audit logging for all Semantic API operations:
+The with_audit decorator adds audit logging for Semantic API operations:
 - Action fact: Created immediately when operation starts
 - ActionResult fact: Created when operation completes (success/failure)
 - result_of relation: Links ActionResult to Action
 - bypass_semantic_api flag: Prevents recursion in audit logging
+
+Read-audit policy (operator ruling 2026-12-17)
+----------------------------------------------
+Only a focused item fetch constitutes a read action ("opening a task
+detail ... implies looking at an item in detail beyond a displayed
+summary chip"). Bulk/scan reads and search do NOT audit — they were the
+~2k Action facts/hr of sync/pull noise. Classification is op-driven at
+this audit layer (BULK_READ_OPS below), never per-call-site and never
+caller-dependent: the op class decides, actors (agents, CLI, apps,
+console) all ride the same rule.
 """
 
 import json
@@ -69,6 +79,29 @@ def _current_actor_type() -> str | None:
 # ============================================================================
 # Audit Decorator (Session 6)
 # ============================================================================
+
+# Bulk/scan read ops that do NOT constitute read actions (operator ruling
+# 2026-12-17, read-audit policy): a read action implies looking at an item
+# in detail beyond a displayed summary chip, and these ops are scans,
+# listings, or ranked-candidate searches — the shape behind the ~108k
+# accumulated sync/pull audit rows (readly/billy/console syncs, console
+# tab loads). They skip the Action/ActionResult trail entirely; platform
+# drain pulls ride /mg/drain (never wrapped) and sync/delta traffic rides
+# these query-shaped ops, so both lanes go quiet with this one set.
+# Actor-agnostic: the op class decides — agents, CLI, apps, and console
+# are treated identically. Focused, id-addressed fetches (get,
+# get_relation, and the get_* / diff / track detail-view ops) still audit,
+# as does every mutation. A uuid-filtered query is still a query here —
+# the api cannot see intent inside a query, and this errs toward less
+# noise (accepted edge, same ruling).
+BULK_READ_OPS = frozenset({
+    "query",             # entity + fact list/scan (core and soil lanes)
+    "query_relation",    # relation listing/scan
+    "explore",           # graph expansion from an anchor (RFC-002)
+    "search",            # fuzzy/lexical/semantic search (RFC-005 v7)
+    "match.candidates",  # ranked transaction candidates per statement row
+})
+
 
 def _write_audit_with_retry(write: Callable[[object], None],
                             phase: str | None = None) -> None:
@@ -127,6 +160,10 @@ def with_audit(handler_func):
     2. ActionResult fact at operation end (status, duration, result/error)
     3. result_of relation linking ActionResult → Action
 
+    Bulk/scan reads (BULK_READ_OPS) do not audit at all: per the
+    read-audit policy (operator ruling 2026-12-17) they are not read
+    actions — the handler runs directly, as if bypass were set.
+
     Uses bypass_semantic_api flag to prevent recursion when creating audit facts.
 
     Args:
@@ -160,6 +197,11 @@ def with_audit(handler_func):
         else:
             # Fallback: derive from handler name
             operation = handler_func.__name__.replace('handle_', '')
+
+        # Read-audit policy (operator ruling 2026-12-17): bulk/scan reads
+        # are not read actions — run the handler without an audit trail.
+        if operation in BULK_READ_OPS:
+            return handler_func(request, actor, **kwargs)
 
         # Generate request ID for correlation
         request_id = uid.generate_uuid()
