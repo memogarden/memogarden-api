@@ -159,6 +159,27 @@ class TestDrainBatch:
         assert response.status_code == 200
         assert response.get_json()["results"] == []
 
+    def test_drain_writes_no_action_audit_facts(self, client, app_key):
+        """The drain lane never rides the /mg audit wrapper (read-audit
+        policy consistency): attribution rides the drained records'
+        provenance blocks and the hash chain, so a mapped batch — like
+        platform drain pulls generally — leaves the Action/ActionResult
+        trail untouched."""
+        from system.soil import get_soil
+
+        with get_soil() as soil:
+            before = len([i for i in soil.list_items()
+                          if i._type in ("Action", "ActionResult")])
+
+        response = _drain(client, app_key, _batch([_create("u-quiet")]))
+        assert response.status_code == 200
+        assert _status_map(response)["u-quiet"]["status"] == "mapped"
+
+        with get_soil() as soil:
+            after = len([i for i in soil.list_items()
+                         if i._type in ("Action", "ActionResult")])
+        assert after == before
+
     def test_batch_id_echoed(self, client, app_key):
         body = _drain(client, app_key, _batch([], batch_id="xyz")).get_json()
         assert body["batch_id"] == "xyz"
