@@ -148,17 +148,26 @@ def test_reserved_paths_pass(platform_client):
     resp = platform_client.get("/auth/session")
     assert resp.status_code == 401
 
-    # /api is defensively reserved (unserved): 404 even though the
-    # legacy /api/v1 routes exist app-wide.
+    # /api is defensively reserved (unserved): a path OUTSIDE the served
+    # /api/v1 subsets 404s even though the legacy /api/v1 routes exist
+    # app-wide. /api/v1/items/search IS served since the operator-console
+    # re-home — unauthenticated it reaches the auth gate (401), not the
+    # router (404).
     resp = platform_client.get("/api/v1/items/search")
+    assert resp.status_code == 401
+    assert resp.get_json()["error"]["details"]["code"] == "missing_auth"
+    resp = platform_client.get("/api/v1/triggers")
     assert resp.status_code == 404
     assert resp.get_json()["error"]["message"] == "unreserved top-level path"
 
-    # Unreserved top-level paths 404 (legacy-lane routes included).
-    for path in ("/grants", "/random"):
-        resp = platform_client.get(path)
-        assert resp.status_code == 404, path
-        assert resp.get_json()["error"]["message"] == "unreserved top-level path"
+    # The root-level identity families are served since the
+    # operator-console re-home (auth gate for unauthenticated callers);
+    # unreserved top-level paths still 404.
+    resp = platform_client.get("/grants")
+    assert resp.status_code == 401
+    resp = platform_client.get("/random")
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["message"] == "unreserved top-level path"
 
 
 def test_defensive_reserved(platform_client):
@@ -483,19 +492,31 @@ def test_platform_surfaces_only_port_scoped(flask_app, monkeypatch):
 
 
 def test_served_api_prefixes_pinned():
-    """Drift guard: SERVED_API_PREFIXES admits ONLY the artilab gated
+    """Drift guard: SERVED_API_PREFIXES admits the artilab gated
     families (operator AUQ 2026-12-14, artilab option A; spec §11.1
-    annotation) and the K2 enrollments family (slice spec 2026-12-15:
-    fresh pairings from anywhere). The billy reverse-proxy prefix is
-    RETIRED (P4 cutover 2026-12-16, flip_id 2b2a26da): Core is
-    write-truth for billy and the prefix admission is gone — pinned
-    negatively so a re-addition cannot slip through. Defensive slug
-    blocking of 'api' stays intact."""
+    annotation), the K2 enrollments family (slice spec 2026-12-15:
+    fresh pairings from anywhere), and — operator-console re-home
+    (2026-12-17, spec §10.6/§13.1) — the console's JSON families (the
+    triage/items/scopes/calendars/reconciliation/events blueprints) plus
+    the ROOT-level identity families the Key&agents and Scopes pages
+    fetch. NO blanket /api/v1: the reservation stays defensive. The
+    billy reverse-proxy prefix is RETIRED (P4 cutover 2026-12-16,
+    flip_id 2b2a26da) — pinned negatively so a re-addition cannot slip
+    through. Defensive slug blocking of 'api' stays intact."""
     assert SERVED_API_PREFIXES == (
         "/api/v1/artifacts",
         "/api/v1/documents",
         "/api/v1/chains",
         "/api/v1/enrollments",
+        "/api/v1/triage",
+        "/api/v1/items",
+        "/api/v1/scopes",
+        "/api/v1/calendars",
+        "/api/v1/reconciliation",
+        "/api/v1/events",
+        "/api-keys",
+        "/agents",
+        "/grants",
     )
     # Billy retirement drift guard: not in the tuple, and the path
     # predicate admits nothing under the prefix (sibling names never
@@ -506,21 +527,45 @@ def test_served_api_prefixes_pinned():
     assert is_served_api_path("/api/v1/billy/events") is False
     assert is_served_api_path("/api/v1/billy/health") is False
     assert is_served_api_path("/api/v1/billy-evil") is False
+    # Console-family sibling names never leak (prefix matcher is
+    # exact-or-slash-boundary).
+    assert is_served_api_path("/api/v1/triage-evil") is False
+    assert is_served_api_path("/api/v1/items2") is False
+    assert is_served_api_path("/api/v1/events-x") is False
+    assert is_served_api_path("/api-keys-evil") is False
+    assert is_served_api_path("/agents-x") is False
+    assert is_served_api_path("/grants-x") is False
+    # Still fail-closed console-adjacent families (no /mg-equivalent
+    # fetch site in any console template).
+    assert is_served_api_path("/api/v1/runs/abc") is False
+    assert is_served_api_path("/api/v1/notifications") is False
+    assert is_served_api_path("/api/v1/triggers") is False
     assert "api" in RESERVED_DEFENSIVE
     assert "api" in SLUG_RESERVED_NAMES
 
 
 def test_served_api_push_pattern_pinned():
-    """Drift guard: the exact-shape served pattern is ONLY the push
-    endpoint — /files (artifact_write) and /run stay fail-closed on the
-    platform surface (K2, slice spec 2026-12-15)."""
+    """Drift guard: the exact-shape served patterns are the push endpoint
+    (K2, slice spec 2026-12-15) and the providers console family
+    (operator-console re-home 2026-12-17: list/detail/accounts/runs/run/
+    verify/scope-policy). /files (artifact_write) STAYS fail-closed on
+    the platform surface; unlisted providers subpaths stay fail-closed."""
     assert is_served_api_path("/api/v1/providers/mg-android/push") is True
     assert is_served_api_path("/api/v1/providers/mg-android/files") is False
-    assert is_served_api_path("/api/v1/providers/mg-android/run") is False
-    assert is_served_api_path("/api/v1/providers") is False
-    assert is_served_api_path("/api/v1/providers/mg-android") is False
+    assert is_served_api_path("/api/v1/providers") is True
+    assert is_served_api_path("/api/v1/providers/mg-android") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/run") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/runs") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/scope-policy") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/accounts") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/accounts/a1") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/accounts/a1/run") is True
+    assert is_served_api_path("/api/v1/providers/mg-android/accounts/a1/verify") is True
     assert is_served_api_path("/api/v1/providers/mg-android/push/extra") is False
+    assert is_served_api_path("/api/v1/providers/mg-android/files") is False
+    assert is_served_api_path("/api/v1/providers/mg-android/accounts/a1/other") is False
     assert is_served_api_path("/api/v1/providers/a/b/push") is False
+    assert is_served_api_path("/api/v1/providers-evil") is False
     assert is_served_api_path("/api/v1/enrollments") is True
     assert is_served_api_path("/api/v1/enrollments/xyz/claim") is True
     assert is_served_api_path("/api/v1/enrollments-bogus") is False
@@ -657,8 +702,9 @@ def test_unadmitted_api_paths_remain_404_on_platform(
         "/api/other",
         "/api/v1/transactions",
         "/api/v1/recurrences",
-        "/api/v1/providers",
         "/api/v1/runs",
+        "/api/v1/notifications",
+        "/api/v1/triggers",
         "/api/v1/operator/triage",
         "/api/v1/artifacts-evil",
         "/api/v1/documents2",
@@ -980,16 +1026,17 @@ def test_k2_enrollments_family_on_platform(k2_clients, test_user_app, auth_heade
 def test_k2_fail_closed_paths_remain_router_404(
     k2_clients, test_user_app, auth_headers
 ):
-    """Everything OUTSIDE the K2 subset stays fail-closed on the platform
-    surface — authenticated or not: /files and /run (sibling push-provider
-    lanes), the bare providers prefix, and unrelated /api/v1 families."""
+    """Everything OUTSIDE the served providers subset stays fail-closed
+    on the platform surface — authenticated or not: /files (the
+    artifact_write lane, K2 ruling) and unlisted subpaths, plus
+    unrelated /api/v1 families. (The bare providers prefix, /run and
+    the accounts family are served since the operator-console re-home
+    — the Providers page's fetch sites.)"""
     legacy, platform = k2_clients
     blocked = (
         "/api/v1/providers/mg-k2/files",
-        "/api/v1/providers/mg-k2/run",
-        "/api/v1/providers",
-        "/api/v1/providers/mg-k2",
         "/api/v1/providers/mg-k2/push/extra",
+        "/api/v1/providers/mg-k2/accounts/a1/other",
         "/api/v1/facts",
         "/api/v1/transactions",
     )
@@ -1002,7 +1049,6 @@ def test_k2_fail_closed_paths_remain_router_404(
     # provider would actually use), authenticated.
     for path in (
         "/api/v1/providers/mg-k2/files",
-        "/api/v1/providers/mg-k2/run",
         "/api/v1/facts",
     ):
         resp = platform.post(path, json={}, headers=auth_headers,

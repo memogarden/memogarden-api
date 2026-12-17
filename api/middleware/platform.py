@@ -38,12 +38,18 @@ API_VERSION = "0.11"
 # ============================================================================
 
 # Served-reserved first path segments (RFC-019 §11.1): these route to a
-# platform component (present now — /mg /auth — or a later phase — /mcp
-# /operator /apps /docs /events /_assets /-). ".well-known" is the first
-# segment of /.well-known/... paths (RFC 8615), reserved with them.
+# platform component (present now — /mg /auth /operator — or a later
+# phase — /mcp /apps /docs /events /_assets /-). ".well-known" is the
+# first segment of /.well-known/... paths (RFC 8615), reserved with
+# them. "static" is a REGISTRY EXTENSION (operator-console re-home,
+# 2026-12-17): the console page shells (the /operator surface) load the
+# precompiled Tailwind bundle at /static/console.css (base.html) and
+# Flask's static route is the serving mechanism — the first shared-UI
+# asset the platform surface serves (spec §11.1's /_assets role, riding
+# the existing route until a move is wanted).
 RESERVED_TOP_LEVEL = frozenset({
     "mg", "auth", "mcp", "operator", "apps", "docs", "events",
-    "_assets", "-", ".well-known",
+    "_assets", "-", ".well-known", "static",
 })
 
 # Reserved exact paths served by platform plumbing (RFC-019 §11.1; the
@@ -88,19 +94,62 @@ RESERVED_DEFENSIVE = frozenset({"api", "admin", "settings", "account", "help"})
 # prefix defensively; the blueprint module was removed outright in the
 # post-success cleanup commit (nothing under the prefix is routable on
 # either surface).
+#
+# Operator-console extension (client-platform spec §10.6/§13.1 re-home,
+# 2026-12-17): the console's JSON families — every fetch site in
+# console_base.html + the console_*.html templates — ride the BFF
+# cookie lane on the platform surface. Two /api/v1 read+review families
+# (triage incl. provenance/eval; items incl. search — the latter also
+# serves missy's GET /api/v1/items/<uuid> inspector lane by design),
+# the read-only scopes/reconciliation overviews, the calendar Event
+# review blueprint (pending-review + mark-occurred + dismiss), and the
+# ROOT-level identity families on auth_bp (the Key&agents + Scopes
+# pages fetch /agents /api-keys /grants directly — not under /api/v1).
+# The same ruling covers them: session-gated, CSRF on unsafe methods,
+# and the operator cookie resolves sovereign exactly like the JWT.
+# /api/v1/runs and the notification/trigger families stay fail-closed
+# (the console fetches run history via /api/v1/providers/<name>/runs).
 SERVED_API_PREFIXES = (
     "/api/v1/artifacts",
     "/api/v1/documents",
     "/api/v1/chains",
     "/api/v1/enrollments",
+    "/api/v1/triage",
+    "/api/v1/items",
+    "/api/v1/scopes",
+    "/api/v1/calendars",
+    "/api/v1/reconciliation",
+    "/api/v1/events",
+    "/api-keys",
+    "/agents",
+    "/grants",
 )
 
-# Exact-shape served paths (K2, slice spec 2026-12-15): POST
-# /api/v1/providers/<name>/push — the phone's key-gated ingest endpoint
-# (RFC-018 provider keys carrying the provider_push capability). One
-# segment for <name> (same shape Flask routing accepts); /files (the
-# artifact_write lane) and /run deliberately stay fail-closed.
-_SERVED_API_PATH_PATTERN = re.compile(r"^/api/v1/providers/[^/]+/push$")
+# Exact-shape served paths. The mechanism decision-of-record: prefix
+# entries for whole-blueprint families, exact-shape regexes for
+# single-endpoint subsets (K2, slice spec 2026-12-15). Two regexes:
+#
+# 1. POST /api/v1/providers/<name>/push — the phone's key-gated ingest
+#    endpoint (RFC-018 provider keys carrying the provider_push
+#    capability).
+#
+# 2. The providers console family (operator-console extension,
+#    2026-12-17): the Providers page lists providers, reads account/
+#    run state, and fires the manual run/verify actions. Shape-matched
+#    rather than prefix-admitted so /api/v1/providers/<name>/files
+#    (the artifact_write lane, fail-closed by the K2 ruling) STAYS
+#    out; the push shape stays regex 1's business. Method admission
+#    stays Flask-routing-owned (house rule: a wrong method is a 405,
+#    never a router 404) — so the bare shape admits POST (register)
+#    too, exactly like every prefix-admitted family.
+_SERVED_API_PATH_PATTERNS = (
+    re.compile(r"^/api/v1/providers/[^/]+/push$"),
+    re.compile(
+        r"^/api/v1/providers"
+        r"(?:/[^/]+(?:/accounts(?:/[^/]+(?:/(?:verify|run))?)?"
+        r"|/runs|/run|/scope-policy)?)?$"
+    ),
+)
 
 
 def is_served_api_path(path: str) -> bool:
@@ -109,7 +158,7 @@ def is_served_api_path(path: str) -> bool:
     an exact-shape pattern (single-endpoint subsets)."""
     if any(path == p or path.startswith(p + "/") for p in SERVED_API_PREFIXES):
         return True
-    return _SERVED_API_PATH_PATTERN.fullmatch(path) is not None
+    return any(p.fullmatch(path) for p in _SERVED_API_PATH_PATTERNS)
 
 # Platform-path slug block (client-platform spec §4.2): names a hosted
 # app slug must never take, because platform routing owns them.

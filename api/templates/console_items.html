@@ -41,6 +41,10 @@
 const TYPES = ['Email', 'File', 'Note', 'Entry', 'Event'];
 let SCOPE_BY_UUID = {};
 let offset = 0, lastQuery = {q: '', scope: '', type: ''}, reachedEnd = false;
+// The inspector's unique URL: /item/<uuid> on the legacy lane,
+// /operator/item/<uuid> under the platform aliases (bare /item is an
+// unreserved path and 404s on the platform surface by design).
+const ITEM_BASE = window.location.pathname.startsWith('/operator') ? '/operator' : '';
 
 document.addEventListener('console:overview', (evt) => {
     for (const s of (evt.detail.scopes || [])) {
@@ -71,10 +75,10 @@ function renderResults(items, append) {
     const rows = items.map(it => `
         <div class="bg-white dark:bg-gray-900 shadow rounded-lg p-3">
             <div class="flex justify-between items-start gap-2">
-                <a href="/item/${esc(it.uuid)}" target="_blank" rel="noopener" class="text-sm font-medium text-gray-900 dark:text-gray-100 hover:underline break-words">${esc(it.title || it.uuid)}</a>
+                <a href="${ITEM_BASE}/item/${esc(it.uuid)}" target="_blank" rel="noopener" class="text-sm font-medium text-gray-900 dark:text-gray-100 hover:underline break-words">${esc(it.title || it.uuid)}</a>
                 ${typeof it.score === 'number' ? `<span class="text-xs text-indigo-500 flex-shrink-0" title="semantic similarity">✨ ${Math.round(100 * it.score)}%</span>` : ''}
             </div>
-            <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">${esc(it.type)} · ${fmtTime(it.canonical_at)} ${scopeChips(it.scopes) ? '· ' + scopeChips(it.scopes) : ''} · <a href="/item/${esc(it.uuid)}" target="_blank" rel="noopener" class="underline decoration-dotted">${esc(it.uuid.slice(0, 13))}…</a></div>
+            <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">${esc(it.type)} · ${fmtTime(it.canonical_at)} ${scopeChips(it.scopes) ? '· ' + scopeChips(it.scopes) : ''} · <a href="${ITEM_BASE}/item/${esc(it.uuid)}" target="_blank" rel="noopener" class="underline decoration-dotted">${esc(it.uuid.slice(0, 13))}…</a></div>
         </div>`);
     el.innerHTML = append ? el.innerHTML + rows.join('') : (rows.join('') ||
         '<div class="bg-white dark:bg-gray-900 shadow rounded-lg p-6 text-center text-gray-400 dark:text-gray-500 text-sm">Nothing found.</div>');

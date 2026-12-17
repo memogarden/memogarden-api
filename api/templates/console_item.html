@@ -81,7 +81,10 @@ function renderScopes(item) {
 }
 
 function itemLink(uuid2, label, cls) {
-    return `<a href="/item/${esc(uuid2)}" class="${cls || 'text-indigo-600 dark:text-indigo-400 hover:underline'}">${esc(label)}</a>`;
+    // /operator/item/<uuid> under the platform aliases (bare /item is
+    // unreserved and 404s there); /item/<uuid> on the legacy lane.
+    const itemBase = window.location.pathname.startsWith('/operator') ? '/operator' : '';
+    return `<a href="${itemBase}/item/${esc(uuid2)}" class="${cls || 'text-indigo-600 dark:text-indigo-400 hover:underline'}">${esc(label)}</a>`;
 }
 
 function renderBody(d) {
@@ -202,7 +205,8 @@ document.getElementById('makePublicBtn').addEventListener('click', () => {
 (async function init() {
     if (!uuid) {
         document.getElementById('itemBody').innerHTML =
-            '<div class="text-gray-400 dark:text-gray-500">Append a uuid: /item/soil_…</div>';
+            '<div class="text-gray-400 dark:text-gray-500">Append a uuid: ' +
+            (window.location.pathname.startsWith('/operator') ? '/operator' : '') + '/item/soil_…</div>';
         return;
     }
     const body = document.getElementById('itemBody');

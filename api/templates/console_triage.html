@@ -1180,8 +1180,14 @@ function renderDocList(items, append) {
 
 async function openPdf(uuid) {
     try {
+        // Tokenless-safe headers: omit Authorization when no local token
+        // exists so the BFF cookie lane engages (platform /operator).
+        const pdfHeaders = {};
+        if (getAuthToken()) {
+            pdfHeaders['Authorization'] = 'Bearer ' + getAuthToken();
+        }
         const r = await fetch('/api/v1/artifacts/' + encodeURIComponent(uuid) + '/file', {
-            headers: { Authorization: 'Bearer ' + localStorage.access_token },
+            headers: pdfHeaders,
         });
         if (!r.ok) throw new Error('HTTP ' + r.status);
         window.open(URL.createObjectURL(await r.blob()), '_blank', 'noopener');
@@ -1203,8 +1209,12 @@ async function selectDoc(uuid, rowNode) {
     previewAbort = new AbortController();
     pane.innerHTML = '<div class="text-sm text-gray-400">Loading…</div>';
     try {
+        const docHeaders = {};
+        if (getAuthToken()) {
+            docHeaders['Authorization'] = 'Bearer ' + getAuthToken();
+        }
         const r = await fetch('/api/v1/artifacts/' + encodeURIComponent(uuid), {
-            headers: { Authorization: 'Bearer ' + localStorage.access_token },
+            headers: docHeaders,
             signal: previewAbort.signal,
         });
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1261,10 +1271,20 @@ async function reviewDoc(uuid, verdict, btn) {
     btn.disabled = true;
     btn.textContent = verdict === 'ok' ? '…' : '…';
     try {
+        // Tokenless-safe + CSRF: the review POST rides the BFF cookie
+        // lane on the platform surface, so it carries the X-MG-CSRF
+        // double-submit header (harmless extra header on the Bearer lane).
+        const reviewHeaders = { 'content-type': 'application/json' };
+        if (getAuthToken()) {
+            reviewHeaders['Authorization'] = 'Bearer ' + getAuthToken();
+        }
+        const reviewCsrf = getCsrfToken();
+        if (reviewCsrf) {
+            reviewHeaders['X-MG-CSRF'] = reviewCsrf;
+        }
         const r = await fetch('/api/v1/artifacts/' + encodeURIComponent(uuid) + '/review', {
             method: 'POST',
-            headers: { Authorization: 'Bearer ' + localStorage.access_token,
-                       'content-type': 'application/json' },
+            headers: reviewHeaders,
             body: JSON.stringify({ verdict, reason }),
         });
         if (!r.ok) {
