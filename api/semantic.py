@@ -32,6 +32,7 @@ import logging
 from flask import Blueprint, g, jsonify, request
 from pydantic import ValidationError
 
+from api import change_events
 from api.handlers import artifact as artifact_handlers
 from api.handlers import conversation as conversation_handlers
 from api.handlers import core as core_handlers
@@ -147,6 +148,32 @@ HANDLERS = {
 # create time — the single source of what counts as a "known" verb.
 MG_VERB_REGISTRY = frozenset(HANDLERS) | {"get", "query"}
 
+# P6 entity-change SSE: ops that never mutate content. Their only feed
+# movement is the audit trail's own rows (with_audit's Action facts), which
+# must not urgency-tick subscribers — so they take no watermark and emit
+# nothing. Anything NOT listed here is treated as a write (new write verbs
+# emit automatically; the failure mode of a mis-listed write is one missed
+# push, and the subscriber's 60s interval tick converges it). Sources:
+# handlers' docstrings — match.candidates is explicitly read-only ("pure
+# proposal, zero state change"); stmt.completeness audits but only analyzes;
+# explore/track/search/get_/query_/diff_commits/get_artifact_at_commit/
+# get_conversation traverse or fetch. stmt.explain/unexplain/meaning WRITE
+# (Note entities, relation edges, curated meaning) and stay out.
+READ_ONLY_OPS = frozenset({
+    "get",
+    "query",
+    "get_relation",
+    "query_relation",
+    "explore",
+    "track",
+    "search",
+    "get_conversation",
+    "get_artifact_at_commit",
+    "diff_commits",
+    "match.candidates",
+    "stmt.completeness",
+})
+
 
 def _get_handler(op: str, request_json: dict):
     """Get handler function for operation.
@@ -226,7 +253,14 @@ def drain(data: DrainRequest):
     global_uuid?, reason?}]}`` — per-record statuses
     mapped/duplicate/deferred/rejected, in request order.
     """
-    return jsonify(drain_handlers.handle_drain(data)), 200
+    # P6 entity-change SSE: drain WRITES content — bracket it like the
+    # write verbs above so other devices' tabs learn of the ingested
+    # records without waiting for their interval tick.
+    change_watermarks = change_events.read_watermarks()
+    result = drain_handlers.handle_drain(data)
+    if change_watermarks is not None:
+        change_events.publish_changes_since(change_watermarks)
+    return jsonify(result), 200
 
 
 @semantic_bp.route("", methods=["POST"])
@@ -304,6 +338,17 @@ def semantic_api():
         # Validate request against appropriate schema
         validated_request = _validate_request(request.json, op)
 
+        # P6 entity-change SSE: bracket WRITE dispatches with the change
+        # feed's watermark (the same MAX(seq) the delta next_seq reads), so
+        # a successful verb publishes entity_changed / fact_changed
+        # notifications naming what moved. Read verbs are excluded — their
+        # only feed movement is the audit trail's own facts, which must not
+        # urgency-tick every subscriber. Emission is best-effort (never
+        # raises into the response; api/change_events.py).
+        change_watermarks = (
+            None if op in READ_ONLY_OPS else change_events.read_watermarks()
+        )
+
         # Dispatch to handler
         result = handler(validated_request, actor)
 
@@ -318,6 +363,12 @@ def semantic_api():
             maybe_sync(op, request.json, result)
         except Exception:
             logger.exception("artifact span sync failed (spans stay pending)")
+
+        # P6: the verb committed — announce the feed rows it added. Skipped
+        # for read verbs (watermarks never taken) and when the watermark
+        # read failed (None); publish_changes_since never raises.
+        if change_watermarks is not None:
+            change_events.publish_changes_since(change_watermarks)
 
         # Build success response
         response = SemanticResponse(

@@ -464,6 +464,10 @@ class TestEventTypes:
             "scope_modified",
             "relation_created",
             "relation_modified",
+            # P6 entity-change push (tada sync lane, 2026-12-17): change-feed
+            # notifications (tbl/uuid/kind/seq only, no row data).
+            "entity_changed",
+            "fact_changed",
         }
 
         assert EVENT_TYPES == expected_types
@@ -631,11 +635,19 @@ class TestScopeSuppress:
 
     @staticmethod
     def _heard(conn):
-        """The event waiting on `conn`, or None when nothing arrived."""
-        try:
-            return conn.queue.get(timeout=0.2)
-        except Queue.Empty:
-            return None
+        """The next event on `conn` that is not a P6 change-feed
+        notification, or None when nothing else arrived. Since P6
+        (entity-change SSE) every /mg WRITE also emits entity_changed /
+        fact_changed — these tests' setup writes trigger that by design,
+        and their subjects are the events published directly below."""
+        while True:
+            try:
+                event = conn.queue.get(timeout=0.2)
+            except Queue.Empty:
+                return None
+            if event["type"] in ("entity_changed", "fact_changed"):
+                continue
+            return event
 
     def test_scoped_event_reaches_members_and_the_sovereign_only(
             self, client, auth_headers, agent_key, scope_uuid, enforcement):

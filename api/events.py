@@ -42,6 +42,13 @@ EVENT_TYPES = frozenset({
     "scope_modified",     # Scope metadata changed
     "relation_created",    # New relation created
     "relation_modified",   # Relation edited/amended
+    # P6 entity-change push (tada sync lane, 2026-12-17): NOTIFICATIONS,
+    # not a data channel — the payload names what changed (plane/table,
+    # uuid, kind, change-log seq); no row data. The subscriber reacts with
+    # its own scoped delta pull, so scope visibility is never bypassed.
+    # Extending this frozenset is a deliberate, tested change.
+    "entity_changed",      # Core content rows moved (entity | user_relation)
+    "fact_changed",        # Soil content rows moved (item | system_relation)
 })
 
 
@@ -636,4 +643,53 @@ def publish_frame_updated(
         scope_uuid=scope_uuid,
         item_labels=scope_access.live_labels(
             [head_item_uuid] if head_item_uuid else []),
+    )
+
+
+def publish_entity_changes(
+    changes: list[dict],
+    item_labels: dict[str, list] | None = None,
+) -> int:
+    """Publish entity_changed — the P6 change-feed notification.
+
+    One event per write dispatch, aggregating every Core content row the
+    dispatch moved (deduped per uuid by the caller, api/change_events.py).
+    Global event (scope_uuid=None): every connection hears it and reacts
+    with its OWN scoped delta pull; under enforcement the §4.9(5) suppress
+    still drops connections that may not read the changed items — the
+    event names a uuid that exists, which is itself information.
+
+    Args:
+        changes: [{tbl, uuid, kind, seq}] — change-feed rows, uuid-deduped.
+        item_labels: the changed items' scope labels (see publish_event).
+
+    Returns:
+        Number of connections event was published to
+    """
+    return publish_event(
+        "entity_changed",
+        {"changes": changes},
+        scope_uuid=None,
+        item_labels=item_labels,
+    )
+
+
+def publish_fact_changes(
+    changes: list[dict],
+    item_labels: dict[str, list] | None = None,
+) -> int:
+    """Publish fact_changed — the Soil-plane twin of publish_entity_changes.
+
+    Args:
+        changes: [{tbl, uuid, kind, seq}] — soil change-feed rows, deduped.
+        item_labels: the changed facts' scope labels (see publish_event).
+
+    Returns:
+        Number of connections event was published to
+    """
+    return publish_event(
+        "fact_changed",
+        {"changes": changes},
+        scope_uuid=None,
+        item_labels=item_labels,
     )
