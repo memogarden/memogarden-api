@@ -329,6 +329,10 @@ def serve_app(slug: str, filename: str = "index.html"):
       by construction (safe_join rejects '..'/absolute components → NotFound)
     - sw.js gets Service-Worker-Allowed: /apps/<slug>/ (path-scoped workers)
     - *.html and sw.js get Cache-Control: no-cache; everything else default
+    - PLATFORM surface only — SPA fallback for cold navigation-shaped deep
+      links: a static miss whose final segment has no extension serves
+      index.html with 200; dotted (asset) misses keep real 404s. The
+      legacy lane keeps its pre-fallback 404s.
     """
     # Both /apps/<slug> and /apps/<slug>/ share this endpoint; redirect the
     # bare form to the canonical trailing-slash prefix.
@@ -342,7 +346,31 @@ def serve_app(slug: str, filename: str = "index.html"):
     try:
         response = send_from_directory(app.webapp_dir, filename)
     except NotFound:
-        return _not_found(f"no such file '{filename}' in app '{slug}'")
+        # SPA fallback (client-platform spec amendment 2026-12-17, missy
+        # impl lane): cold navigation-shaped deep links (/apps/<slug>/
+        # log/<uuid> — no dot in the final segment) serve the app shell
+        # with 200 instead of a 404 that only a service-worker install
+        # could recover. Dotted paths are assets — they keep REAL 404s.
+        # Semantics of record: memogarden-missy
+        # packages/server/src/serve.ts (static miss → extname check →
+        # index.html). PLATFORM SURFACE ONLY: the legacy listener keeps
+        # its pre-fallback 404s byte-identically.
+        from .middleware.platform import is_platform_request
+
+        if not is_platform_request():
+            return _not_found(f"no such file '{filename}' in app '{slug}'")
+        last_segment = filename.rsplit("/", 1)[-1]
+        if "." in last_segment:
+            return _not_found(f"no such file '{filename}' in app '{slug}'")
+        try:
+            response = send_from_directory(app.webapp_dir, "index.html")
+        except NotFound:
+            return _not_found(
+                f"no such file '{filename}' in app '{slug}' "
+                "(and the app ships no index.html)"
+            )
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
     if filename.endswith("sw.js"):
         response.headers["Service-Worker-Allowed"] = f"/apps/{slug}/"

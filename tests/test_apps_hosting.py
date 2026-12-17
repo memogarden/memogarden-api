@@ -284,3 +284,70 @@ def test_serve_sw_header(apps_registry, apps_client):
     assert resp.status_code == 200
     assert resp.headers["Service-Worker-Allowed"] == "/apps/hello/"
     assert "no-cache" in resp.headers.get("Cache-Control", "")
+
+
+# ---------------------------------------------------------------------------
+# SPA fallback for cold navigation-shaped deep links (spec amendment
+# 2026-12-17, missy impl lane): on the PLATFORM surface a static miss
+# whose final segment carries no extension serves the app shell
+# (index.html, 200); dotted (asset) misses keep real 404s. Legacy lane
+# keeps its pre-fallback 404s. Semantics of record: memogarden-missy
+# packages/server/src/serve.ts.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def platform_apps_client(flask_app):
+    """apps_client with the platform surface forced on (config override)."""
+    if "apps" not in flask_app.blueprints:
+        flask_app.register_blueprint(apps_bp)
+    flask_app.config["PLATFORM_SURFACE"] = True
+    return flask_app.test_client()
+
+
+def test_spa_fallback_serves_shell_on_platform(
+    apps_registry, platform_apps_client
+):
+    _make_app_dir(apps_registry, slug="hello")
+    resp = platform_apps_client.get("/apps/hello/log/some-message-uuid")
+    assert resp.status_code == 200
+    assert "text/html" in resp.content_type
+    assert b"Hello MemoGarden" in resp.data
+    assert "no-cache" in resp.headers.get("Cache-Control", "")
+
+
+def test_spa_fallback_multi_segment_deep_link(apps_registry, platform_apps_client):
+    _make_app_dir(apps_registry, slug="hello")
+    resp = platform_apps_client.get("/apps/hello/a/b/c")
+    assert resp.status_code == 200
+    assert b"Hello MemoGarden" in resp.data
+
+
+def test_spa_dotted_missing_asset_stays_404(apps_registry, platform_apps_client):
+    _make_app_dir(apps_registry, slug="hello")
+    resp = platform_apps_client.get("/apps/hello/js/missing-bundle.js")
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "NotFound"
+
+
+def test_spa_fallback_absent_on_legacy(apps_registry, apps_client):
+    """Legacy lane keeps its pre-fallback behavior: the same extension-
+    less miss 404s off the platform surface (byte-identical lane)."""
+    _make_app_dir(apps_registry, slug="hello")
+    resp = apps_client.get("/apps/hello/log/some-message-uuid")
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "NotFound"
+
+
+def test_spa_dotted_miss_404_on_legacy_too(apps_registry, apps_client):
+    _make_app_dir(apps_registry, slug="hello")
+    resp = apps_client.get("/apps/hello/js/missing-bundle.js")
+    assert resp.status_code == 404
+
+
+def test_spa_fallback_no_shell_shipped_404(apps_registry, platform_apps_client):
+    """An app whose dist lacks index.html cannot fallback — real 404."""
+    _make_app_dir(apps_registry, slug="bare", dist_files=("only.js",))
+    resp = platform_apps_client.get("/apps/bare/log/deep-link")
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["type"] == "NotFound"
