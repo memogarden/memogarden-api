@@ -180,6 +180,16 @@ def test_defensive_reserved(platform_client):
         assert resp.get_json()["error"]["message"] == "unreserved top-level path"
 
 
+def test_slashed_unreserved_path_keeps_router_404(platform_client):
+    """The slash normalizer (operator-entry fix 2026-12-17) strips only
+    PRODUCTIVE slashes: a slashed UNRESERVED path (/random/) does not
+    redirect into its own 404 — the strip requires the stripped path to
+    route, so the immediate router shape is unchanged."""
+    resp = platform_client.get("/random/")
+    assert resp.status_code == 404
+    assert resp.get_json()["error"]["message"] == "unreserved top-level path"
+
+
 # ============================================================================
 # Legacy-lane invariance (spec §11 scoping decision)
 # ============================================================================
@@ -216,6 +226,14 @@ def test_legacy_lane_unaffected(client, auth_headers):
     assert resp.status_code == 302
     assert "console/triage" in resp.headers["Location"]
     assert client.get("/console/triage").status_code == 200
+
+    # Pre-existing slash shape untouched (pinned with the operator-entry
+    # fix): /console/ (trailing slash) keeps its pre-existing 404 — the
+    # rule is registered slashless and the legacy lane has no slash
+    # handling of its own.
+    resp = client.get("/console/")
+    assert resp.status_code == 404
+    assert "unreserved top-level path" not in resp.get_data(as_text=True)
 
 
 # ============================================================================
@@ -1150,6 +1168,27 @@ def test_launcher_unauth(platform_client, hosted_apps):
     assert 'href="/apps/readly/">' in body and "Readly" in body
     assert 'href="/apps/artilab/">' in body and "Artilab" in body
     assert "Signed in as" not in body
+
+
+def test_launcher_links_operator_console(platform_client, hosted_apps):
+    """The launcher's Platform section links the Operator console at
+    /operator (operator-entry fix 2026-12-17) — the discoverable entry
+    point. /operator is a RESERVED platform path, not an /apps slug:
+    listed under "Platform" with that note, above the hosted-apps
+    listing; and the link's target lands on the console default."""
+    resp = platform_client.get("/")
+    assert resp.status_code == 200
+    body = resp.get_data(as_text=True)
+    assert '<a href="/operator">Operator console</a>' in body
+    assert "reserved platform path, not an /apps slug" in body
+    assert "<h2>Platform</h2>" in body
+    assert "<h2>Apps</h2>" in body
+    assert body.index("<h2>Platform</h2>") < body.index("<h2>Apps</h2>")
+
+    # The linked entry resolves end-to-end (bare form → console default).
+    resp = platform_client.get("/operator")
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator/triage"
 
 
 def test_launcher_signed_in(platform_client, hosted_apps, test_user_app):
