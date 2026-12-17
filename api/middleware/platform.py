@@ -25,6 +25,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from flask import Blueprint, Response, current_app, g, jsonify, redirect, request
+from werkzeug.exceptions import HTTPException, MethodNotAllowed, NotFound
+from werkzeug.routing import RequestRedirect
 
 from utils import uid
 
@@ -250,6 +252,33 @@ def hostname_allowed(hostname: str) -> bool:
     return hostname in {h.lower() for h in settings.platform_hostnames}
 
 
+def _path_routes(path: str) -> bool:
+    """True when Flask routing serves (or redirects to a served shape
+    for) ``path`` — the productivity check behind the trailing-slash
+    normalizer (operator-entry fix 2026-12-17). Matched against the
+    full app url_map (both lanes' rules are registered app-wide; the
+    surface guards decide who serves them).
+
+    Counted as routable: a direct match, a MethodNotAllowed (the path
+    SHAPE is served — method admission stays Flask-routing-owned, house
+    rule "a wrong method is a 405, never a router 404"), and a
+    RequestRedirect (Werkzeug's own slash normalization for slashful
+    rules — e.g. the /api-keys consolidation rule). NotFound → False.
+    """
+    adapter = current_app.url_map.bind("localhost")
+    try:
+        adapter.match(path)
+    except MethodNotAllowed:
+        return True
+    except RequestRedirect:
+        return True
+    except NotFound:
+        return False
+    except HTTPException:  # noqa: BLE001 — any other routing-level error: not routable
+        return False
+    return True
+
+
 # ============================================================================
 # Middleware
 # ============================================================================
@@ -262,7 +291,10 @@ def register_platform_middleware(app) -> None:
     None immediately so legacy behavior is untouched):
       1. Host allowlist (§11.3) — fail closed with 403 InvalidHost.
       2. Legacy redirect (RFC-019 §11.1) — /console/* 302s to /operator/*.
-      3. Reserved-path router (RFC-019 §11.1) — served-reserved (plus
+      3. Trailing-slash normalization (operator-entry fix 2026-12-17) —
+         a slashed form of a slashless reserved rule (/operator/,
+         /operator/triage/) 302s to its slashless canonical form.
+      4. Reserved-path router (RFC-019 §11.1) — served-reserved (plus
          SERVED_API_PREFIXES) passes through to Flask routing; everything
          else (including the remaining defensively-reserved names, which
          are unserved) 404s.
@@ -300,7 +332,36 @@ def register_platform_middleware(app) -> None:
                 target = f"{target}?{request.query_string.decode('utf-8', 'replace')}"
             return redirect(target, code=302)
 
-        # 3. Reserved-path router (RFC-019 §11.1): served-reserved
+        # 3. Trailing-slash normalization (operator-entry fix
+        #    2026-12-17): the console page rules are registered
+        #    slashless, so a slashed form (/operator/, /operator/
+        #    triage/) fell through this guard (its first segment is
+        #    served-reserved → pass) into a Werkzeug HTML 404. When the
+        #    STRIPPED path routes and the slashed form itself does not,
+        #    302 to the canonical slashless form (query preserved).
+        #    Slash-served shapes are never stripped — the /operator/
+        #    agents/ consolidation alias and the /apps/<slug>/ hosting
+        #    rules register slashful, so both forms route and the check
+        #    passes them to Flask untouched (no redirect loop). Paths
+        #    whose stripped form doesn't route either (e.g.
+        #    /nonsense/) skip the strip and keep their immediate
+        #    router 404 in step 4. Known edge: /operator/item/ (the
+        #    query-string inspector form with NO uuid) strips to
+        #    /operator/item, whose handler redirects back to
+        #    /operator/item/ — a browser redirect-guard loop for a
+        #    malformed deep link only (every real inspector link
+        #    carries a uuid); pre-fix it was a bare 404.
+        if path != "/" and path.endswith("/"):
+            stripped = path.rstrip("/") or "/"
+            if _path_routes(stripped) and not _path_routes(path):
+                target = stripped
+                if request.query_string:
+                    target = (
+                        f"{target}?{request.query_string.decode('utf-8', 'replace')}"
+                    )
+                return redirect(target, code=302)
+
+        # 4. Reserved-path router (RFC-019 §11.1): served-reserved
         #    segments / exact paths (and the narrow served /api/v1
         #    subsets — is_served_api_path: prefix families + the
         #    exact-shape push pattern) pass through to Flask routing;
@@ -392,6 +453,12 @@ def platform_home_response() -> Response:
     (apps.list_installed_apps — apps_dir scan, one bad install skipped),
     so the launcher can never link an app the hosting doesn't serve.
 
+    Above the apps, a "Platform" section lists the operator-facing
+    platform services: the Operator console at /operator (operator-entry
+    fix 2026-12-17 — the discoverable entry point). /operator is a
+    RESERVED platform path (RFC-019 §11.1), not an /apps slug — it lives
+    in this section rather than the hosted-apps listing.
+
     Auth shape: a valid mg_app_session cookie shows a signed-in
     indicator (username from the claims); absent/invalid/expired shows a
     "Sign in" link to /auth/login (the IdP-mode entry; the password lane
@@ -425,6 +492,13 @@ def platform_home_response() -> Response:
     if not app_items:
         app_items = '<li class="empty">No apps installed</li>'
 
+    # The Operator console (operator-entry fix 2026-12-17): static
+    # strings — no user-controlled interpolation, nothing to escape.
+    platform_items = (
+        '<li><a href="/operator">Operator console</a>'
+        ' <span class="note">reserved platform path, not an /apps slug</span></li>'
+    )
+
     if signed_in_username:
         auth_html = (
             f'<p class="auth">Signed in as <strong>'
@@ -444,14 +518,21 @@ def platform_home_response() -> Response:
             "<style>\n"
             "body{font-family:system-ui,sans-serif;max-width:40rem;"
             "margin:4rem auto;padding:0 1rem;color:#1a1a1a}\n"
-            "h1{font-size:1.6rem}ul{list-style:none;padding:0}\n"
+            "h1{font-size:1.6rem}h2{font-size:1.15rem;margin-bottom:.3rem}\n"
+            "ul{list-style:none;padding:0}\n"
             "li{margin:.4rem 0}li a{font-size:1.1rem;text-decoration:none}\n"
             "li a:hover{text-decoration:underline}li.empty{color:#666}\n"
+            "li .note{color:#666;font-size:.85rem}\n"
             "</style>\n"
             "</head>\n"
             "<body>\n"
             "<h1>MemoGarden</h1>\n"
             f"{auth_html}\n"
+            "<h2>Platform</h2>\n"
+            "<ul>\n"
+            f"{platform_items}\n"
+            "</ul>\n"
+            "<h2>Apps</h2>\n"
             "<ul>\n"
             f"{app_items}\n"
             "</ul>\n"

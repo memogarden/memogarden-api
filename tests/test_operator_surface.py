@@ -123,6 +123,83 @@ def test_operator_default_and_legacy_forms(console_clients):
     assert resp.headers["Location"] == "/operator/item/soil_abc"
 
 
+def test_operator_slashed_entry_forms(console_clients):
+    """Trailing-slash tolerance on the platform surface (operator-entry
+    fix 2026-12-17): the guard's slash normalizer 302s the slashed entry
+    form to its slashless rule (/operator/ → /operator), which lands on
+    triage exactly like the bare form; slashed page rules get the same
+    single strip hop, query strings survive it. Slash-served shapes are
+    never stripped: /operator/agents/ keeps its slash (the slashful rule
+    IS the served shape — a blind strip would 302-loop against
+    Werkzeug's bare→slashed redirect)."""
+    _, platform = console_clients
+
+    # The entry form: strip hop, then the console's own default
+    # redirect — the same landing as bare /operator.
+    resp = platform.get("/operator/", base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator"
+    resp = platform.get(resp.headers["Location"], base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator/triage"
+    assert platform.get(
+        "/operator/triage", base_url=_PLATFORM_URL
+    ).status_code == 200
+
+    # Slashed page rules: one strip hop onto the served rule.
+    for slashed, bare in (
+        ("/operator/triage/", "/operator/triage"),
+        ("/operator/items/", "/operator/items"),
+        ("/operator/identity/", "/operator/identity"),
+    ):
+        resp = platform.get(slashed, base_url=_PLATFORM_URL)
+        assert resp.status_code == 302, slashed
+        assert resp.headers["Location"] == bare, slashed
+        assert platform.get(
+            bare, base_url=_PLATFORM_URL
+        ).status_code == 200, bare
+
+    # The query string survives the strip hop.
+    resp = platform.get(
+        "/operator/reconciliation/", base_url=_PLATFORM_URL,
+        query_string={"artifact": "core_art1"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == (
+        "/operator/reconciliation?artifact=core_art1"
+    )
+
+    # A slash-served alias is NOT stripped: /operator/agents/ routes to
+    # its consolidation redirect untouched (no normalizer hop in front).
+    resp = platform.get("/operator/agents/", base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator/identity"
+
+
+def test_console_slashed_chain_lands_on_triage(console_clients):
+    """The /console/ chain end-to-end: /console/ → the guard's RFC-019
+    migration rewrite (302 /operator/) → the slash normalizer (302
+    /operator) → the console default (302 /operator/triage). Before the
+    entry fix the second hop landed on a Werkzeug HTML 404."""
+    _, platform = console_clients
+
+    resp = platform.get("/console/", base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator/"
+
+    resp = platform.get(resp.headers["Location"], base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator"
+
+    resp = platform.get(resp.headers["Location"], base_url=_PLATFORM_URL)
+    assert resp.status_code == 302
+    assert resp.headers["Location"] == "/operator/triage"
+
+    assert platform.get(
+        "/operator/triage", base_url=_PLATFORM_URL
+    ).status_code == 200
+
+
 def test_operator_consolidation_redirects(console_clients):
     """The consolidation redirects exist under /operator: /operator/
     (api-keys|api-keys/new|agents/) → /operator/identity."""
@@ -191,7 +268,9 @@ def test_operator_aliases_absent_on_legacy(console_clients):
     there is an ordinary unknown path (Flask 404, NOT the platform
     router's JSON shape)."""
     legacy, _ = console_clients
-    for path in ("/operator", "/operator/triage", "/operator/items"):
+    for path in (
+        "/operator", "/operator/", "/operator/triage", "/operator/items",
+    ):
         resp = legacy.get(path, base_url=_LEGACY_URL)
         assert resp.status_code == 404, path
         assert "unreserved top-level path" not in resp.get_data(as_text=True)
