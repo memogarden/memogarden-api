@@ -859,20 +859,28 @@ def _authorize_drain_caller(core, app_id: str) -> tuple[str, str | None]:
 
 def _resolve_relation_target(core, app_id: str, target: str, overlay: dict):
     """Resolve one relation target. Returns (global_uuid, None) on
-    success or (None, reason) when the record must defer/reject.
+    success or (None, (status, reason)) when the record must defer/reject
+    (the fact lane's verdict shape — the caller surfaces it verbatim).
 
     - ``core_``-prefixed targets are global already — existence-checked,
       passed through (the SDK rewrote refs via its remap, spec §7.3).
     - Internal uuids resolve against the in-batch overlay first (the
       SDK's dependency order keeps referenced-before-referencing within
       one batch common), then the persisted mapping (cross-batch deferred
-      retries land here).
+      retries land here) — the live row first, then a superseded-row
+      fallback: a relation into a retired item is legitimate provenance
+      (follow-on creates are drafted off retired frames), and the
+      fallback resolves it to the superseded row's uuid. The fallback's
+      ambiguity (two retired twins on one ref) is a terminal rejected —
+      a defer there would retry forever — while a clean miss stays a
+      deferred (a genuinely not-yet-drained target is cross-batch
+      ordering, not an error).
     """
     if uid.has_core_prefix(target):
         try:
             core.entity.get_by_id(target)
         except ResourceNotFound:
-            return None, f"unknown global relation target: {target}"
+            return None, ("rejected", f"unknown global relation target: {target}")
         return target, None
 
     mapped = overlay.get(target)
@@ -885,8 +893,22 @@ def _resolve_relation_target(core, app_id: str, target: str, overlay: dict):
         existing = core.entity.find_by_ref(app_id, target)
         if existing is not None:
             mapped = uid.add_core_prefix(existing["uuid"])
+        else:
+            # Retired-target fallback (2026-12-24 drain-loop incident):
+            # the live lookup misses forever on a target retired before
+            # its referencing record drained — a defer would retry
+            # forever. A live row always wins over its own superseded
+            # twin, so this only fires on genuinely retired targets.
+            try:
+                retired = core.entity.find_by_ref(
+                    app_id, target, include_superseded=True
+                )
+            except ValueError:
+                return None, ("rejected", f"ambiguous relation target: {target}")
+            if retired is not None:
+                mapped = uid.add_core_prefix(retired["uuid"])
     if mapped is None:
-        return None, f"relation target not yet drained: {target}"
+        return None, ("deferred", f"relation target not yet drained: {target}")
     return mapped, None
 
 
@@ -898,16 +920,14 @@ def _resolve_relations(core, app_id: str, payload: dict, overlay: dict):
     resolved: list[dict] = []
     for rel in relations:
         target = rel["target"]
-        global_uuid, reason = _resolve_relation_target(
+        global_uuid, failure = _resolve_relation_target(
             core, app_id, target, overlay
         )
         if global_uuid is None:
-            # Unresolvable target: an unknown global uuid is a rejected,
-            # a not-yet-drained internal uuid is a deferred (spec §7.3).
-            status = (
-                "rejected" if uid.has_core_prefix(target) else "deferred"
-            )
-            return None, (status, reason)
+            # The resolver owns the verdict: an unknown global uuid is a
+            # rejected, a not-yet-drained internal uuid a deferred, an
+            # ambiguous retired-target fallback a rejected (spec §7.3).
+            return None, failure
         if global_uuid != target:
             resolved.append({**rel, "target": global_uuid})
         else:
