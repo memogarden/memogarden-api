@@ -502,6 +502,211 @@ class TestDrainRelations:
         assert _entity_by_ref(APP, "u-dep") is None
 
 
+class TestDrainRelationRetiredTargets:
+    """The 2026-12-24 drain-loop incident: a follow-on create drafted
+    off an item retired before the child's create drained — the
+    live-only ref lookup missed forever, so the record re-flushed as
+    deferred every tick and never reached the dead-letter chip. The
+    entity lane resolves retired targets through a superseded-row
+    fallback (the fact lane's terminal-vs-deferred posture)."""
+
+    def test_retired_target_resolves_via_superseded_row(
+        self, client, app_key
+    ):
+        """Pin 1 (the regression): a ``follows_from`` into a superseded
+        entity (refs stamp intact) maps, and the stored relation points
+        at the retired row's prefixed uuid."""
+        parent = _status_map(
+            _drain(client, app_key, _batch([_create("u-parent", type="Task")]))
+        )
+        assert parent["u-parent"]["status"] == "mapped"
+        parent_global = parent["u-parent"]["global_uuid"]
+        retired = _drain(
+            client, app_key, _batch([_retire("u-parent", rtype="Task")])
+        )
+        assert retired.get_json()["results"][0]["status"] == "mapped"
+        assert _entity_row(parent_global)["superseded_by"] is not None
+
+        child = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _create(
+                            "u-child",
+                            payload={
+                                "label": "follow-on",
+                                "relations": [
+                                    {
+                                        "relation_type": "follows_from",
+                                        "target": "u-parent",
+                                    }
+                                ],
+                            },
+                        )
+                    ],
+                    batch_id="b2",
+                ),
+            )
+        )
+        assert child["u-child"]["status"] == "mapped"
+        data = json.loads(_entity_by_ref(APP, "u-child")["data"])
+        assert data["relations"][0]["target"] == parent_global
+
+    def test_live_row_wins_over_superseded_twin(
+        self, client, app_key, auth_headers
+    ):
+        """Pin 2: a live row and its retired twin share one ref — the
+        live lookup resolves first and wins outright, no ambiguity error
+        (a live row always beats its own superseded twin)."""
+        superseded = _seed_entity(
+            client, auth_headers, "Task", "native-twin-a",
+            **{"refs": {APP: "u-shared"}},
+        )
+        first = _drain(
+            client, app_key, _batch([_retire("u-shared", rtype="Task")])
+        )
+        assert first.get_json()["results"][0]["status"] == "mapped"
+        live = _seed_entity(
+            client, auth_headers, "Task", "native-twin-b",
+            **{"refs": {APP: "u-shared"}},
+        )
+
+        statuses = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _create(
+                            "u-child",
+                            payload={
+                                "relations": [
+                                    {
+                                        "relation_type": "follows_from",
+                                        "target": "u-shared",
+                                    }
+                                ],
+                            },
+                        )
+                    ],
+                    batch_id="b2",
+                ),
+            )
+        )
+        assert statuses["u-child"]["status"] == "mapped"
+        data = json.loads(_entity_by_ref(APP, "u-child")["data"])
+        assert data["relations"][0]["target"] == live
+        assert data["relations"][0]["target"] != superseded
+
+    def test_ambiguous_superseded_rows_reject(
+        self, client, app_key, auth_headers
+    ):
+        """Pin 3: two retired twins on one ref, nothing live — the
+        fallback's ambiguity contract fires as a terminal rejected
+        (dead-letter grammar), never a speculative mint and never a
+        forever-defer."""
+        for native in ("native-amb-a", "native-amb-b"):
+            _seed_entity(
+                client, auth_headers, "Task", native,
+                **{"refs": {APP: "u-ambiguous"}},
+            )
+            retired = _drain(
+                client,
+                app_key,
+                _batch([_retire("u-ambiguous", rtype="Task")]),
+            )
+            assert retired.get_json()["results"][0]["status"] == "mapped"
+
+        statuses = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _create(
+                            "u-child",
+                            payload={
+                                "relations": [
+                                    {
+                                        "relation_type": "follows_from",
+                                        "target": "u-ambiguous",
+                                    }
+                                ],
+                            },
+                        )
+                    ],
+                    batch_id="b2",
+                ),
+            )
+        )
+        assert statuses["u-child"]["status"] == "rejected"
+        assert "ambiguous relation target" in statuses["u-child"]["reason"]
+        # a rejected applies nothing
+        assert _entity_by_ref(APP, "u-child") is None
+
+    def test_unknown_target_still_defers(self, client, app_key):
+        """Pin 4: a target with neither a live nor a superseded row
+        keeps the deferral contract — an offline create ordering ahead
+        of its target defers, then resolves once the target drains."""
+        statuses = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _create(
+                            "u-child",
+                            payload={
+                                "label": "ahead-of-target",
+                                "relations": [
+                                    {
+                                        "relation_type": "follows_from",
+                                        "target": "u-never",
+                                    }
+                                ],
+                            },
+                        )
+                    ]
+                ),
+            )
+        )
+        assert statuses["u-child"]["status"] == "deferred"
+        assert "not yet drained" in statuses["u-child"]["reason"]
+        assert _entity_by_ref(APP, "u-child") is None
+
+        _drain(
+            client,
+            app_key,
+            _batch([_create("u-never")], batch_id="b2"),
+        )
+        retry = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _create(
+                            "u-child",
+                            payload={
+                                "label": "ahead-of-target",
+                                "relations": [
+                                    {
+                                        "relation_type": "follows_from",
+                                        "target": "u-never",
+                                    }
+                                ],
+                            },
+                        )
+                    ],
+                    batch_id="b3",
+                ),
+            )
+        )
+        assert retry["u-child"]["status"] == "mapped"
+
+
 # ============================================================================
 # 5. Per-record validation
 # ============================================================================
