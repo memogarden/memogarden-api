@@ -21,7 +21,9 @@ force) lets tests and the deploy override detection.
 """
 
 import re
+import time
 from pathlib import Path
+from socket import create_connection
 from urllib.parse import urlparse
 
 from flask import Blueprint, Response, current_app, g, jsonify, redirect, request
@@ -30,7 +32,7 @@ from werkzeug.routing import RequestRedirect
 
 from utils import uid
 
-from ..config import settings
+from ..config import get_configured_binds, settings
 
 # PRD v0.11 (spec §8.2: api_version in the instance advertisement)
 API_VERSION = "0.11"
@@ -544,6 +546,108 @@ def platform_home_response() -> Response:
 
 
 # ============================================================================
+# Health posture (RFC-007 §3.2 + amendment A8, offline-first Phase-1)
+# ============================================================================
+
+# R2 connectivity-mode axis: the instance is online (enhancement) or
+# offline (the default stance, fully functional) based on internet
+# reachability; degraded is reserved for local data-health impairment
+# (see _impairment_active). Probed via plain TCP connects — no DNS, no
+# HTTP, no payload: an unreachable internet must cost the probe nothing
+# but the connect timeout.
+_PROBE_TARGETS = (("1.1.1.1", 443), ("9.9.9.9", 443))
+_PROBE_TIMEOUT_S = 2.0
+_PROBE_CACHE_TTL_S = 60.0
+
+# Module-level {ts, online} cache: single gthread worker ⇒ per-process
+# global is correct (gunicorn.conf.py workers = 1). ts 0.0 = never probed.
+_PROBE_CACHE = {"ts": 0.0, "online": False}
+
+
+def reset_probe_cache():
+    """Drop the cached probe result (next /-/health re-probes)."""
+    _PROBE_CACHE["ts"] = 0.0
+    _PROBE_CACHE["online"] = False
+
+
+def internet_online() -> bool:
+    """One uncached internet-reachability probe.
+
+    TCP connect to 1.1.1.1:443; on failure retry 9.9.9.9:443; 2 s
+    timeout per attempt. NEVER raises: a connect failure (or anything
+    unexpected) is simply offline — R2's default stance, not an error.
+
+    create_connection is imported at module level precisely so tests
+    can stub the connect seam (tests/conftest.py hermetic_health_probe)
+    without patching the global socket module.
+    """
+    try:
+        for host, port in _PROBE_TARGETS:
+            try:
+                conn = create_connection((host, port), timeout=_PROBE_TIMEOUT_S)
+            except OSError:
+                continue
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _cached_online() -> bool:
+    """internet_online() behind the 60 s TTL cache (never raises)."""
+    now = time.time()
+    if now - _PROBE_CACHE["ts"] < _PROBE_CACHE_TTL_S:
+        return _PROBE_CACHE["online"]
+    try:
+        online = internet_online()
+    except Exception:
+        online = False
+    _PROBE_CACHE["ts"] = now
+    _PROBE_CACHE["online"] = online
+    return online
+
+
+def _impairment_active() -> bool:
+    """True when the server's data-health impairment flag is active —
+    the runtime state that puts the api in safe/consistency mode
+    (system SystemStatus non-normal: inconsistent / read_only /
+    safe_mode), which R2 maps to "degraded" (local server impaired,
+    temporary operation only).
+
+    FINDING (Phase-1 spec asked this be verified, not invented): there
+    is NO in-process accessor for that flag. init_system() computes the
+    status at startup and api/main.py::initialize_database logs it and
+    DISCARDS the value; the /status route recomputes it per request
+    with schema/migration side effects — not callable from a cheap,
+    side-effect-free health handler — and hardcodes "normal" under
+    TESTING. Until a startup status holder lands (W4 follow-up), this
+    returns False and /-/health can never truthfully report "degraded";
+    the arm below stays so the R2 vocabulary is already wired. Tests
+    exercise the arm by monkeypatching THIS seam — not by fabricating
+    state elsewhere.
+    """
+    return False
+
+
+def _connectivity_mode() -> str:
+    """The R2 mode for the advertisement: "degraded" outranks the
+    connectivity axis; otherwise the cached probe decides
+    "online" / "offline". Never raises — a probe failure degrades to
+    "offline" (the default stance) and never touches the rest of the
+    response."""
+    if _impairment_active():
+        return "degraded"
+    try:
+        return "online" if _cached_online() else "offline"
+    except Exception:
+        return "offline"
+
+
+# ============================================================================
 # Platform Blueprint
 # ============================================================================
 
@@ -570,10 +674,21 @@ def instance_health():
     write lane activates ONLY when advertised; un-flipped payloads are
     byte-identical to the pre-C4 shape.
 
+    Offline-first Phase-1 posture fields (RFC-007 §3.2 + amendment A8;
+    R2 vocabulary):
+    - ``binds``: the configured "host:port" binds, parsed exactly like
+      gunicorn.conf.py (see api.config.get_configured_binds).
+    - ``mode``: "online" | "offline" | "degraded". Degraded = the
+      data-health impairment flag is active (_impairment_active — no
+      live accessor yet, so unreachable today); otherwise the cached
+      internet probe decides online/offline (60 s TTL, never raises,
+      never affects the rest of the response).
+
     Returns exactly:
         {"status": "ok", "instance_id": "<uuid>",
          "identity_mode": "none" | "accounts.memogarden.net",
-         "api_version": "0.11", "instance_name": "..."}
+         "api_version": "0.11", "instance_name": "...",
+         "binds": ["host:port", …], "mode": "online"|"offline"|"degraded"}
         [+ "apps": {"<slug>": {"write_lane": true}}, …]   # flipped apps only
     """
     flipped_apps = {
@@ -587,6 +702,8 @@ def instance_health():
         "identity_mode": settings.identity_mode,
         "api_version": API_VERSION,
         "instance_name": settings.instance_name,
+        "binds": get_configured_binds(),
+        "mode": _connectivity_mode(),
     }
     if flipped_apps:
         payload["apps"] = flipped_apps

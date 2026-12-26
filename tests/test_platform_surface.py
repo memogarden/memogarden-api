@@ -87,6 +87,7 @@ def test_health_advertisement(platform_client, client, monkeypatch):
         body = resp.get_json()
         assert set(body.keys()) == {
             "status", "instance_id", "identity_mode", "api_version", "instance_name",
+            "binds", "mode",
         }
         assert body["status"] == "ok"
         assert isinstance(body["instance_id"], str) and len(body["instance_id"]) > 0

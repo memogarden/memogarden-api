@@ -154,6 +154,46 @@ def reset_matchers_tx_index():
 
 
 # ============================================================================
+# Health probe hermeticity (/-/health posture fields)
+# ============================================================================
+
+class _FakeProbeConn:
+    """Stand-in for the socket returned by the health probe's
+    TCP connect (needs only .close())."""
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def hermetic_health_probe(monkeypatch):
+    """Keep GET /-/health hermetic and fast: stub the probe's TCP
+    CONNECT SEAM (api/middleware/platform.create_connection — imported
+    at module level for exactly this) to an instantly-successful fake,
+    and reset the module-level probe cache around EVERY test.
+
+    Stubbing at the connect seam — not at internet_online/_cached_online
+    — leaves the probe, cache, and mode logic REAL in every test; the
+    posture-specific cases (test_platform_health_posture.py) install
+    their own connect/probe fakes in-body, and an in-test
+    monkeypatch.setattr on the same target wins over this default.
+    Without this fixture every health-touching test would perform a
+    real TCP probe (up to 2 x 2 s when offline) and the advertised
+    mode would depend on the machine's connectivity.
+    """
+    from api.middleware import platform as platform_module
+
+    platform_module.reset_probe_cache()
+    monkeypatch.setattr(
+        platform_module,
+        "create_connection",
+        lambda address, timeout=None: _FakeProbeConn(),
+    )
+    yield
+    platform_module.reset_probe_cache()
+
+
+# ============================================================================
 # SQLite Extension Functions
 # ============================================================================
 
