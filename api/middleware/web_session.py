@@ -58,6 +58,81 @@ _DAY_SECONDS = 24 * 60 * 60
 
 
 # ============================================================================
+# Session expiry discrimination (OF-34)
+# ============================================================================
+
+
+class SessionLifetimeExceeded(jwt.InvalidTokenError):
+    """A session is past its absolute lifetime cap (anchor +
+    SESSION_ABSOLUTE_DAYS) — expiry, not malformation (OF-34).
+
+    Subclasses ``jwt.InvalidTokenError`` so callers that catch the
+    generic failure keep working; callers that discriminate (the 401
+    mapping below) catch it BEFORE the generic branch and map it to the
+    ``session_expired`` discriminator with the cap timestamps.
+
+    Attributes:
+        session_expires_at: When the cap bites (anchor + 90d), unix ts.
+        session_last_refreshed_at: The session's ``iat`` (last rolling
+            renewal), unix ts.
+    """
+
+    def __init__(self, session_expires_at: int, session_last_refreshed_at: int):
+        super().__init__("session exceeded its absolute lifetime cap")
+        self.session_expires_at = session_expires_at
+        self.session_last_refreshed_at = session_last_refreshed_at
+
+
+def session_expiry_details(
+    token_str: str | None,
+    expires_at: int | None = None,
+    last_refreshed_at: int | None = None,
+) -> dict:
+    """AuthenticationError details for the ``session_expired``
+    discriminator (OF-34): the legacy ``code`` plus the session's
+    expiry / last-refresh timestamps, so apps can render "offline
+    since X — sign in to resume sync" instead of a dead-end 401.
+
+    Args:
+        token_str: The expired session JWT. When the timestamps are not
+            supplied directly, they are read from the token's ``exp`` /
+            ``iat`` claims — ExpiredSignatureError only fires AFTER the
+            signature validated, so the claims are trustworthy; they
+            are decoded unverified here purely because PyJWT does not
+            hand them back through the exception.
+        expires_at: Session expiry as a unix timestamp (overrides the
+            token's exp — the absolute-cap caller passes anchor + 90d).
+        last_refreshed_at: Session last refresh as a unix timestamp
+            (rolling renewal re-mints iat, so iat IS last refresh).
+
+    Returns:
+        ``{"code": "session_expired"}`` plus ``sessionExpiresAt`` /
+        ``sessionLastRefreshedAt`` (ISO 8601 UTC strings) when the
+        values are recoverable. Timestamps are best-effort copy inputs:
+        an unreadable token still ships the discriminator, never a
+        failure of the 401 itself.
+    """
+    if token_str and (expires_at is None or last_refreshed_at is None):
+        try:
+            claims = jwt.decode(token_str, options={"verify_signature": False})
+            expires_at = claims.get("exp")
+            last_refreshed_at = claims.get("iat")
+        except jwt.InvalidTokenError:
+            pass  # unreadable token — the discriminator alone still ships
+
+    details: dict = {"code": "session_expired"}
+    if expires_at is not None:
+        details["sessionExpiresAt"] = isodatetime.to_timestamp(
+            isodatetime.from_unix_timestamp(expires_at)
+        )
+    if last_refreshed_at is not None:
+        details["sessionLastRefreshedAt"] = isodatetime.to_timestamp(
+            isodatetime.from_unix_timestamp(last_refreshed_at)
+        )
+    return details
+
+
+# ============================================================================
 # Session Token Minting / Validation
 # ============================================================================
 
@@ -145,8 +220,11 @@ def validate_session(token_str: str) -> dict:
 
     Raises:
         jwt.ExpiredSignatureError: Session expired (caller maps to 401)
-        jwt.InvalidTokenError: Not a session token, missing claims,
-            bad signature, or past the absolute cap
+        SessionLifetimeExceeded: Past the absolute cap — expiry, not
+            malformation (caller maps to the session_expired 401 with
+            the cap timestamps)
+        jwt.InvalidTokenError: Not a session token, missing claims, or
+            bad signature
     """
     decoded = jwt.decode(
         token_str,
@@ -164,7 +242,13 @@ def validate_session(token_str: str) -> dict:
 
     now_ts = isodatetime.now_unix()
     if now_ts > decoded["anchor"] + SESSION_ABSOLUTE_DAYS * _DAY_SECONDS:
-        raise jwt.InvalidTokenError("session exceeded its absolute lifetime cap")
+        # OF-34: the cap is EXPIRY (the travel-absence case the apps must
+        # recognize), not malformation — raise the dedicated subclass so
+        # the 401 mapping discriminates session_expired with timestamps.
+        raise SessionLifetimeExceeded(
+            session_expires_at=decoded["anchor"] + SESSION_ABSOLUTE_DAYS * _DAY_SECONDS,
+            session_last_refreshed_at=decoded.get("iat", decoded["anchor"]),
+        )
 
     return decoded
 
@@ -323,7 +407,12 @@ web_session_bp = Blueprint("web_session", __name__)
 
 
 def _validate_session_or_401(token_str: str | None) -> dict:
-    """Validate a session cookie, mapping JWT failures to 401."""
+    """Validate a session cookie, mapping JWT failures to 401 with the
+    OF-34 machine-readable discriminator (details.code): missing_auth
+    (no cookie) vs session_expired (rolling exp past OR the 90d
+    absolute cap — expiry, not malformation) vs invalid_session
+    (anything else). The expiry answers additionally carry
+    sessionExpiresAt / sessionLastRefreshedAt (ISO 8601 UTC)."""
     if not token_str:
         raise AuthenticationError(
             "Authentication required",
@@ -334,7 +423,16 @@ def _validate_session_or_401(token_str: str | None) -> dict:
     except jwt.ExpiredSignatureError:
         raise AuthenticationError(  # noqa: B904
             "Session has expired",
-            {"code": "session_expired"},
+            session_expiry_details(token_str),
+        )
+    except SessionLifetimeExceeded as e:
+        raise AuthenticationError(  # noqa: B904
+            "Session has expired",
+            session_expiry_details(
+                token_str,
+                expires_at=e.session_expires_at,
+                last_refreshed_at=e.session_last_refreshed_at,
+            ),
         )
     except jwt.InvalidTokenError:
         raise AuthenticationError(  # noqa: B904
@@ -417,7 +515,7 @@ def session_introspect():
     if user is None:
         raise AuthenticationError(
             "Session user no longer exists",
-            {"user_id": claims["sub"]},
+            {"code": "invalid_session", "user_id": claims["sub"]},
         )
 
     return jsonify({
