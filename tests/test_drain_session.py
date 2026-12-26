@@ -1013,13 +1013,12 @@ class TestSessionLaneRetire:
         assert _importer_entity(global_uuid)["superseded_by"] is not None
 
     def test_retire_scoped_entity_allowed_for_operator_session(
-        self, bff, monkeypatch
+        self, bff
     ):
         """With enforcement on, the session lane still retires a scoped
         entity: the BFF session rides operator identity (g.grants None —
         requester_has_all_scopes(), same as JWT), so forget's §4.9(2)
         gate is inactive here exactly as it is for forget itself."""
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
         pc, csrf = bff
         target_uuid = _mint_entity_via_mg(
             pc, {"label": "scoped", "scopes": ["scope-label-9"]}

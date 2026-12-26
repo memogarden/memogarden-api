@@ -549,11 +549,10 @@ def test_file_route_path_escape_is_denied(client, core, auth_headers,
 # ============================================================================
 
 def test_enforcement_on_keeps_the_operator_sovereign(
-        client, core, auth_headers, monkeypatch):
+        client, core, auth_headers):
     """SG-11: these are JWT-only operator routes — enforcement never hides
     documents from the sovereign operator, whatever the labels say. (A
     keyed principal would hit the same predicates through /mg.)"""
-    monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
     att = _make_file_fact("p.pdf")
     doc = _make_document_fact(att)
     with get_soil() as soil:

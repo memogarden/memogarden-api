@@ -517,11 +517,6 @@
                 chipText.textContent = 'enforcement ON';
                 chip.className = 'text-xs px-2 py-1 rounded border border-green-300 dark:border-green-700 bg-green-50 dark:bg-green-900/40 text-green-700 dark:text-green-300 whitespace-nowrap';
                 chipDot.className = 'inline-block w-1.5 h-1.5 rounded-full bg-green-500 align-middle';
-            } else {
-                chipText.textContent = 'enforcement advisory (flag off)';
-                chip.className = 'text-xs px-2 py-1 rounded border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 whitespace-nowrap';
-                chipDot.className = 'inline-block w-1.5 h-1.5 rounded-full bg-amber-500 align-middle';
-                chip.title = 'Flip MEMOGARDEN_SCOPE_ENFORCEMENT in the service env + restart to make label gates real';
             }
             window.__scopesOverview = overview;  // pages may reuse
             document.dispatchEvent(new CustomEvent('console:overview', { detail: overview }));

@@ -244,7 +244,6 @@ class TestScopeSuppressRidesNewEvents:
     def test_restricted_connection_hears_nothing_about_scoped_changes(
         self, monkeypatch
     ):
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
         monkeypatch.setattr(scope_access, "public_scope_uuids", frozenset)
         monkeypatch.setattr(scope_access, "active_scope_for", lambda actor: None)
 

@@ -49,12 +49,6 @@ def scope_uuid(client, auth_headers):
     return _make_scope(client, auth_headers, "Finances")
 
 
-@pytest.fixture
-def enforcement(monkeypatch):
-    """RFC-011 §8: flip the enforcement flag for the requesting test."""
-    monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
-
-
 def _add(client, headers, data, metadata=None, _type="Note"):
     payload = {"op": "add", "type": _type, "data": data}
     if metadata is not None:
@@ -209,7 +203,7 @@ class TestDerivedInheritsUnderEnforcement:
     never become a way to write into a scope the requester cannot enter."""
 
     def test_member_inherits_the_source_scope_not_its_own_frame(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """Granted on both, working inside Household: a fact derived from a
         Finances document lands in Finances — not in the agent's own frame,
         which is what the plain creation default would have given."""
@@ -221,7 +215,7 @@ class TestDerivedInheritsUnderEnforcement:
         assert _labels(derived) == [_plain(scope_uuid)]
 
     def test_inheritance_narrows_to_the_requesters_grants(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         frame = _make_scope(client, auth_headers, "Household")
         ungranted = _make_scope(client, auth_headers, "Personal")
         source = _document(client, auth_headers, [scope_uuid, ungranted])
@@ -233,7 +227,7 @@ class TestDerivedInheritsUnderEnforcement:
         assert _labels(derived) == [_plain(scope_uuid)]
 
     def test_no_write_into_an_ungranted_scope(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         source = _document(client, auth_headers, [scope_uuid])
         # unframed: nothing to inherit that it may write
         derived = _extract(client, agent_key["headers"], source["uuid"])
@@ -246,14 +240,14 @@ class TestDerivedInheritsUnderEnforcement:
         assert _labels(derived) == [_plain(other)]
 
     def test_sovereign_inherits_every_label(
-            self, client, auth_headers, scope_uuid, enforcement):
+            self, client, auth_headers, scope_uuid):
         other = _make_scope(client, auth_headers, "Household")
         source = _document(client, auth_headers, [scope_uuid, other])
         derived = _extract(client, auth_headers, source["uuid"])
         assert _labels(derived) == [_plain(scope_uuid), _plain(other)]
 
     def test_an_outsider_cannot_read_the_derived_text(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """The point of the rule, end to end: text derived from a private
         document is itself private — a key with no grant on the source's
         scope is denied the derived fact exactly as it is the source."""
@@ -446,7 +440,7 @@ class TestDerivedInheritsProviderLane:
         assert _labels(extracted) == [_plain(policy_scope)]
 
     def test_extraction_inherits_the_source_under_enforcement(
-            self, client, auth_headers, extractor_module, enforcement):
+            self, client, auth_headers, extractor_module):
         """Providers are not principals (SG-7): enforcement narrows nothing
         in this lane — the source's labels apply verbatim."""
         source_scope = _make_scope(client, auth_headers, "Finances")
