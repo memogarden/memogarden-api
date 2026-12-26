@@ -14,18 +14,19 @@ Model (RFC-011 §4.5):
 - Grant checks happen at `enter` (SG-4); JWT operator sessions bypass
   all gates (SG-11 sovereignty).
 
-Enforcement activates via MEMOGARDEN_SCOPE_ENFORCEMENT (default off,
-RFC-011 §8 rollout: provision grants first, then flip).
+Enforcement is unconditional default-ON (Phase-0 PL-3, ruled 2026-12-26):
+the MEMOGARDEN_SCOPE_ENFORCEMENT env gate is retired — if the variable is
+still present at startup, one warning line is logged and it is ignored.
 
-Labeling at creation (RFC-011 §4.6) lives here too, and is deliberately
-NOT gated on that flag — labels have to be right before enforcement turns
-on. SG-9: a fact derived from a source item (metadata.derived_from)
-inherits that source's current scope labels, so text extracted from a
-scoped document never becomes a plaintext side-channel around the model.
+Labeling at creation (RFC-011 §4.6) lives here too. SG-9: a fact derived
+from a source item (metadata.derived_from) inherits that source's
+current scope labels, so text extracted from a scoped document never
+becomes a plaintext side-channel around the model.
 MEMOGARDEN_DERIVE_INHERIT_SCOPE=off is the operator's escape hatch.
 """
 
 import json
+import logging
 import os
 
 from flask import g
@@ -34,13 +35,39 @@ from system.exceptions import ConsistencyError, PermissionDenied, ResourceNotFou
 from system.soil import resolve_live
 from utils import isodatetime, uid
 
-_TRUTHY = {"1", "true", "yes", "on"}
+logger = logging.getLogger(__name__)
+
 _DERIVE_INHERIT_OFF = {"0", "false", "no", "off"}
 
 
+def _warn_retired_env_gate() -> None:
+    """One startup warning if the retired MEMOGARDEN_SCOPE_ENFORCEMENT
+    variable is still set (e.g. a not-yet-updated service unit), then it
+    is ignored — it no longer gates anything (Phase-0 PL-3)."""
+    if "MEMOGARDEN_SCOPE_ENFORCEMENT" in os.environ:
+        logger.warning(
+            "MEMOGARDEN_SCOPE_ENFORCEMENT retired 2026-12-26; "
+            "enforcement is always on — see rulings-of-record Phase-0 PL-3"
+        )
+
+
+_warn_retired_env_gate()
+
+
 def enforcement_enabled() -> bool:
-    """Whether scope filtering is active for this deployment (RFC-011 §8)."""
-    return os.environ.get("MEMOGARDEN_SCOPE_ENFORCEMENT", "").strip().lower() in _TRUTHY
+    """Whether scope filtering is active for this deployment.
+
+    Always True since 2026-12-26 (Phase-0 PL-3): scope enforcement is
+    unconditional default-ON; the MEMOGARDEN_SCOPE_ENFORCEMENT env gate
+    is retired and ignored (one startup warning if still set).
+
+    EXTENSION POINT (deliberately unbuilt): the operator deferred the
+    disable mechanism (a launch flag) until needed — "we don't want to
+    make it easy to disable scope enforcement yet". When that design
+    lands, this is the function it overrides; every caller already
+    funnels through here.
+    """
+    return True
 
 
 def normalize_scopes(values: list) -> list:
@@ -91,8 +118,6 @@ def public_scope_uuids() -> frozenset:
     """Plain uuids of live scopes carrying visibility: "public" (visibility
     addendum). READ paths only — public visibility relaxes reads from any
     frame, never writes (grants govern entry/writes; ratified 2026-11-19).
-    Empty when enforcement is off (callers are flag-gated anyway) — the
-    predicate keeps today's behavior.
 
     Read paths resolve this ONCE per request and hand it to the predicate;
     it short-circuits per label: any public label makes the item readable
@@ -289,10 +314,9 @@ def live_labels(refs) -> dict:
     entity — read from committed state.
 
     Feeds the RFC-011 §4.9(5) SSE suppress for items a publisher does not
-    hold in hand (relation endpoints, frame containers). Empty when
-    enforcement is off: the suppress is a no-op then, so skip the reads.
-    A reference that resolves to nothing maps to [] — the global space,
-    which the predicate treats as visible.
+    hold in hand (relation endpoints, frame containers). A reference that
+    resolves to nothing maps to [] — the global space, which the
+    predicate treats as visible.
     """
     if not refs or not enforcement_enabled():
         return {}
@@ -344,11 +368,10 @@ def derived_scopes_for_requester(soil, ref) -> list:
     """SG-9 for the API lane: the labels a fact derived from `ref` may carry
     for the CURRENT requester.
 
-    The source's current labels — narrowed, under enforcement, to the ones
-    a non-sovereign requester holds a live grant for. Inheritance narrows
-    visibility; it must never become a way to write into a scope the
-    requester cannot enter (RFC-011 D2, symmetric grants). Advisory mode
-    inherits verbatim so the corpus is labeled correctly before the flip.
+    The source's current labels — narrowed to the ones a non-sovereign
+    requester holds a live grant for. Inheritance narrows visibility; it
+    must never become a way to write into a scope the requester cannot
+    enter (RFC-011 D2, symmetric grants).
 
     Returns:
         Labels to apply (empty = use the ordinary creation default: the

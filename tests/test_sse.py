@@ -275,8 +275,13 @@ class TestEventPublishing:
 
         sse_manager.unregister(conn.client_id)
 
-    def test_publish_frame_updated(self):
-        """Test publish_frame_updated convenience wrapper."""
+    def test_publish_frame_updated(self, core):
+        """Test publish_frame_updated convenience wrapper.
+
+        `core` pulls in the app DB: under default-ON enforcement the
+        wrapper resolves the head item's labels via live_labels (a real
+        §4.9(5) read), so the shared schema must exist. `item_123` names
+        nothing — it resolves to unlabeled, which is the point here."""
         _, conn = sse_manager.register("user_1", "user1", {"core_abc"})
 
         count = publish_frame_updated(
@@ -623,9 +628,6 @@ class TestScopeSuppress:
         )
         return response.get_json()["result"]["uuid"].split("core_", 1)[-1]
 
-    @pytest.fixture
-    def enforcement(self, monkeypatch):
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
 
     @staticmethod
     def _stream(actor=None, sovereign=False, scopes=frozenset()):
@@ -650,7 +652,7 @@ class TestScopeSuppress:
             return event
 
     def test_scoped_event_reaches_members_and_the_sovereign_only(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         outsider = self._stream(actor=agent_key["actor"])
         sovereign = self._stream(actor="admin", sovereign=True)
         event = {"content": "statement is due"}
@@ -675,23 +677,26 @@ class TestScopeSuppress:
         assert self._heard(sovereign)["data"] == event
 
     def test_unlabeled_item_events_flow_to_everyone(
-            self, client, agent_key, enforcement):
+            self, client, agent_key):
         """The global space is unchanged: unscoped events reach everyone."""
         listener = self._stream(actor=agent_key["actor"])
         publish_event("message_sent", {"content": "hello"},
                       item_labels={"soil_message": []})
         assert self._heard(listener)["data"] == {"content": "hello"}
 
-    def test_flag_off_every_subscriber_hears(
-            self, client, agent_key, scope_uuid):
-        """§8 advisory mode: no behavior change until the flag flips."""
+    def test_retired_flag_off_still_suppresses_non_members(
+            self, client, agent_key, scope_uuid, monkeypatch):
+        """The env gate is retired (PL-3): with the retired variable set
+        to its old off value, a non-member STILL hears nothing about a
+        scoped event — the environment cannot turn the suppress off."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "0")
         listener = self._stream(actor=agent_key["actor"])
         publish_event("message_sent", {"content": "x"},
                       item_labels={"soil_message": [scope_uuid]})
-        assert self._heard(listener)["data"] == {"content": "x"}
+        assert self._heard(listener) is None
 
     def test_public_visibility_label_is_not_suppressed(
-            self, client, auth_headers, agent_key, enforcement):
+            self, client, auth_headers, agent_key):
         public = client.post(
             "/mg",
             json={"op": "create", "type": "Scope",
@@ -704,7 +709,7 @@ class TestScopeSuppress:
         assert self._heard(listener)["data"] == {"content": "x"}
 
     def test_one_invisible_reference_suppresses_the_whole_event(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """A relation names both endpoints — if either is unreadable the
         event goes, since the payload cannot be filtered field by field."""
         listener = self._stream(actor=agent_key["actor"])
@@ -713,7 +718,7 @@ class TestScopeSuppress:
         assert self._heard(listener) is None
 
     def test_relation_events_about_a_private_entity_are_suppressed(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """link / edit_relation / unlink all name both endpoints. When one
         endpoint is private, a non-member hears none of the three — here
         the labels are resolved from the database, not handed over by the
@@ -774,7 +779,7 @@ class TestScopeSuppress:
         assert missing.status_code == 404
 
     def test_message_created_in_a_scope_is_not_streamed_out(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """End to end through the add verb: the message is labeled with its
         creator's scope at creation, and the publisher hands those labels
         over — so a non-member elsewhere on the stream never sees it."""
@@ -794,7 +799,7 @@ class TestScopeSuppress:
         assert self._heard(sovereign)["type"] == "message_sent"
 
     def test_stream_endpoint_registers_the_authenticated_principal(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """The real `/mg/events` wiring: an API-key stream is registered as
         its non-sovereign principal, a JWT stream as sovereign — so the
         same scoped event reaches the operator's stream and not the key's.
@@ -831,7 +836,7 @@ class TestScopeSuppress:
             jwt_stream.close()
 
     def test_artifact_delta_follows_the_artifact_relabels(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """`artifact_delta` carries the commit's content, so it is judged on
         the artifact's labels as they stand after each commit (api#90's
         relabel transition; visibility addendum §6 item 2): an unlabeled
@@ -884,7 +889,7 @@ class TestScopeSuppress:
         assert self._heard(outsider)["type"] == "artifact_delta"  # global again
 
     def test_a_principal_hears_its_own_frame_transitions(
-            self, client, auth_headers, agent_key, scope_uuid, enforcement):
+            self, client, auth_headers, agent_key, scope_uuid):
         """enter / leave publish AFTER the transition commits, so a
         principal's own stream is judged on the frame it just entered or
         left — not on the one it had before (that made `enter` silent and

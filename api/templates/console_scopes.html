@@ -107,11 +107,6 @@ function renderOverview() {
     if (OV.enforcement) {
         banner.className = 'alert alert-success mb-4';
         banner.textContent = 'Scope enforcement is ON — label gates (read / relabel / enter) are enforced.';
-    } else {
-        banner.className = 'alert mb-4 bg-amber-50 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700';
-        banner.innerHTML = '<b>MEMOGARDEN_SCOPE_ENFORCEMENT=0</b> — identity, minting and grant gates are always on; ' +
-            'read / relabel / enter gates are advisory until the flag flips. ' +
-            'Flip: set the env var on memogarden.service + restart (operator act, not an endpoint).';
     }
 
     document.getElementById('scopesBody').innerHTML = OV.scopes.map(s => {

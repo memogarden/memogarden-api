@@ -28,12 +28,6 @@ from utils import uid
 
 
 @pytest.fixture
-def enforcement(monkeypatch):
-    """RFC-011 §8: flip the enforcement flag for the requesting test."""
-    monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
-
-
-@pytest.fixture
 def scope_uuid(client, auth_headers):
     """A regular (private-visibility) Scope via the Semantic API."""
     response = client.post(
@@ -129,7 +123,7 @@ class TestEntityReadGate:
     """§4.9(2): entity get enforces §4.5 like fact get."""
 
     def test_get_denied_outside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         entity_uuid = _scoped_entity(client, auth_headers, scope_uuid)
         response = client.post(
@@ -140,7 +134,7 @@ class TestEntityReadGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_read_denied"
 
     def test_get_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         entity_uuid = _scoped_entity(client, auth_headers, scope_uuid)
         assert _grant_agent(client, auth_headers, agent_key, scope_uuid).status_code == 201
@@ -152,7 +146,7 @@ class TestEntityReadGate:
         assert response.status_code == 200
 
     def test_get_public_label_relaxes_read(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Visibility addendum: a public-visibility label is readable from
         ANY frame — no grant, no entry."""
@@ -164,7 +158,7 @@ class TestEntityReadGate:
         assert response.status_code == 200
 
     def test_jwt_sovereign_without_frame(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         entity_uuid = _scoped_entity(client, auth_headers, scope_uuid)
         response = client.post(
@@ -177,7 +171,7 @@ class TestEntityQueryGate:
     """§4.9(2): entity query results are visibility-filtered."""
 
     def test_query_hides_out_of_frame_entities(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         scoped = _scoped_entity(client, auth_headers, scope_uuid)
         open_entity = _unscoped_entity(client, auth_headers)
@@ -195,7 +189,7 @@ class TestEntityQueryGate:
         assert body["count"] == len(body["results"])
 
     def test_query_shows_public_labeled_entity(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         scoped = _scoped_entity(client, auth_headers, public_scope_uuid)
         response = client.post(
@@ -212,7 +206,7 @@ class TestEntityWriteGate:
     precedent — strict frame gate, no public short-circuit on writes)."""
 
     def test_edit_denied_outside_frame(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Even a PUBLIC-labeled entity is not writable from outside the
         frame — visibility relaxes reads only (ratified 2026-11-19)."""
@@ -226,7 +220,7 @@ class TestEntityWriteGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_write_denied"
 
     def test_edit_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         entity_uuid = _scoped_entity(client, auth_headers, scope_uuid)
         assert _grant_agent(client, auth_headers, agent_key, scope_uuid).status_code == 201
@@ -239,7 +233,7 @@ class TestEntityWriteGate:
         assert response.status_code == 200
 
     def test_edit_label_add_requires_d2_grant(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         other_scope = client.post(
             "/mg",
@@ -277,7 +271,7 @@ class TestEntityWriteGate:
         assert response.status_code == 200
 
     def test_edit_label_removal_requires_d2_grant(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         other_scope = client.post(
             "/mg",
@@ -311,7 +305,7 @@ class TestEntityWriteGate:
         assert response.status_code == 403
 
     def test_forget_denied_outside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         entity_uuid = _scoped_entity(client, auth_headers, scope_uuid)
         response = client.post(
@@ -341,7 +335,7 @@ class TestExploreFiltering:
         assert response.status_code == 200, response.get_json()
 
     def test_inaccessible_node_is_unresolved_reference(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers, "hub")
         scoped = _scoped_entity(client, auth_headers, scope_uuid, "secret")
@@ -365,7 +359,7 @@ class TestExploreFiltering:
         assert len(body["edges"]) == 1
 
     def test_anchor_denied_outside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         scoped = _scoped_entity(client, auth_headers, scope_uuid)
         response = client.post(
@@ -377,7 +371,7 @@ class TestExploreFiltering:
         assert response.get_json()["error"]["details"]["code"] == "scope_read_denied"
 
     def test_inside_frame_resolves_normally(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers, "hub")
         scoped = _scoped_entity(client, auth_headers, scope_uuid, "secret")
@@ -396,11 +390,14 @@ class TestExploreFiltering:
         assert by_uuid[scoped].get("type") == "Task"
         assert by_uuid[scoped].get("unresolved") is None
 
-    def test_flag_off_resolves_all_nodes(
-        self, client, auth_headers, agent_key, scope_uuid
+    def test_retired_flag_off_still_stubs_scoped_neighbor(
+        self, client, auth_headers, agent_key, scope_uuid, monkeypatch
     ):
-        """Advisory mode: explore is byte-identical to pre-item-5 — every
-        node resolves fully, labeled or not (regression pin for the P0)."""
+        """The env gate is retired (PL-3): with the retired variable set
+        to its old off value, the scoped neighbor STILL comes back only
+        as an unresolved reference — the environment cannot turn the
+        explore gate off."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "0")
         open_entity = _unscoped_entity(client, auth_headers, "hub")
         scoped = _scoped_entity(client, auth_headers, scope_uuid, "secret")
         self._link(client, auth_headers, open_entity, scoped)
@@ -414,12 +411,12 @@ class TestExploreFiltering:
         by_uuid = {
             n["uuid"]: n for n in response.get_json()["result"]["nodes"]
         }
-        assert by_uuid[scoped].get("type") == "Task"
-        assert by_uuid[scoped].get("unresolved") is None
+        assert by_uuid[scoped].get("type") is None
+        assert by_uuid[scoped].get("unresolved") is True
         assert by_uuid[open_entity].get("type") == "Task"
 
     def test_operator_jwt_resolves_all_nodes(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         """SG-11: the sovereign operator sees every node resolved, even
         with no frame entered."""
@@ -443,7 +440,7 @@ class TestFactReadGate:
     """§4.9(1): the fact get gate honors the visibility short-circuit."""
 
     def test_fact_get_public_label_relaxes_read(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         response = client.post(
             "/mg",
@@ -492,7 +489,7 @@ class TestSearchPreMatch:
         return response.get_json()["result"]["uuid"]
 
     def test_scoped_hit_never_displaces_real_match(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         # Newer scoped fact would win the realized_at DESC ordering —
         # under the old post-LIMIT filter the visible page came back short.
@@ -518,7 +515,7 @@ class TestSearchPreMatch:
         assert scoped_uuid not in {r["uuid"] for r in notes}
 
     def test_inside_frame_sees_scoped_hit_first(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         token = self._tok()
         self._add_note(client, auth_headers, "scoped newest", token, [_plain(scope_uuid)])
@@ -537,7 +534,7 @@ class TestSearchPreMatch:
         assert [r["data"]["title"] for r in notes] == ["scoped newest"]
 
     def test_convenience_scope_param_narrows(
-        self, client, auth_headers, scope_uuid, public_scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid, public_scope_uuid
     ):
         token = self._tok()
         self._add_note(client, auth_headers, "in scope", token, [_plain(scope_uuid)])
@@ -560,7 +557,7 @@ class TestSearchPreMatch:
         assert {r["data"]["title"] for r in results} == {"in scope"}
 
     def test_public_labeled_item_reachable_by_search(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         token = self._tok()
         self._add_note(
@@ -578,7 +575,7 @@ class TestSearchPreMatch:
         assert {r["data"]["title"] for r in results} == {"public note"}
 
     def test_unlabeled_corpus_visible_from_nowhere(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         """Empty allowed set (no frame, no public scopes): only unlabeled
         items surface — the SG-1 floor."""
@@ -596,10 +593,14 @@ class TestSearchPreMatch:
         ]
         assert {r["data"]["title"] for r in results} == {"open note"}
 
-    def test_flag_off_ignores_scopes(
-        self, client, auth_headers, agent_key, scope_uuid
+    def test_scoped_note_never_matches_even_with_retired_flag_off(
+        self, client, auth_headers, agent_key, scope_uuid, monkeypatch
     ):
-        """Without the flag, nothing is filtered (advisory rollout)."""
+        """The env gate is retired (PL-3): with the retired variable set
+        to its old off value, scoped notes STILL never become search
+        matches (pre-match, §4.9(3)) — the environment cannot turn the
+        filter off."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "0")
         token = self._tok()
         self._add_note(client, auth_headers, "scoped note", token, [_plain(scope_uuid)])
         response = client.post(
@@ -611,7 +612,7 @@ class TestSearchPreMatch:
             r for r in response.get_json()["result"]["results"]
             if r.get("type") == "Note"
         ]
-        assert {r["data"]["title"] for r in results} == {"scoped note"}
+        assert {r["data"]["title"] for r in results} == set()
 
 
 class TestSupersededGetInherit:
@@ -642,7 +643,7 @@ class TestSupersededGetInherit:
         return client.post("/mg", json={"op": "get", "target": uuid}, headers=headers)
 
     def test_unlabeled_predecessor_gated_by_successor(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         old = self._add(client, auth_headers, "predecessor note")
         successor = self._add(
@@ -664,7 +665,7 @@ class TestSupersededGetInherit:
         assert response.get_json()["result"]["data"]["title"] == "predecessor note"
 
     def test_successor_unlabeled_is_global_history(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         old = self._add(client, auth_headers, "unscoped history")
         successor = self._add(client, auth_headers, "unscoped live")
@@ -673,14 +674,14 @@ class TestSupersededGetInherit:
         assert response.status_code == 200
 
     def test_dangling_successor_denied(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         old = self._add(client, auth_headers, "dangling history")
         self._supersede(old, "soil_does_not_exist")
         response = self._get(client, agent_key["headers"], old)
         assert response.status_code == 403
 
-    def test_cycle_denied(self, client, auth_headers, agent_key, enforcement):
+    def test_cycle_denied(self, client, auth_headers, agent_key):
         """A cyclic supersession chain has no live version to gate by —
         resolve_live raises, the helper returns None, the read is denied
         (same ruling as the search plane's drop-the-row)."""
@@ -747,7 +748,7 @@ class TestArtifactWriteGate:
     reads only, so a public label does not open writes)."""
 
     def test_commit_denied_outside_frame(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[public_scope_uuid])
         response = _commit(client, agent_key["headers"], artifact, auth_headers)
@@ -755,7 +756,7 @@ class TestArtifactWriteGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_write_denied"
 
     def test_commit_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         assert _grant_agent(client, auth_headers, agent_key, scope_uuid).status_code == 201
@@ -763,23 +764,15 @@ class TestArtifactWriteGate:
         response = _commit(client, agent_key["headers"], artifact, auth_headers)
         assert response.status_code == 200, response.get_json()
 
-    def test_commit_advisory_mode_untouched(
-        self, client, auth_headers, agent_key, scope_uuid
-    ):
-        """Flag off: no gate, byte-identical advisory behavior."""
-        artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
-        response = _commit(client, agent_key["headers"], artifact, auth_headers)
-        assert response.status_code == 200, response.get_json()
-
     def test_commit_jwt_sovereign(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         response = _commit(client, auth_headers, artifact, auth_headers)
         assert response.status_code == 200, response.get_json()
 
     def test_commit_prefixed_legacy_label_normalized(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         """A legacy prefixed label in data.scopes must not wrongly deny an
         inside-frame write — the gate normalizes through row_labels like
@@ -810,7 +803,7 @@ class TestRelationWriteGate:
         )
 
     def test_edit_relation_denied_when_endpoint_scoped(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         hidden = _scoped_entity(client, auth_headers, scope_uuid)
@@ -820,7 +813,7 @@ class TestRelationWriteGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_write_denied"
 
     def test_edit_relation_public_endpoint_not_writable(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Visibility relaxes reads only — a public-labeled endpoint does
         not make the relation writable from outside the frame."""
@@ -832,7 +825,7 @@ class TestRelationWriteGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_write_denied"
 
     def test_edit_relation_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         a = _scoped_entity(client, auth_headers, scope_uuid)
         b = _scoped_entity(client, auth_headers, scope_uuid, title="second")
@@ -842,17 +835,8 @@ class TestRelationWriteGate:
         response = self._edit(client, agent_key["headers"], rel)
         assert response.status_code == 200, response.get_json()
 
-    def test_edit_relation_advisory_mode_untouched(
-        self, client, auth_headers, agent_key, scope_uuid
-    ):
-        open_entity = _unscoped_entity(client, auth_headers)
-        hidden = _scoped_entity(client, auth_headers, scope_uuid)
-        rel = _link(client, auth_headers, open_entity, hidden)
-        response = self._edit(client, agent_key["headers"], rel)
-        assert response.status_code == 200, response.get_json()
-
     def test_edit_relation_jwt_sovereign(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         hidden = _scoped_entity(client, auth_headers, scope_uuid)
@@ -874,7 +858,7 @@ class TestRelationReadStubbing:
                      evidence={"quote": "scoped content quote"})
 
     def test_get_relation_stubs_invisible_endpoint(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         hidden = _scoped_entity(client, auth_headers, scope_uuid)
@@ -892,7 +876,7 @@ class TestRelationReadStubbing:
         assert "time_horizon" not in body
 
     def test_get_relation_full_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         member = _scoped_entity(client, auth_headers, scope_uuid)
@@ -912,23 +896,8 @@ class TestRelationReadStubbing:
         assert "last_access_at" in body
         assert "created_at" in body
 
-    def test_get_relation_advisory_mode_untouched(
-        self, client, auth_headers, agent_key, scope_uuid
-    ):
-        open_entity = _unscoped_entity(client, auth_headers)
-        hidden = _scoped_entity(client, auth_headers, scope_uuid)
-        rel = self._link_with_content(client, auth_headers, open_entity, hidden)
-        response = client.post(
-            "/mg", json={"op": "get_relation", "target": rel},
-            headers=agent_key["headers"],
-        )
-        assert response.status_code == 200
-        body = response.get_json()["result"]
-        assert "unresolved" not in body
-        assert body["metadata"] == {"note": "operator note"}
-
     def test_query_relation_stubs_truthful_count(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         hidden = _scoped_entity(client, auth_headers, scope_uuid)
@@ -946,7 +915,7 @@ class TestRelationReadStubbing:
 
 
     def test_get_relation_jwt_sovereign_full_row(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         open_entity = _unscoped_entity(client, auth_headers)
         hidden = _scoped_entity(client, auth_headers, scope_uuid)
@@ -961,7 +930,7 @@ class TestRelationReadStubbing:
         assert body["metadata"] == {"note": "operator note"}
 
     def test_get_relation_public_endpoint_readable(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Read rule: a public-visibility label relaxes the read from any
         frame — full row, no stub (visibility addendum §6 item 5)."""
@@ -978,7 +947,7 @@ class TestRelationReadStubbing:
         assert body["metadata"] == {"note": "operator note"}
 
     def test_get_relation_missing_404_under_enforcement(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         response = client.post(
             "/mg", json={"op": "get_relation", "target": "core_does_not_exist"},
@@ -1021,7 +990,7 @@ class TestTrackGate:
         return grand, parent, child
 
     def test_track_target_invisible_denied(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         with get_core() as core:
             target = core.entity.create(entity_type="Artifact", data={
@@ -1034,7 +1003,7 @@ class TestTrackGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_read_denied"
 
     def test_track_invisible_ancestor_unresolved_pruned(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         grand, parent, child = self._chain(parent_scopes=[scope_uuid])
         response = self._track(
@@ -1050,7 +1019,7 @@ class TestTrackGate:
         assert "type" not in parent_node  # uuid/kind only
 
     def test_track_inside_frame_full_chain(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         grand, parent, child = self._chain(parent_scopes=[scope_uuid])
         assert _grant_agent(client, auth_headers, agent_key, scope_uuid).status_code == 201
@@ -1064,20 +1033,8 @@ class TestTrackGate:
         assert parent_node["type"] == "Artifact"
         assert parent_node["sources"][0]["id"] == uid.add_core_prefix(grand)
 
-    def test_track_advisory_mode_untouched(
-        self, client, auth_headers, agent_key, scope_uuid
-    ):
-        grand, parent, child = self._chain(parent_scopes=[scope_uuid])
-        response = self._track(
-            client, agent_key["headers"], uid.add_core_prefix(child))
-        assert response.status_code == 200
-        node = response.get_json()["result"]["chain"][0]
-        parent_node = node["sources"][0]
-        assert parent_node["type"] == "Artifact"
-        assert "unresolved" not in parent_node
-
     def test_track_jwt_sovereign_full_chain(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         grand, parent, child = self._chain(parent_scopes=[scope_uuid])
         response = self._track(
@@ -1089,7 +1046,7 @@ class TestTrackGate:
         assert "unresolved" not in parent_node
 
     def test_track_public_ancestor_resolved(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Read rule: a public-visibility ancestor is resolved from any
         frame — the track gate takes the public short-circuit like every
@@ -1104,14 +1061,14 @@ class TestTrackGate:
         assert parent_node["sources"][0]["id"] == uid.add_core_prefix(grand)
 
     def test_track_missing_target_404_under_enforcement(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         response = self._track(
             client, agent_key["headers"], "core_does_not_exist")
         assert response.status_code == 404
 
     def test_track_depth_cap_invisible_ancestor_marked(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         """The node gate sits above the depth early-return, so an
         invisible ancestor met exactly at the cap renders the same
@@ -1129,7 +1086,7 @@ class TestTrackGate:
         assert parent_node["sources"] == []
 
     def test_track_cyclic_target_fails_closed(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         """A cyclic superseded chain gives current_labels None — the
         target gate falls back to the named row's own labels and denies,
@@ -1186,7 +1143,7 @@ class TestArtifactReadGate:
         )
 
     def test_get_at_commit_denied_outside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         h1, _h2 = self._two_commits(client, auth_headers, artifact)
@@ -1195,7 +1152,7 @@ class TestArtifactReadGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_read_denied"
 
     def test_diff_commits_denied_outside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         h1, h2 = self._two_commits(client, auth_headers, artifact)
@@ -1204,7 +1161,7 @@ class TestArtifactReadGate:
         assert response.get_json()["error"]["details"]["code"] == "scope_read_denied"
 
     def test_get_at_commit_public_label_readable(
-        self, client, auth_headers, agent_key, public_scope_uuid, enforcement
+        self, client, auth_headers, agent_key, public_scope_uuid
     ):
         """Read rule: a public-visibility label relaxes the read from any
         frame — content flows without grant or entry."""
@@ -1215,7 +1172,7 @@ class TestArtifactReadGate:
         assert "content" in response.get_json()["result"]
 
     def test_get_at_commit_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         h1, _h2 = self._two_commits(client, auth_headers, artifact)
@@ -1225,7 +1182,7 @@ class TestArtifactReadGate:
         assert response.status_code == 200, response.get_json()
 
     def test_diff_commits_allowed_inside_frame(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         h1, h2 = self._two_commits(client, auth_headers, artifact)
@@ -1234,17 +1191,8 @@ class TestArtifactReadGate:
         response = self._diff(client, agent_key["headers"], artifact, h1, h2)
         assert response.status_code == 200, response.get_json()
 
-    def test_commit_reads_advisory_mode_untouched(
-        self, client, auth_headers, agent_key, scope_uuid
-    ):
-        """Flag off: no gate, byte-identical advisory behavior."""
-        artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
-        h1, h2 = self._two_commits(client, auth_headers, artifact)
-        assert self._get_at(client, agent_key["headers"], artifact, h1).status_code == 200
-        assert self._diff(client, agent_key["headers"], artifact, h1, h2).status_code == 200
-
     def test_commit_reads_jwt_sovereign(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         artifact = _artifact(client, auth_headers, scopes=[scope_uuid])
         h1, h2 = self._two_commits(client, auth_headers, artifact)
@@ -1252,7 +1200,7 @@ class TestArtifactReadGate:
         assert self._diff(client, auth_headers, artifact, h1, h2).status_code == 200
 
     def test_get_at_commit_missing_404_under_enforcement(
-        self, client, auth_headers, agent_key, enforcement
+        self, client, auth_headers, agent_key
     ):
         """A missing artifact 404s even under enforcement — existence is
         not hidden behind the gate (the get precedent)."""

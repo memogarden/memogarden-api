@@ -1806,13 +1806,12 @@ class TestDrainRetire:
         assert "unknown or non-drainable type" in result["reason"]
 
     def test_retire_scoped_entity_denied_without_frame(
-        self, client, app_key, auth_headers, monkeypatch
+        self, client, app_key, auth_headers
     ):
         """The RFC-011 §4.9(2) write gate, mirrored from forget: with
         enforcement on, an app-key caller is unframed — a scoped entity
         is not theirs to retire. Per-record rejected (drain's contract),
         the entity untouched."""
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
         global_uuid = _seed_entity(
             client, auth_headers, "Task", "scoped-1", scopes=["scope-label-1"]
         )

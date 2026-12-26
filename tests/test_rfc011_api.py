@@ -5,8 +5,9 @@ Covers:
   JWT operator bypasses (SG-11)
 - Grants management endpoints (POST/GET/DELETE /grants, JWT-only)
 - Agent grants: applied to bound keys, inherited by future bindings
-- Enforcement flag: query/get hide scoped items from principals outside
-  the scope; unscoped items stay global (SG-1/SG-5/SG-10)
+- Enforcement (unconditional default-ON, Phase-0 PL-3): query/get hide
+  scoped items from principals outside the scope; unscoped items stay
+  global (SG-1/SG-5/SG-10)
 - Creation auto-labeling (§4.6)
 - /auth/me reports grants + active_scope
 """
@@ -51,16 +52,10 @@ def _plain(prefixed: str) -> str:
     return prefixed.split("core_", 1)[-1]
 
 
-@pytest.fixture
-def enforcement(monkeypatch):
-    """RFC-011 §8: flip the enforcement flag for the requesting test."""
-    monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
-
-
 class TestGrantGating:
     """RFC-011 §4.4: entering requires a grant (SG-4) — under enforcement."""
 
-    def test_enter_without_grant_denied(self, client, auth_headers_apikey, scope_uuid, enforcement):
+    def test_enter_without_grant_denied(self, client, auth_headers_apikey, scope_uuid):
         """A key with no grant gets 403 on enter (PermissionDenied)."""
         response = client.post(
             "/mg",
@@ -74,7 +69,7 @@ class TestGrantGating:
         assert data["error"]["type"] == "PermissionDenied"
         assert data["error"]["details"]["code"] == "scope_grant_required"
 
-    def test_enter_with_grant_allowed(self, client, auth_headers, auth_headers_apikey, key_id, scope_uuid, enforcement):
+    def test_enter_with_grant_allowed(self, client, auth_headers, auth_headers_apikey, key_id, scope_uuid):
         """With a grant, the same key enters successfully."""
         response = _grant(client, auth_headers, key_id, scope_uuid)
         assert response.status_code == 201
@@ -97,7 +92,7 @@ class TestGrantGating:
         )
         assert response.status_code == 200
 
-    def test_revoke_then_enter_denied(self, client, auth_headers, auth_headers_apikey, key_id, scope_uuid, enforcement):
+    def test_revoke_then_enter_denied(self, client, auth_headers, auth_headers_apikey, key_id, scope_uuid):
         """Revocation gates the next enter (grants re-read per request)."""
         assert _grant(client, auth_headers, key_id, scope_uuid).status_code == 201
         assert client.post(
@@ -253,7 +248,8 @@ class TestAgentGrants:
 
 
 class TestEnforcement:
-    """RFC-011 §4.5 predicate + §8 flag (MEMOGARDEN_SCOPE_ENFORCEMENT=1).
+    """RFC-011 §4.5 predicate — enforcement is unconditional default-ON
+    (Phase-0 PL-3: the MEMOGARDEN_SCOPE_ENFORCEMENT env gate is retired).
 
     The outside principal is an AGENT-BOUND key: an unbound key attributes
     to the owning username (RFC-010), which shares the operator's frame —
@@ -286,7 +282,7 @@ class TestEnforcement:
         return client.post("/mg", json=payload, headers=headers)
 
     def test_scoped_item_hidden_from_outside_principal(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         # Operator enters the scope and creates a note (auto-labeled §4.6)
         assert client.post(
@@ -315,7 +311,7 @@ class TestEnforcement:
         assert get.status_code == 403, get.get_json()
 
     def test_scoped_item_visible_from_inside_scope(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         assert client.post(
             "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers
@@ -350,7 +346,7 @@ class TestEnforcement:
         assert get.status_code == 200
 
     def test_unscoped_items_stay_global(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         # Agent key (unscoped) creates a note — no label applied
         add = self._add_note(client, agent_key["headers"], "public note")
@@ -377,7 +373,7 @@ class TestEnforcement:
         )
 
     def test_creation_auto_labels_active_scope(
-        self, client, auth_headers, scope_uuid, enforcement
+        self, client, auth_headers, scope_uuid
     ):
         assert client.post(
             "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers
@@ -389,7 +385,7 @@ class TestEnforcement:
         assert metadata["scopes"] == [scope_uuid.split("core_", 1)[-1]]
 
     def test_explicit_scope_labels_require_grant(
-        self, client, agent_key, scope_uuid, enforcement
+        self, client, agent_key, scope_uuid
     ):
         """Labeling an item INTO a scope requires a grant (§4.5 relabel rule)."""
         response = self._add_note(
@@ -400,7 +396,7 @@ class TestEnforcement:
 
 
     def test_out_of_scope_amend_of_superseded_item_is_403_not_400(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         """system#14: the superseded guard fires AFTER scope enforcement —
         an unauthorized caller must learn nothing about supersession state
@@ -436,6 +432,34 @@ class TestEnforcement:
         assert body["error"]["details"].get("code") == "scope_write_denied"
         assert "superseded_by" not in (body["error"]["details"] or {})
 
+    def test_denied_write_leaves_the_item_untouched(
+        self, client, auth_headers, agent_key, scope_uuid
+    ):
+        """Verification matrix, no-mutation leg: a 403'd write changes
+        nothing — the sovereign operator still reads the original."""
+        assert client.post(
+            "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers
+        ).status_code == 200
+        add = self._add_note(client, auth_headers, "statement")
+        note_uuid = add.get_json()["result"]["uuid"]
+
+        response = client.post(
+            "/mg",
+            json={"op": "amend", "target": note_uuid,
+                  "data": {"title": "statement", "description": "forged"}},
+            headers=agent_key["headers"],
+        )
+        assert response.status_code == 403, response.get_json()
+        assert response.get_json()["error"]["details"]["code"] == "scope_write_denied"
+
+        sovereign = client.post(
+            "/mg", json={"op": "get", "target": note_uuid}, headers=auth_headers
+        )
+        assert sovereign.status_code == 200
+        result = sovereign.get_json()["result"]
+        assert result["data"]["description"] == "statement"
+        assert result["metadata"]["scopes"] == [_plain(scope_uuid)]
+
 
 class TestScopeMinting:
     """RFC-011 v1.2 (D1): scope creation is operator-gated (unconditional —
@@ -460,23 +484,57 @@ class TestScopeMinting:
         assert "uuid" in response.get_json()["result"]
 
 
-class TestAdvisoryMode:
-    """RFC-011 §8 step 2: flag OFF = advisory — entry and labeling are
-    unchecked (grants gate only under enforcement), but labels are still
-    written so the corpus is correct before the flag flips."""
+class TestGateRetired:
+    """Phase-0 PL-3 (2026-12-26): the MEMOGARDEN_SCOPE_ENFORCEMENT env
+    gate is retired — enforcement is unconditional default-ON. These are
+    the RFC-011 §8 advisory-mode tests, inverted: the old off-tests now
+    assert the DENY path, run with the variable set to its old off value
+    to prove the environment cannot turn enforcement off.
 
-    def test_advisory_enter_without_grant_allowed(self, client, auth_headers_apikey, scope_uuid):
+    The outside principal for the read gate is an AGENT-BOUND key (an
+    unbound key shares the operator's frame, RFC-010)."""
+
+    @pytest.fixture
+    def retired_flag_off(self, monkeypatch):
+        """The retired variable, set the way the old off-switch set it —
+        it must be ignored."""
+        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "0")
+
+    @pytest.fixture
+    def agent_key(self, client, auth_headers):
+        """A bound agent key: a genuinely out-of-frame principal."""
+        agent_response = client.post(
+            "/agents", json={"label": "retired-gate-agent"}, headers=auth_headers
+        )
+        assert agent_response.status_code == 201
+        agent_id = agent_response.get_json()["agent_id"]
+
+        key_response = client.post(
+            "/api-keys/",
+            json={"name": "retired-gate-key", "agent_id": agent_id},
+            headers=auth_headers,
+        )
+        key = key_response.get_json()
+        return {"X-API-Key": key["key"], "Content-Type": "application/json"}
+
+    def test_enter_without_grant_denied_regardless_of_env(
+        self, client, auth_headers_apikey, scope_uuid, retired_flag_off
+    ):
+        """Was advisory-allowed; now the grant gate holds with the
+        retired variable set to its old off value."""
         response = client.post(
             "/mg",
             json={"op": "enter", "scope": scope_uuid},
             headers=auth_headers_apikey,
         )
-        assert response.status_code == 200
-        assert response.get_json()["result"]["active_scope"] == scope_uuid
+        assert response.status_code == 403
+        assert response.get_json()["error"]["details"]["code"] == "scope_grant_required"
 
-    def test_advisory_explicit_labels_accepted_without_grant(
-        self, client, auth_headers_apikey, scope_uuid
+    def test_explicit_labels_denied_without_grant_regardless_of_env(
+        self, client, auth_headers_apikey, scope_uuid, retired_flag_off
     ):
+        """Was advisory-accepted; now labeling INTO a scope without a
+        grant is denied even with the retired variable set off."""
         response = client.post(
             "/mg",
             json={
@@ -487,12 +545,56 @@ class TestAdvisoryMode:
             },
             headers=auth_headers_apikey,
         )
-        assert response.status_code == 200
-        # labels normalize to plain uuids at the API boundary
-        assert response.get_json()["result"]["metadata"]["scopes"] == [_plain(scope_uuid)]
+        assert response.status_code == 403
 
-    def test_advisory_auto_label_still_writes(self, client, auth_headers, scope_uuid):
-        """Inheritance runs advisory too — no silently-global corpus."""
+    def test_scoped_read_denied_without_grant_regardless_of_env(
+        self, client, auth_headers, agent_key, scope_uuid, retired_flag_off
+    ):
+        assert client.post(
+            "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers
+        ).status_code == 200
+        add = client.post(
+            "/mg",
+            json={"op": "add", "type": "Note",
+                  "data": {"title": "secret", "description": "secret"}},
+            headers=auth_headers,
+        )
+        note_uuid = add.get_json()["result"]["uuid"]
+
+        get = client.post(
+            "/mg", json={"op": "get", "target": note_uuid}, headers=agent_key
+        )
+        assert get.status_code == 403, get.get_json()
+        assert get.get_json()["error"]["details"]["code"] == "scope_read_denied"
+
+    def test_unscoped_items_stay_global_regardless_of_env(
+        self, client, agent_key, scope_uuid, retired_flag_off
+    ):
+        """SG-1 with the retired variable set off: unlabeled items stay
+        the global space."""
+        add = client.post(
+            "/mg",
+            json={"op": "add", "type": "Note",
+                  "data": {"title": "public note", "description": "public note"}},
+            headers=agent_key,
+        )
+        assert add.status_code == 200
+        note_uuid = add.get_json()["result"]["uuid"]
+
+        query = client.post(
+            "/mg",
+            json={"op": "query", "target_type": "fact", "type": "Note"},
+            headers=agent_key,
+        )
+        assert query.status_code == 200, query.get_json()
+        assert any(
+            r["uuid"] == note_uuid
+            for r in query.get_json()["result"]["results"]
+        )
+
+    def test_auto_label_still_writes(self, client, auth_headers, scope_uuid):
+        """Labeling at creation (§4.6) was never env-gated: an entered
+        operator's add still carries the active scope's label."""
         assert client.post(
             "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers
         ).status_code == 200
@@ -573,7 +675,7 @@ class TestRelabelGovernance:
         assert response.status_code == 200
         return response.get_json()["result"]["uuid"]
 
-    def test_holder_can_remove_label(self, client, auth_headers, two_sorters, enforcement):
+    def test_holder_can_remove_label(self, client, auth_headers, two_sorters):
         """sorter-a (triage+finances grants, inside triage) re-files the
         item out of finances — removal requires holding finances ✓."""
         item = self._labeled_item(client, auth_headers, two_sorters["triage"],
@@ -588,7 +690,7 @@ class TestRelabelGovernance:
         assert response.status_code == 200, response.get_json()
         assert response.get_json()["result"]["metadata"]["scopes"] == [_plain(two_sorters["triage"])]
 
-    def test_without_target_grant_removal_denied(self, client, auth_headers, two_sorters, enforcement):
+    def test_without_target_grant_removal_denied(self, client, auth_headers, two_sorters):
         """sorter-b (triage grant only) cannot strip the finances label —
         D2: removal requires the removed scope's grant."""
         item = self._labeled_item(client, auth_headers, two_sorters["triage"],
@@ -603,7 +705,7 @@ class TestRelabelGovernance:
         assert response.status_code == 403, response.get_json()
         assert response.get_json()["error"]["details"]["code"] == "scope_grant_required"
 
-    def test_adding_label_via_amend_also_gated(self, client, auth_headers, two_sorters, enforcement):
+    def test_adding_label_via_amend_also_gated(self, client, auth_headers, two_sorters):
         """Symmetry: adding a label through amend needs its grant too."""
         item = self._labeled_item(client, auth_headers, two_sorters["triage"],
                                   two_sorters["finances"])

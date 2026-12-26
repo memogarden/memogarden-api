@@ -465,7 +465,7 @@ def test_scopes_overview_shape(client, auth_headers, core):
     response = client.get("/api/v1/scopes/overview", headers=auth_headers)
     assert response.status_code == 200
     data = response.get_json()
-    assert data["enforcement"] is False  # conftest env: flag off
+    assert data["enforcement"] is True  # unconditional default-ON (PL-3: gate retired)
     triage_entry = next(s for s in data["scopes"] if s["label"] == "Triage / Untrusted")
     assert triage_entry["fact_count"] == 2
     assert isinstance(data["grants"], list)

@@ -5,8 +5,8 @@
 - GET /api/v1/artifacts/<uuid>    — detail incl. content + source-fact summary
 - GET /api/v1/artifacts/<uuid>/file — the stored source document's bytes
 
-JWT-only (operator surface); §4.5-gated via scope_access (advisory while
-MEMOGARDEN_SCOPE_ENFORCEMENT is off, enforced when on). The lexical mode
+JWT-only (operator surface); §4.5-gated via scope_access — enforced
+unconditionally (the env gate is retired, Phase-0 PL-3). The lexical mode
 runs on entity_fts — the runtime-ensured internal index; tests ensure it
 explicitly because the api conftest replaces _create_connection.
 """
@@ -434,7 +434,6 @@ def test_enforcement_on_keeps_the_operator_sovereign(
     rows from the sovereign operator, whatever the labels say. The §4.5
     predicate still runs (its result gates /mg access for keyed
     principals); over HTTP on this surface it is always visible."""
-    monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
     private = _make_scope(core, "NS", visibility="private")
     public = _make_scope(core, "Household", visibility="public")
     _make_artifact(core, "Secret", "unit material", scopes=[private])

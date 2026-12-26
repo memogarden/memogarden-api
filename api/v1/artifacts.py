@@ -8,8 +8,9 @@ get/query verbs, which gate with the same predicates).
 
 Scope: artifact labels live in `data.scopes` (plain uuids, the entity
 convention) and every read runs the RFC-011 §4.5 predicate through
-scope_access — advisory while MEMOGARDEN_SCOPE_ENFORCEMENT is off,
-enforced when it flips. Search is ladder-shaped like /items/search:
+scope_access — enforced unconditionally (the MEMOGARDEN_SCOPE_ENFORCEMENT
+env gate is retired, Phase-0 PL-3 2026-12-26). Search is ladder-shaped
+like /items/search:
 recent → keyword_fallback (LIKE via core.entity.search) → lexical
 (entity_fts BM25 via Core.search_entity_fts — the runtime-ensured
 internal index; FTS failures degrade down the ladder, never up).

@@ -137,9 +137,6 @@ class TestFactScopeFrameVisibility:
     (agent-bound exclusion; inside-frame visibility; unscoped global).
     No visibility semantics are changed or asserted beyond RFC-011."""
 
-    @pytest.fixture
-    def enforcement(self, monkeypatch):
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
 
     @pytest.fixture
     def scope_uuid(self, client, auth_headers):
@@ -168,7 +165,7 @@ class TestFactScopeFrameVisibility:
         return {"X-API-Key": key["key"], "Content-Type": "application/json"}
 
     def test_agent_bound_key_frame_filtered_sovereign_sees_all(
-        self, client, auth_headers, agent_key, scope_uuid, enforcement
+        self, client, auth_headers, agent_key, scope_uuid
     ):
         assert client.post(
             "/mg", json={"op": "enter", "scope": scope_uuid}, headers=auth_headers

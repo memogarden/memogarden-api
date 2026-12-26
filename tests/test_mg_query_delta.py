@@ -292,12 +292,11 @@ class TestFactDeltaWalk:
         assert delta["vanished"] == [a["uuid"]]
 
     def test_vanished_hides_scoped_rows_from_outside_frame(
-        self, client, auth_headers, monkeypatch
+        self, client, auth_headers
     ):
         """SG-10 parity for the drop list: a superseded candidate whose
         labels the requester may not see must not surface its uuid —
         same posture as results (judged by the row's own labels)."""
-        monkeypatch.setenv("MEMOGARDEN_SCOPE_ENFORCEMENT", "1")
 
         scope_response = client.post(
             "/mg",
