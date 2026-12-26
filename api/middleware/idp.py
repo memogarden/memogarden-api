@@ -80,6 +80,13 @@ FLOW_COOKIE = "mg_idp_flow"
 FLOW_TTL_SECONDS = 600  # 10 min: authorize → consent → callback
 _DISCOVERY_TTL_SECONDS = 300  # IdP sends Cache-Control: max-age=300
 
+# Bounded-stale serving (OF-21, phase-1 ride-along 2026-12-26): when an IdP
+# fetch fails, the cached discovery document / JWK set keeps being served
+# up to this bound — our own IdP, key rotation under our control and rare,
+# and the bound covers multi-day WAN loss; beyond it the pre-existing
+# error surfaces apply unchanged.
+_IDP_STALE_CACHE_SECONDS = 7 * 86400
+
 _HTTP_TIMEOUT_SECONDS = 10
 
 # RFC 8628 device-flow client (IdP half, slice 2026-12-15): pinned by the
@@ -126,8 +133,12 @@ def get_discovery() -> dict:
 
     Validates that the document's issuer equals the configured issuer
     (mix-up defense) and that the three endpoints K1/K3 need exist.
-    Fetch failures map to ServiceUnavailable (503 + Retry-After — the
-    IdP is down or unreachable; login is a transient failure then).
+    Fetch failures serve the cached document while it is bounded-stale
+    (within _IDP_STALE_CACHE_SECONDS — the IdP is the online-enhancement
+    plane, ruling R2: its unreachability must not degrade localhost/LAN
+    operation); beyond the bound they map to ServiceUnavailable (503 +
+    Retry-After — the IdP is down or unreachable and nothing served is
+    trustworthy; login is a transient failure then).
     """
     issuer = idp_issuer()
     url = f"{issuer}/.well-known/openid-configuration"
@@ -142,8 +153,21 @@ def get_discovery() -> dict:
 
     try:
         doc = _fetch_json(url)
-    except Exception as e:  # noqa: BLE001 — any fetch failure is a 503
+    except Exception as e:  # noqa: BLE001 — bounded-stale or 503 below
         logger.warning("IdP discovery fetch failed for %s: %s", url, e)
+        cached_doc = _DISCOVERY_CACHE["doc"]
+        if (
+            _DISCOVERY_CACHE["key"] == url
+            and cached_doc is not None
+            and now - _DISCOVERY_CACHE["fetched_at"] < _IDP_STALE_CACHE_SECONDS
+        ):
+            logger.info(
+                "IdP discovery fetch failed; serving bounded-stale discovery "
+                "for %s (age %ds)",
+                issuer,
+                int(now - _DISCOVERY_CACHE["fetched_at"]),
+            )
+            return cached_doc
         raise ServiceUnavailable(  # noqa: B904
             "Identity provider is unreachable",
             {"code": "idp_unavailable", "issuer": issuer},
@@ -187,9 +211,16 @@ def get_jwks_set(refresh: bool = False):
     selection happens here (dual-slot rotation, IdP spec §7.1: active +
     previous key both live in the set).
 
+    OF-21 bounded-stale serving: a failed fetch/parse (including the
+    refresh=True unknown-kid refetch) serves the cached set while it is
+    within _IDP_STALE_CACHE_SECONDS — token validation then proceeds
+    exactly as with a fresh set — and raises the normalized error only
+    past the bound.
+
     Raises:
-        jwt.InvalidTokenError: Fetch or parse failure (normalized so
-            every caller's error mapping stays single-type).
+        jwt.InvalidTokenError: Fetch or parse failure with no
+            bounded-stale cache to serve (normalized so every caller's
+            error mapping stays single-type).
     """
     jwks_uri = get_discovery()["jwks_uri"]
     now = time.monotonic()
@@ -205,6 +236,17 @@ def get_jwks_set(refresh: bool = False):
         jwk_set = jwt.PyJWKSet.from_dict(doc)
     except Exception as e:  # noqa: BLE001 — normalized below
         logger.warning("IdP JWKS fetch failed for %s: %s", jwks_uri, e)
+        cached_set = _JWKS_CACHE["jwk_set"]
+        if (
+            cached_set is not None
+            and now - _JWKS_CACHE["fetched_at"] < _IDP_STALE_CACHE_SECONDS
+        ):
+            logger.info(
+                "IdP JWKS fetch failed; serving bounded-stale JWK set "
+                "(age %ds)",
+                int(now - _JWKS_CACHE["fetched_at"]),
+            )
+            return cached_set
         raise jwt.InvalidTokenError(f"IdP JWKS unavailable: {e}")  # noqa: B904
 
     _JWKS_CACHE["fetched_at"] = now

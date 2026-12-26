@@ -20,6 +20,7 @@ import base64
 import hashlib
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import jwt as pyjwt
@@ -42,6 +43,23 @@ TEST_PASSWORD = "TestPass123"
 WEB_CLIENT_ID = "cli_rEo4zcVMD5TCH6MJ"
 DEVICE_CLIENT_ID = "cli_device_operator"
 ISSUER = "https://accounts.memogarden.net"
+
+# Captured at import (before any fixture monkeypatching): the REAL
+# get_discovery. The bounded-stale tests (OF-21) exercise the module's own
+# cache logic, which the idp_env fixture stubs out.
+_REAL_GET_DISCOVERY = idp_module.get_discovery
+
+
+def _discovery_doc(gen="fixture"):
+    """A well-formed discovery document for the fixture issuer (the gen
+    marker lets tests tell a fresh fetch from the cached doc)."""
+    return {
+        "issuer": ISSUER,
+        "authorization_endpoint": "http://127.0.0.1:1/authorize",
+        "token_endpoint": "http://127.0.0.1:1/token",
+        "jwks_uri": "http://127.0.0.1:1/jwks.json",
+        "gen": gen,
+    }
 
 
 # ============================================================================
@@ -787,3 +805,213 @@ def test_signing_key_unknown_kid_normalized(client, idp_mode, idp_keypair):
     resp = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 401
     assert resp.get_json()["error"]["details"]["code"] == "invalid_token"
+
+
+# ============================================================================
+# OF-21 bounded-stale cache (phase-1 ride-along, 2026-12-26): on an IdP
+# fetch failure, discovery/JWKS serve their cached document while it is
+# within _IDP_STALE_CACHE_SECONDS (7 days); beyond the bound the
+# pre-existing error surfaces apply unchanged.
+# ============================================================================
+
+
+@pytest.fixture
+def real_discovery(monkeypatch):
+    """Restore the module's REAL get_discovery + a clean discovery cache
+    (idp_env stubs get_discovery; the OF-21 discovery tests exercise the
+    real one)."""
+    monkeypatch.setattr(idp_module, "get_discovery", _REAL_GET_DISCOVERY)
+    monkeypatch.setattr(
+        idp_module,
+        "_DISCOVERY_CACHE",
+        {"key": None, "fetched_at": 0.0, "doc": None},
+    )
+    yield
+
+
+def _seed_discovery_cache(monkeypatch, fetched_at):
+    """Seed the discovery cache with a valid doc for the configured
+    issuer, fetched at the given monotonic timestamp; returns the doc."""
+    url = f"{idp_module.idp_issuer()}/.well-known/openid-configuration"
+    doc = _discovery_doc(gen="cached")
+    monkeypatch.setattr(
+        idp_module,
+        "_DISCOVERY_CACHE",
+        {"key": url, "fetched_at": fetched_at, "doc": doc},
+    )
+    return doc
+
+
+def _failing_fetch(url):
+    raise OSError("network down")
+
+
+def test_discovery_fetch_failure_serves_bounded_stale(
+    idp_mode, real_discovery, monkeypatch
+):
+    """OF-21: the discovery fetch fails but a within-bound cached doc
+    exists (TTL long expired, still under the 7-day stale bound) — the
+    stale doc is served with fresh-doc semantics, no raise."""
+    ttl = idp_module._DISCOVERY_TTL_SECONDS
+    cached_doc = _seed_discovery_cache(
+        monkeypatch, time.monotonic() - (ttl + 60)
+    )
+    monkeypatch.setattr(idp_module, "_fetch_json", _failing_fetch)
+
+    doc = idp_module.get_discovery()
+    assert doc is cached_doc  # the cached doc, unraised
+
+
+def test_discovery_fetch_failure_beyond_stale_bound_503(
+    idp_mode, real_discovery, platform_client, monkeypatch
+):
+    """OF-21: past the 7-day bound the pre-existing surface applies
+    unchanged — get_discovery raises ServiceUnavailable(idp_unavailable)
+    and the login entry answers 503 with that code."""
+    stale = idp_module._IDP_STALE_CACHE_SECONDS
+    _seed_discovery_cache(monkeypatch, time.monotonic() - (stale + 3600))
+    monkeypatch.setattr(idp_module, "_fetch_json", _failing_fetch)
+
+    with pytest.raises(idp_module.ServiceUnavailable) as excinfo:
+        idp_module.get_discovery()
+    assert excinfo.value.details["code"] == "idp_unavailable"
+    assert excinfo.value.details["issuer"] == ISSUER
+
+    # The 503 mapping at the HTTP surface is unchanged (login entry).
+    resp = platform_client.get("/auth/login")
+    assert resp.status_code == 503
+    err = resp.get_json()["error"]
+    assert err["type"] == "ServiceUnavailable"
+    assert err["details"]["code"] == "idp_unavailable"
+
+
+def test_jwks_fetch_failure_serves_bounded_stale(
+    idp_mode, idp_keypair, monkeypatch
+):
+    """OF-21: the JWKS fetch fails with the cache beyond the 300s TTL
+    (a fetch genuinely attempted) but within the stale bound — the cached
+    JWK set is served; kid selection and full access-token validation
+    then proceed exactly as with a fresh set."""
+    ttl = idp_module._DISCOVERY_TTL_SECONDS
+    cached_set = idp_module.jwt.PyJWKSet.from_dict(
+        {"keys": [idp_keypair["jwk"]]}
+    )
+    monkeypatch.setattr(
+        idp_module,
+        "_JWKS_CACHE",
+        {"fetched_at": time.monotonic() - (ttl + 60), "jwk_set": cached_set},
+    )
+    monkeypatch.setattr(idp_module, "_fetch_json", _failing_fetch)
+
+    served = idp_module.get_jwks_set()
+    assert served is cached_set
+
+    token = _access_token(idp_keypair["pem"])  # kid test-key-1
+    key = idp_module._signing_key_for(token)
+    assert key.key_id == "test-key-1"
+    claims = idp_module.validate_idp_access_token(token)
+    assert claims["sub"] == "acc_test-0000"
+
+
+def test_jwks_fetch_failure_beyond_stale_bound(
+    idp_mode, idp_keypair, monkeypatch
+):
+    """OF-21: past the bound the normalized 'IdP JWKS unavailable' error
+    applies unchanged."""
+    stale = idp_module._IDP_STALE_CACHE_SECONDS
+    cached_set = idp_module.jwt.PyJWKSet.from_dict(
+        {"keys": [idp_keypair["jwk"]]}
+    )
+    monkeypatch.setattr(
+        idp_module,
+        "_JWKS_CACHE",
+        {"fetched_at": time.monotonic() - (stale + 3600),
+         "jwk_set": cached_set},
+    )
+    monkeypatch.setattr(idp_module, "_fetch_json", _failing_fetch)
+
+    with pytest.raises(pyjwt.InvalidTokenError, match="IdP JWKS unavailable"):
+        idp_module.get_jwks_set()
+
+
+def test_successful_fetch_resets_stale_clock(
+    idp_mode, idp_keypair, real_discovery, monkeypatch
+):
+    """OF-21: a successful fetch overwrites fetched_at AND the cached
+    document/set — the stale clock starts fresh from the new fetch."""
+    ttl = idp_module._DISCOVERY_TTL_SECONDS
+    old_ts = time.monotonic() - (ttl + 60)
+
+    # Discovery: an old within-bound cache, then a SUCCESSFUL fetch.
+    url = f"{ISSUER}/.well-known/openid-configuration"
+    monkeypatch.setattr(
+        idp_module,
+        "_DISCOVERY_CACHE",
+        {"key": url, "fetched_at": old_ts, "doc": _discovery_doc(gen="old")},
+    )
+
+    def _successful_fetch(fetched_url):
+        if fetched_url == url:
+            return _discovery_doc(gen="new")
+        return {"keys": [idp_keypair["jwk"]]}  # the JWKS document
+
+    monkeypatch.setattr(idp_module, "_fetch_json", _successful_fetch)
+
+    doc = idp_module.get_discovery()
+    assert doc["gen"] == "new"
+    assert idp_module._DISCOVERY_CACHE["fetched_at"] > old_ts
+    assert time.monotonic() - idp_module._DISCOVERY_CACHE["fetched_at"] < 60
+
+    # JWKS: the same reset over the JWK-set cache (a new set replaces the
+    # sentinel and the stale clock restarts).
+    old_pub = (
+        ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    )
+    sentinel_set = idp_module.jwt.PyJWKSet.from_dict({"keys": [
+        {"kty": "EC", "crv": "P-256", "kid": "old-set-key", "use": "sig",
+         "alg": "ES256", "x": _b64url_uint(old_pub.x),
+         "y": _b64url_uint(old_pub.y)},
+    ]})
+    monkeypatch.setattr(
+        idp_module,
+        "_JWKS_CACHE",
+        {"fetched_at": old_ts, "jwk_set": sentinel_set},
+    )
+    jwk_set = idp_module.get_jwks_set()
+    assert {k.key_id for k in jwk_set.keys} == {"test-key-1"}
+    assert idp_module._JWKS_CACHE["fetched_at"] > old_ts
+    assert time.monotonic() - idp_module._JWKS_CACHE["fetched_at"] < 60
+
+
+def test_kid_miss_refetch_failure_serves_stale_set(
+    idp_mode, idp_keypair, monkeypatch
+):
+    """OF-21 on the rotation path: refresh=False hits the cache (fresh,
+    but the token's kid is missing), refresh=True refetch FAILS — the
+    within-bound cached set is served for the retry (no 'IdP JWKS
+    unavailable' escape); the kid still missing from it yields
+    _signing_key_for's own normalized unable-to-find error, unchanged."""
+    old_pub = (
+        ec.generate_private_key(ec.SECP256R1()).public_key().public_numbers()
+    )
+    stale_only = {"keys": [
+        {"kty": "EC", "crv": "P-256", "kid": "old-set-key", "use": "sig",
+         "alg": "ES256", "x": _b64url_uint(old_pub.x),
+         "y": _b64url_uint(old_pub.y)},
+    ]}
+    cached_set = idp_module.jwt.PyJWKSet.from_dict(stale_only)
+    monkeypatch.setattr(
+        idp_module,
+        "_JWKS_CACHE",
+        {"fetched_at": time.monotonic() - 10.0, "jwk_set": cached_set},
+    )
+    monkeypatch.setattr(idp_module, "_fetch_json", _failing_fetch)
+
+    # The refetch path itself serves the stale set (never raises).
+    served = idp_module.get_jwks_set(refresh=True)
+    assert served is cached_set
+
+    token = _access_token(idp_keypair["pem"])  # kid test-key-1, not in set
+    with pytest.raises(pyjwt.InvalidTokenError) as excinfo:
+        idp_module._signing_key_for(token)
+    assert "Unable to find an IdP signing key" in str(excinfo.value)
