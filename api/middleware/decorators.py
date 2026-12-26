@@ -207,8 +207,10 @@ def _authenticate_web_session():
     from .web_session import (
         SESSION_COOKIE,
         SESSION_ROLLOVER_THRESHOLD_DAYS,
+        SessionLifetimeExceeded,
         enforce_session_csrf,
         mint_session_renewal,
+        session_expiry_details,
         validate_session,
     )
 
@@ -219,7 +221,19 @@ def _authenticate_web_session():
         except jwt.ExpiredSignatureError:
             logger.warning("Web session cookie expired")
             raise AuthenticationError(  # noqa: B904
-                "Session has expired", {"code": "session_expired"}
+                "Session has expired", session_expiry_details(cookie_token)
+            )
+        except SessionLifetimeExceeded as e:
+            # OF-34: the absolute cap is expiry, not malformation — same
+            # session_expired discriminator, with the cap timestamps.
+            logger.warning("Web session cookie past its absolute lifetime cap")
+            raise AuthenticationError(  # noqa: B904
+                "Session has expired",
+                session_expiry_details(
+                    cookie_token,
+                    expires_at=e.session_expires_at,
+                    last_refreshed_at=e.session_last_refreshed_at,
+                ),
             )
         except jwt.InvalidTokenError as e:
             logger.warning(f"Invalid web session cookie: {e}")
@@ -237,7 +251,7 @@ def _authenticate_web_session():
         if user is None:
             raise AuthenticationError(
                 "Session user no longer exists",
-                {"user_id": claims["sub"]},
+                {"code": "invalid_session", "user_id": claims["sub"]},
             )
 
         # The Core users row is THE principal (RFC-019 §3.4): a password-
@@ -389,7 +403,7 @@ def _authenticate_jwt():
             )
         raise AuthenticationError(
             "Missing authorization header",
-            {"expected": "Authorization: Bearer <token>"}
+            {"code": "missing_auth", "expected": "Authorization: Bearer <token>"},
         )
 
     # Parse Bearer token
