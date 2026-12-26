@@ -153,6 +153,7 @@ def test_health_omits_apps_key_when_none_flipped(flask_app, monkeypatch):
     assert "apps" not in body
     assert set(body.keys()) == {
         "status", "instance_id", "identity_mode", "api_version", "instance_name",
+        "binds", "mode",
     }
 
 

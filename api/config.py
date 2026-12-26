@@ -50,6 +50,33 @@ def _get_config_path() -> Optional[Path]:
     return Path(config_path) if config_path else None
 
 
+def get_configured_binds() -> list:
+    """The server's configured gunicorn binds as "host:port" strings.
+
+    RFC-007 §3.2 health posture (amendment A8, offline-first Phase-1):
+    GET /-/health advertises these so clients know where the instance
+    listens. This mirrors gunicorn.conf.py's ``bind`` parsing EXACTLY —
+    same env vars, same precedence, same mechanics — so what /-/health
+    reports agrees with what gunicorn actually bound in production
+    (the api worker inherits the same environment):
+
+    1. ``MEMOGARDEN_BINDS`` when set: comma-separated list, whitespace
+       stripped, empty segments dropped.
+    2. else ``MEMOGARDEN_BIND``: the single-address fallback.
+    3. else the single default ``127.0.0.1:5000``.
+
+    Read at CALL time (same style as _get_default_verb above), not
+    baked into the settings singleton at import: the env the server
+    processes share is the value, and tests can monkeypatch it. Note
+    the set-but-empty edge mirrors gunicorn verbatim:
+    ``MEMOGARDEN_BINDS=""`` yields ``[]`` (gunicorn would bind nothing).
+    """
+    raw = os.environ.get(
+        "MEMOGARDEN_BINDS", os.environ.get("MEMOGARDEN_BIND", "127.0.0.1:5000")
+    )
+    return [a.strip() for a in raw.split(",") if a.strip()]
+
+
 class APISettings(Settings):
     """Application settings loaded from TOML config (RFC 004).
 
