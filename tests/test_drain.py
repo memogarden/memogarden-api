@@ -19,6 +19,7 @@ import json
 
 import pytest
 
+from api.config import APISettings, settings
 from tests.test_enroll_app_local import (
     _app_conn,
     _enroll_approve_claim,
@@ -1977,4 +1978,234 @@ class TestDrainCreateAdopt:
         result = response.get_json()["results"][0]
         assert result["status"] == "mapped"  # minted, not adopted
         assert _live_source_id_count(native) == 2  # the Task AND the Recurrence
+
+
+# ============================================================================
+# Defer accounting (memogarden#35): a record whose relation target NEVER
+# drains (orphaned draft / deleted parent / picker misfire) used to defer
+# forever — client-journal `sent`, re-flushing every tick, invisible (the
+# deferred lane has no chip; "0 pending" lies). The ledger counts
+# consecutive flushes of the same record (app_id + internal_uuid +
+# payload hash) and converts past the threshold to a terminal `rejected`,
+# which rides the client's existing dead-letter chip + auto-discard
+# machinery with zero client deploy.
+# ============================================================================
+
+
+@pytest.fixture(autouse=True)
+def _isolated_defer_ledger():
+    """Fresh ledger per test — in-memory process-global state must
+    never leak across tests (order-independence pin). Clearing around
+    EVERY test in this file is harmless for the pre-accounting pins and
+    keeps the accounting pins below hermetic."""
+    from api.handlers import drain as drain_module
+
+    drain_module._defer_ledger.clear()
+    yield
+    drain_module._defer_ledger.clear()
+
+
+def _defer_entry_count(drain_module, internal_uuid):
+    """Sum of ledger counts under one internal_uuid (any payload hash)."""
+    return sum(
+        entry["count"]
+        for (app_id, uuid, _hash), entry in drain_module._defer_ledger.items()
+        if uuid == internal_uuid
+    )
+
+
+class TestDrainDeferAccounting:
+    def _deferred_create(self, internal_uuid="u-dep", target="u-missing"):
+        return _create(
+            internal_uuid,
+            payload={
+                "label": "dep",
+                "relations": [
+                    {"relation_type": "explains", "target": target}
+                ],
+            },
+        )
+
+    def _flush(self, client, app_key, records, batch_id):
+        return _status_map(
+            _drain(client, app_key, _batch(records, batch_id=batch_id))
+        )
+
+    def test_defers_below_default_threshold_rejects_at_it(
+        self, client, app_key
+    ):
+        """Flushes 1..9 of the same record (same identity, same payload)
+        defer; the 10th flush — the DEFAULT threshold — flips to the
+        terminal rejected with the exact new reason string. The entry is
+        deleted on the reject: the next flush counts from scratch
+        (defers again) rather than re-rejecting immediately."""
+        from api.handlers import drain as drain_module
+
+        rec = self._deferred_create()
+        for i in range(1, 10):
+            statuses = self._flush(client, app_key, [rec], f"b{i}")
+            assert statuses["u-dep"]["status"] == "deferred"
+        statuses = self._flush(client, app_key, [rec], "b10")
+        assert statuses["u-dep"]["status"] == "rejected"
+        assert statuses["u-dep"]["reason"] == (
+            "relation target never drained after repeated flushes: "
+            "u-missing"
+        )
+        # terminal = ledger entry gone; a subsequent flush restarts at 1
+        assert drain_module._defer_ledger == {}
+        assert self._flush(client, app_key, [rec], "b11")[
+            "u-dep"
+        ]["status"] == "deferred"
+
+    def test_mapped_verdict_clears_ledger(self, client, app_key):
+        """A success (mapped) on any flush clears the ledger — a later
+        defer for the same record starts from 1 again, not from the
+        previous count."""
+        from api.handlers import drain as drain_module
+
+        rec = self._deferred_create(target="u-target")
+        statuses = self._flush(client, app_key, [rec], "b1")
+        assert statuses["u-dep"]["status"] == "deferred"
+        assert _defer_entry_count(drain_module, "u-dep") == 1
+
+        # the target drains; the SAME record (same payload) now maps and
+        # its ledger entry is cleared
+        mapped = self._flush(
+            client, app_key, [_create("u-target", type="Task")], "b2"
+        )
+        assert mapped["u-target"]["status"] == "mapped"
+        statuses = self._flush(client, app_key, [rec], "b3")
+        assert statuses["u-dep"]["status"] == "mapped"
+        assert drain_module._defer_ledger == {}
+
+    def test_payload_change_resets_count(self, client, app_key, monkeypatch):
+        """A payload change between flushes (same internal_uuid — the
+        folded-edit shape: a pending create absorbing an amend changes
+        its relations) starts a FRESH count instead of false-rejecting:
+        with threshold 2 the first flush of each distinct payload defers
+        and only a REPEAT of the same payload rejects."""
+        rec_v1 = self._deferred_create()  # label "dep"
+        rec_v2 = self._deferred_create()
+        rec_v2["payload"]["label"] = "dep-edited"
+
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        statuses = self._flush(client, app_key, [rec_v1], "b1")
+        assert statuses["u-dep"]["status"] == "deferred"
+        # different payload, same identity: count resets — must NOT
+        # reject on what would have been count 2 under identity-only
+        # keying
+        statuses = self._flush(client, app_key, [rec_v2], "b2")
+        assert statuses["u-dep"]["status"] == "deferred"
+        # the second flush of the SAME payload hits the threshold
+        statuses = self._flush(client, app_key, [rec_v2], "b3")
+        assert statuses["u-dep"]["status"] == "rejected"
+        assert statuses["u-dep"]["reason"] == (
+            "relation target never drained after repeated flushes: "
+            "u-missing"
+        )
+
+    def test_different_records_never_cross_count(
+        self, client, app_key, monkeypatch
+    ):
+        """Distinct internal uuids defer independently: with threshold
+        2, two different records each defer their first flush and only
+        the second flush OF THE SAME record rejects."""
+        rec_a = self._deferred_create(internal_uuid="u-dep-a")
+        rec_b = self._deferred_create(internal_uuid="u-dep-b")
+
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        statuses = self._flush(client, app_key, [rec_a], "b1")
+        assert statuses["u-dep-a"]["status"] == "deferred"
+        # rec_b's FIRST flush must not inherit rec_a's count
+        statuses = self._flush(client, app_key, [rec_b], "b2")
+        assert statuses["u-dep-b"]["status"] == "deferred"
+        # each record rejects on its own second flush
+        statuses = self._flush(client, app_key, [rec_a], "b3")
+        assert statuses["u-dep-a"]["status"] == "rejected"
+        statuses = self._flush(client, app_key, [rec_b], "b4")
+        assert statuses["u-dep-b"]["status"] == "rejected"
+
+    def test_fact_lane_participates_in_same_accounting(
+        self, client, app_key, triage_scope, monkeypatch
+    ):
+        """The fact lane's clean-miss defer rides the same ledger: a
+        Note targeting a never-drained Event rejects on the
+        threshold-th flush of the same record."""
+        note_payload = {
+            "data": {"description": "n"},
+            "metadata": {"source": APP, "day": _DAY, "task_source_id": "Y"},
+            "relations": [
+                {"relation_type": "contained_by", "target": "Y::2026-12-13"}
+            ],
+        }
+        rec = _fact("Y-note", "Note", note_payload)
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        statuses = self._flush(client, app_key, [rec], "b1")
+        assert statuses["Y-note"]["status"] == "deferred"
+        statuses = self._flush(client, app_key, [rec], "b2")
+        assert statuses["Y-note"]["status"] == "rejected"
+        assert statuses["Y-note"]["reason"] == (
+            "relation target never drained after repeated flushes: "
+            "Y::2026-12-13"
+        )
+
+    def test_threshold_env_overridable(self, monkeypatch, tmp_path):
+        """The threshold follows the settings pattern's env-override
+        idiom (env wins over TOML; invalid values fail fast at settings
+        load)."""
+        missing = tmp_path / "missing.toml"
+        config = tmp_path / "config.toml"
+        config.write_text("[api]\ndrain_defer_reject_threshold = 4\n")
+
+        monkeypatch.delenv(
+            "MEMOGARDEN_DRAIN_DEFER_REJECT_THRESHOLD", raising=False
+        )
+        # TOML value when the env var is absent
+        s = APISettings(config_path=config, verb="run")
+        assert s.drain_defer_reject_threshold == 4
+        s = APISettings(config_path=missing, verb="run")
+        assert s.drain_defer_reject_threshold == 10
+
+        # env wins over TOML
+        monkeypatch.setenv("MEMOGARDEN_DRAIN_DEFER_REJECT_THRESHOLD", "3")
+        s = APISettings(config_path=config, verb="run")
+        assert s.drain_defer_reject_threshold == 3
+
+        # garbage and out-of-range values fail fast at load
+        monkeypatch.setenv("MEMOGARDEN_DRAIN_DEFER_REJECT_THRESHOLD", "bogus")
+        with pytest.raises(ValueError, match="drain_defer_reject_threshold"):
+            APISettings(config_path=missing, verb="run")
+        monkeypatch.setenv("MEMOGARDEN_DRAIN_DEFER_REJECT_THRESHOLD", "0")
+        with pytest.raises(ValueError, match="drain_defer_reject_threshold"):
+            APISettings(config_path=missing, verb="run")
+
+    def test_live_end_to_end_pin_small_threshold(
+        self, client, app_key, monkeypatch
+    ):
+        """The live incident's shape at a small threshold: the same
+        record re-flushed past the threshold exits as rejected — and
+        the rejected verdict is the client dead-letter family's trigger
+        (the reason deliberately carries none of its match needles:
+        unknown internal/global uuid, ambiguous), so the chip shows the
+        generic copy with zero client deploy."""
+        from api.handlers import drain as drain_module
+
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        rec = self._deferred_create()
+        assert self._flush(client, app_key, [rec], "b1")[
+            "u-dep"
+        ]["status"] == "deferred"
+        statuses = self._flush(client, app_key, [rec], "b2")
+        assert statuses["u-dep"]["status"] == "rejected"
+        reason = statuses["u-dep"]["reason"]
+        for needle in (
+            "unknown internal uuid",
+            "unknown global uuid",
+            "unknown global relation target",
+            "ambiguous",
+        ):
+            assert needle not in reason
+        # nothing minted across the whole arc — defer/reject applies
+        # nothing (same posture as the plain deferred lane)
+        assert _entity_by_ref(APP, "u-dep") is None
 

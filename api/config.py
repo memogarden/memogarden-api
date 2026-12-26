@@ -138,6 +138,39 @@ class APISettings(Settings):
             "enrollment_rate_limit_per_hour", 20
         )
 
+        # Drain defer accounting (memogarden#35): the number of
+        # CONSECUTIVE flushes on which the same record (same app_id +
+        # internal_uuid + payload hash) may defer on a never-draining
+        # relation target before drain returns a terminal `rejected`
+        # ("relation target never drained after repeated flushes:
+        # <target>") — which rides the client's existing dead-letter
+        # chip + auto-discard machinery instead of retrying forever as
+        # an invisible `sent` record. Default 10: a legit cross-batch
+        # defer resolves within 1-2 ticks, so 10 consecutive flushes is
+        # a >=10x margin. False-reject posture: a record is only
+        # rejected when the SERVER saw the identical payload defer 10
+        # consecutive flushes — an offline device never reaches the
+        # server, so it never accrues counts. Env override wins over
+        # TOML; a non-integer (or <1) value fails fast here at settings
+        # load rather than 500ing per drain later.
+        raw_threshold = os.environ.get(
+            "MEMOGARDEN_DRAIN_DEFER_REJECT_THRESHOLD",
+            api_config.get("drain_defer_reject_threshold", 10),
+        )
+        try:
+            drain_defer_reject_threshold = int(raw_threshold)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "Invalid drain_defer_reject_threshold: "
+                f"{raw_threshold!r} (expected an integer >= 1)"
+            )
+        if drain_defer_reject_threshold < 1:
+            raise ValueError(
+                "Invalid drain_defer_reject_threshold: "
+                f"{drain_defer_reject_threshold} (expected an integer >= 1)"
+            )
+        self.drain_defer_reject_threshold = drain_defer_reject_threshold
+
         # JWT configuration (from [security] section for RFC 004 compliance)
         security_config = self._config.get("security", {})
         self.jwt_secret_key = security_config.get(

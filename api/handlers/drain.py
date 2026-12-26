@@ -130,13 +130,16 @@ SDK's feedback re-keys the client row to the adopted global. Ambiguous
 native uid → per-record ``rejected``, never mint-on-ambiguity.
 """
 
+import hashlib
 import json
 import logging
 import re
+import threading
 from urllib.parse import urlparse
 
 from flask import g, request
 
+from ..config import settings
 from system.core import get_core
 from system.exceptions import (
     PermissionDenied,
@@ -202,6 +205,141 @@ def _result(internal_uuid, status, global_uuid=None, reason=None, via=None) -> d
         # adopt, or a fresh mint. Consumers ignore unknown fields.
         out["via"] = via
     return out
+
+
+# ---------------------------------------------------------------------------
+# Defer accounting (memogarden#35): a drain record whose relation target
+# NEVER drains (orphaned draft / deleted parent / picker misfire) used to
+# defer forever — the deferred verdict is correct for cross-batch ordering
+# (a genuine not-yet-drained target resolves within 1-2 ticks), but a
+# never-draining target left the record client-journal `sent`, re-flushing
+# on every tick, invisible ("0 pending", no dead-letter chip) — the
+# forever-ghost. The ledger counts CONSECUTIVE flushes on which the same
+# record (same app_id + internal_uuid + payload hash) defers; past the
+# threshold the verdict becomes a terminal `rejected`, which rides the
+# client's existing dead-letter machinery (chip + auto-discard) with zero
+# client deploy.
+#
+# Keying: the payload hash (canonical JSON, sha256) makes folded edits —
+# a pending create absorbing an amend changes its relations — start a
+# FRESH count instead of false-rejecting on a stale one.
+#
+# In-memory by design: a gunicorn restart resets counts (delays a heal by
+# at most `threshold` ticks; acceptable for v1). Stuck records are rare —
+# no size cap, no persistence. Entries are deleted the moment the record
+# resolves (any non-deferred verdict) or terminal-rejects.
+#
+# Thread posture: gunicorn gthread workers run this handler per-request
+# against a process-global ledger — every mutation is guarded by the lock.
+# ---------------------------------------------------------------------------
+_DEFER_REASON_PREFIX = "relation target not yet drained: "
+_DEFER_REJECT_REASON = (
+    "relation target never drained after repeated flushes: {target}"
+)
+
+_defer_ledger: dict = {}
+_defer_ledger_lock = threading.Lock()
+
+
+def _payload_hash(payload: dict) -> str:
+    """Stable content hash of a record's payload (canonical JSON)."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _defer_accounting(app_id: str, rec, result: dict, batch_id) -> dict:
+    """One record's post-flight verdict → defer-ledger accounting.
+
+    Called once per record in the response funnel (handle_drain), across
+    BOTH lanes. A deferred verdict records the flush and — once the
+    consecutive count reaches the threshold — converts to the terminal
+    rejected (`relation target never drained after repeated flushes:
+    <target>`), deleting the entry. Any non-deferred verdict (mapped /
+    duplicate / rejected) clears the key's entry: a resolved record
+    resets cleanly.
+
+    Records that never defer (or lack a keyable internal_uuid/payload)
+    are pass-through: they never enter the ledger.
+    """
+    status = result.get("status")
+    internal_uuid = rec.get("internal_uuid") if isinstance(rec, dict) else None
+    payload = rec.get("payload") if isinstance(rec, dict) else None
+    if (
+        not isinstance(internal_uuid, str)
+        or not internal_uuid
+        or not isinstance(payload, dict)
+    ):
+        # Unkeyable shapes (malformed records reject before any lane
+        # resolution) can never have entered the ledger.
+        return result
+
+    key = (app_id, internal_uuid, _payload_hash(payload))
+    if status != "deferred":
+        with _defer_ledger_lock:
+            _defer_ledger.pop(key, None)
+        return result
+
+    # The deferred reason format is pinned by both lanes' clean-miss
+    # branch (the only producer of deferred verdicts); recover the
+    # target for the ledger + terminal reason from it.
+    reason = result.get("reason") or ""
+    target = (
+        reason[len(_DEFER_REASON_PREFIX):]
+        if reason.startswith(_DEFER_REASON_PREFIX)
+        else (reason or "unknown")
+    )
+
+    with _defer_ledger_lock:
+        now = isodatetime.now()
+        entry = _defer_ledger.get(key)
+        if entry is None:
+            entry = {
+                "count": 0,
+                "first": now,
+                "last": now,
+                "target": target,
+                "reason": reason,
+            }
+            _defer_ledger[key] = entry
+        entry["count"] += 1
+        entry["last"] = now
+        entry["target"] = target
+        entry["reason"] = reason
+        count = entry["count"]
+        threshold = settings.drain_defer_reject_threshold
+        if count >= threshold:
+            # Terminal: a flush past the threshold exits via the
+            # client's dead-letter lane (rejected-only) instead of
+            # deferring forever.
+            del _defer_ledger[key]
+
+    if count < threshold:
+        logger.info(
+            "drain defer %s/%s: app=%s uuid=%.18s target=%.64s batch=%s",
+            count,
+            threshold,
+            app_id,
+            internal_uuid,
+            target,
+            batch_id,
+        )
+        return result
+
+    logger.warning(
+        "drain defer terminal reject after %s flushes: app=%s "
+        "internal_uuid=%s type=%s op=%s payload=%.2000s",
+        count,
+        app_id,
+        internal_uuid,
+        rec.get("type"),
+        rec.get("op"),
+        json.dumps(payload)[:2000],
+    )
+    return _result(
+        internal_uuid,
+        "rejected",
+        reason=_DEFER_REJECT_REASON.format(target=target),
+    )
 
 
 def _bad_internal_uuid(value) -> bool:
@@ -1524,4 +1662,20 @@ def handle_drain(body) -> dict:
         # The partition is total (every index belongs to exactly one
         # lane) and each lane assigns every index it owns, so `results`
         # is fully populated in request order.
+        #
+        # Defer accounting (memogarden#35): one funnel over the fully
+        # populated results, both lanes — deferred verdicts count the
+        # flush (consecutive per app_id + internal_uuid + payload hash)
+        # and convert to a terminal rejected past the threshold; every
+        # other verdict clears the key's entry. Lives here rather than
+        # in the lane loops so mapped/duplicate/rejected outcomes —
+        # which never pass through a failure tuple — clear the ledger
+        # too.
+        for idx, rec in enumerate(body.records):
+            outcome = results[idx]
+            if outcome is None:  # pragma: no cover - partition is total
+                continue
+            results[idx] = _defer_accounting(
+                body.app_id, rec, outcome, body.batch_id
+            )
         return {"batch_id": body.batch_id, "results": results}
