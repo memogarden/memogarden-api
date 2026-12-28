@@ -111,11 +111,19 @@ tombstone, no error. Identity/scope-governance guards are unreachable
 through drain (Agent/Operator/Scope are not in ``DRAINABLE_ENTITY_TYPES``);
 the RFC-011 §4.9(2) write gate mirrors forget's check, surfaced per-record
 (a scope-gate denial rejects the record; drain's contract is per-record
-independence, never a whole-batch abort). Retirement ordering is
-order-independent within a batch: the entity lane (retire included) runs
-inside ``core.write_txn()`` before the fact lane opens, and a retire
-record carries no relations — the fact pair it rides with references
-only its own Event.
+independence, never a whole-batch abort). Retirement ordering follows the
+schemas' conversion contract (schemas/task.yaml + event.yaml: "the Event
+fact is yielded BEFORE the retire ... a retired Task with no Event
+record is the unrecoverable direction and must never occur"), so
+handle_drain processes the FACT lane FIRST and the entity lane (retire
+included) SECOND, regardless of wire order within the batch — a crash
+mid-batch can then only leave the convergent direction (the Event fact
+already in soil; the done-set re-delivers and the retire replays as an
+idempotent noop). The swap is dependency-safe: fact records are
+create-only and reference soil facts only (a fact relation targeting a
+``core_`` uuid is rejected outright), so no fact record depends on the
+entity lane, and a retire record carries no relations — the fact pair
+it rides with references only its own Event.
 
 Create-side native-uid adoption (the duplicate-twins follow-up, same
 slice): a CREATE whose ref/native-uid lookups all miss falls back to
@@ -1216,9 +1224,12 @@ def handle_drain(body) -> dict:
 
         # Per-record discriminator (design decision 1): the record's type
         # routes it — DRAINABLE_FACT_TYPES to the soil lane (processed in
-        # its own pass below; facts live in the soil DB and Core owns the
-        # entity connection only — design decision 8), everything else to
-        # the entity lane unchanged. Results stay in request order.
+        # its own pass FIRST, below; facts live in the soil DB and Core
+        # owns the entity connection only — design decision 8), everything
+        # else to the entity lane unchanged. Results stay in request
+        # order — PROCESSING order is facts-first regardless of wire
+        # order, per the schemas' conversion contract (task.yaml/
+        # event.yaml: the Event fact lands before the Task retire).
         entity_indices: list[int] = []
         fact_indices: list[int] = []
         for idx, rec in enumerate(body.records):
@@ -1237,6 +1248,35 @@ def handle_drain(body) -> dict:
         # uuid (or vice versa).
         entity_overlay: dict[str, str] = {}
 
+        # Fact lane FIRST (the schemas' conversion ordering contract —
+        # task.yaml/event.yaml: the Event fact lands BEFORE the Task
+        # retire, so a crash mid-batch can only leave the convergent
+        # direction: the fact already in soil, the retire replaying as an
+        # idempotent noop; the reverse would mint retired-Tasks-with-no-
+        # Event, the unrecoverable direction): soil DB, own write txn
+        # (design decision 8 — a fact record touches only the soil DB, so
+        # per-record atomicity is preserved; the entity loop below opens
+        # Core's write_txn only after this txn has closed).
+        if fact_indices:
+            with get_soil() as soil:
+                with soil.write_txn():
+                    scope_cache: dict = {}
+                    fact_overlay: dict[str, str] = {}
+                    for idx in fact_indices:
+                        results[idx] = _process_fact_record(
+                            soil,
+                            core._conn,
+                            body.app_id,
+                            body.records[idx],
+                            device_label,
+                            fact_overlay,
+                            scope_cache,
+                            lane=lane,
+                            actor=actor,
+                        )
+
+        # Entity lane second (facts-first, above, per the conversion
+        # contract).
         with core.write_txn():
             for idx in entity_indices:
                 rec = body.records[idx]
@@ -1637,27 +1677,6 @@ def handle_drain(body) -> dict:
                     "mapped",
                     global_uuid=uid.add_core_prefix(existing),
                 )
-
-        # Fact lane: soil DB, own write txn (design decision 8 — a fact
-        # record touches only the soil DB, so per-record atomicity is
-        # preserved; Core's write_txn covers the entity loop above).
-        if fact_indices:
-            with get_soil() as soil:
-                with soil.write_txn():
-                    scope_cache: dict = {}
-                    fact_overlay: dict[str, str] = {}
-                    for idx in fact_indices:
-                        results[idx] = _process_fact_record(
-                            soil,
-                            core._conn,
-                            body.app_id,
-                            body.records[idx],
-                            device_label,
-                            fact_overlay,
-                            scope_cache,
-                            lane=lane,
-                            actor=actor,
-                        )
 
         # The partition is total (every index belongs to exactly one
         # lane) and each lane assigns every index it owns, so `results`
