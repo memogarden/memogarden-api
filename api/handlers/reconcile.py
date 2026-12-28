@@ -1176,7 +1176,7 @@ def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
                     (uid.strip_prefix(fact.uuid), relation_uuid),
                 )
                 soil.create_relation(_contained_by(fact.uuid))
-            note_ref = fact.uuid
+            note_ref = uid.add_soil_prefix(fact.uuid)
             created = False
     else:
         # Fresh explain: ONE soil txn — the Note fact, the explained_by
@@ -1196,7 +1196,7 @@ def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
                 metadata={"actor": actor},
             ))
             soil.create_relation(_contained_by(fact.uuid))
-        note_ref = fact.uuid
+        note_ref = uid.add_soil_prefix(fact.uuid)
         created = True
 
     invalidate_candidates(artifact_plain)

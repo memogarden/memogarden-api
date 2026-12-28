@@ -125,7 +125,7 @@ def _statement_row_edges():
         rel_rows = (
             soil._get_connection()
             .execute(
-                "SELECT kind, source, target, metadata FROM system_relation "
+                "SELECT kind, source, source_type, target, metadata FROM system_relation "
                 "WHERE kind IN (?, ?, ?)",
                 (RECONCILE_KIND, EXPLAIN_KIND, SUPERSEDED_BY_KIND),
             )
@@ -151,7 +151,12 @@ def _statement_row_edges():
             continue
         artifact_plain = target.split("#", 1)[0][len("stmt_row:") :]
         if rel["kind"] == EXPLAIN_KIND:
-            explained.setdefault(artifact_plain, {})[target] = rel["source"]
+            # (source, source_type): the source prefix differs by store —
+            # soil facts (item) vs legacy core Note entities.
+            explained.setdefault(artifact_plain, {})[target] = (
+                rel["source"],
+                rel["source_type"],
+            )
         else:
             meta = _loads(rel["metadata"]) if rel["metadata"] else {}
             links.setdefault(artifact_plain, {}).setdefault(target, []).append(
@@ -337,7 +342,7 @@ def reconciliation_detail(uuid: str):
             for edge in edges
             if not edge["source"].startswith("stmt_row:")
         }
-        | {uid.strip_prefix(src) for src in explained_by_target.values()}
+        | {uid.strip_prefix(src) for src, _src_type in explained_by_target.values()}
     )
     entities: dict[str, dict] = {}
     if endpoint_plain:
@@ -410,9 +415,15 @@ def reconciliation_detail(uuid: str):
             explanation = None
             note_source = explained_by_target.get(target)
             if note_source:
-                note_plain = uid.strip_prefix(note_source)
+                note_plain, note_source_type = note_source
+                # Prefix by the source's store: soil facts (item) vs
+                # legacy core Note entities — the ref must say which.
+                if note_source_type == "item":
+                    note_ref = uid.add_soil_prefix(note_plain)
+                else:
+                    note_ref = uid.add_core_prefix(note_plain)
                 explanation = {
-                    "note": uid.add_core_prefix(note_plain),
+                    "note": note_ref,
                     "text": entities.get(note_plain, {}).get("text"),
                 }
             superseded_target = superseded_by_source.get(target)

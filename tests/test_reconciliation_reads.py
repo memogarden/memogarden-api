@@ -272,7 +272,9 @@ class TestReconciliationDetail:
         assert explained["state"] == "explained"
         assert explained["links"] == []
         assert explained["explanation"]["text"] == "bank fee waived"
-        assert explained["explanation"]["note"].startswith("core_")
+        # Verb-minted explanations are soil Note facts (Q5 ruling) — the
+        # ref carries the soil_ prefix; legacy entity notes keep core_.
+        assert explained["explanation"]["note"].startswith("soil_")
 
         assert data["counts"] == {"total": 2, "linked": 1, "explained": 1, "open": 0}
 
