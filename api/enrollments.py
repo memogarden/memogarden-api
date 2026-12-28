@@ -259,7 +259,9 @@ def _derive_enrolled_key(claim_token_hash: str, key_id: str) -> str:
         f"enrollment-key:{key_id}:{claim_token_hash}".encode(),
         hashlib.sha256,
     ).hexdigest()
-    return f"{secret.API_KEY_PREFIX}_agent_{digest}"
+    # api#113: embed the key id (hyphenless hex) so verify routes by
+    # api_keys.id — the same single mint format as create_api_key.
+    return f"{secret.API_KEY_PREFIX}_agent_{key_id.replace('-', '')}_{digest}"
 
 
 # ============================================================================
