@@ -260,6 +260,14 @@ def _row_to_manifest(row) -> dict:
         "module": row["module"],
         "class": row["class"],
         "transport": row["transport"],
+        # Manifest type (RFC-004 §12.2 as amended by the satellite
+        # handshake spec v0.3 §4). The providers DDL has no type column
+        # (system-repo schema, deliberately untouched), so the type rides
+        # the config JSON lane (RFC-004 §12.2: provider-opaque,
+        # references-only) — written by register_provider for
+        # non-default types and by the satellite enrollment mint;
+        # legacy rows echo "server".
+        "type": config.get("type", "server"),
         "interval": row["interval"],
         "enabled": bool(row["enabled"]),
         "description": row["description"],
@@ -306,6 +314,13 @@ def register_provider(data: RegisterProviderRequest) -> dict:
         module, class_name = data.module, data.class_name
     now = isodatetime.now()
 
+    # The manifest type rides the config JSON lane (no type column — see
+    # _row_to_manifest); the default is stored nowhere so legacy rows and
+    # byte-identical legacy behavior stay the same.
+    stored_config = dict(data.config)
+    if data.type != "server":
+        stored_config["type"] = data.type
+
     try:
         with get_core() as core, core.write_txn():
             core._conn.execute(
@@ -321,7 +336,7 @@ def register_provider(data: RegisterProviderRequest) -> dict:
                     data.interval,
                     1 if data.enabled else 0,
                     data.description,
-                    json.dumps(data.config),
+                    json.dumps(stored_config),
                     json.dumps(capabilities),
                     now,
                 ),

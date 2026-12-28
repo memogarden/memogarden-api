@@ -61,6 +61,23 @@ class EnrollRequest(BaseModel):
     # app's intakes (no target_class field) wire-compatible — they keep
     # minting provider rows exactly as before.
     target_class: Literal["client_app", "provider_node"] = "provider_node"
+    # Manifest type (RFC-004 §12.2 as amended by the satellite handshake
+    # spec v0.3 §4 — the same vocabulary as RegisterProviderRequest.type;
+    # which type is legal for WHICH target_class is the service layer's
+    # job, like the capability sets). type: satellite gates the mint:
+    # approval attests the app key and issues the TLS leaf.
+    type: Literal["server", "satellite", "app"] = "server"
+    # Satellite registration payload (satellite spec §4, review O2): the
+    # identity key's possession proof + the TLS key's CSR. Present ONLY
+    # on type: satellite intakes; the service verifies everything BEFORE
+    # storing anything as mintable (D4 — verify-before-sign fails
+    # closed). Grammar details are the service's wire rules; these bounds
+    # are transport hygiene only.
+    app_pubkey: str | None = Field(default=None, max_length=64)
+    mint_sig: str | None = Field(default=None, max_length=128)
+    ext: str | None = Field(default=None, max_length=1000)
+    tls_spki_hash: str | None = Field(default=None, max_length=64)
+    csr_pem: str | None = Field(default=None, max_length=20000)
 
 
 class ApproveRequest(BaseModel):

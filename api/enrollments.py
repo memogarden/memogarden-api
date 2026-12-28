@@ -62,6 +62,7 @@ from system.exceptions import (
 from utils import hash_chain, isodatetime, secret, uid
 from utils.scope import resolve_scope_ref
 
+from . import instance_identity
 from .config import settings
 from .middleware.api import _record_identity_action
 from .middleware.api_keys import (
@@ -69,6 +70,7 @@ from .middleware.api_keys import (
     hash_api_key,
     verify_api_key,
 )
+from .middleware.platform import get_instance_id
 from .provider_registry import RESERVED_NAMES, get_provider
 from .schemas.enrollment import ApproveRequest, EnrollRequest
 
@@ -265,6 +267,93 @@ def _derive_enrolled_key(claim_token_hash: str, key_id: str) -> str:
 
 
 # ============================================================================
+# Satellite registration profile (satellite handshake spec §4, Phase-1 D4)
+# ============================================================================
+
+# The verify-before-sign payload a type: satellite intake must carry —
+# the identity key's possession proof (app_pubkey + mint self-sig over
+# the rebuilt mint string v2) plus the TLS key's CSR, bound by
+# tls_spki_hash. Verified IN THIS ORDER (spec §3 wire rules first, then
+# hygiene, then signatures) BEFORE anything is stored as mintable.
+_SATELLITE_PAYLOAD_FIELDS = (
+    "app_pubkey",
+    "mint_sig",
+    "ext",
+    "tls_spki_hash",
+    "csr_pem",
+)
+
+
+def _verify_satellite_payload(payload: EnrollRequest) -> dict:
+    """Verify a satellite registration payload, fail closed.
+
+    Gates (satellite spec §3/§4, each a wire rule before any rebuild):
+    the payload fields are present; strict base64 on pubkey/sig (44/88
+    char forms); tls_spki_hash lowercase hex sha256; ext parses as a
+    JSON object string with the §3 verifier policy (any critical-listed
+    key rejects — a v1 verifier understands none); small-order/
+    canonical check on app_pubkey; the mint self-signature over the
+    REBUILT mint string v2 with THIS instance's id (the anti-replay
+    binding) verifies under app_pubkey; the CSR parses, self-signature
+    verifies, and its SPKI hash equals the mint string's tls_spki_hash.
+    Subject and requested extensions are IGNORED, never honored.
+
+    Returns:
+        The validated material (verbatim strings), stored with the
+        enrollment row so approval can mint without re-verification.
+
+    Raises:
+        ValidationError: any gate fails (→ 400; nothing stored).
+    """
+    missing = [
+        field
+        for field in _SATELLITE_PAYLOAD_FIELDS
+        if getattr(payload, field) is None
+    ]
+    if missing:
+        raise ValidationError(
+            "satellite registration requires the verify-before-sign payload",
+            {"code": "satellite_payload_missing", "missing": missing},
+        )
+
+    # Grammar gates first (spec §3: checked BEFORE any canonical-string
+    # rebuild), then the small-order hygiene (D2), then the signatures.
+    app_pubkey_raw = instance_identity.strict_b64_decode(payload.app_pubkey)
+    if (
+        app_pubkey_raw is None
+        or len(app_pubkey_raw) != 32
+        or len(payload.app_pubkey) != instance_identity._PUBKEY_B64_LEN
+    ):
+        raise ValidationError(
+            "app_pubkey is not strict base64 of 32 raw bytes",
+            {"code": "satellite_grammar"},
+        )
+    instance_identity.validate_ed25519_pubkey(app_pubkey_raw)
+    instance_identity.verify_mint_self_signature(
+        get_instance_id(),
+        payload.app_pubkey,
+        payload.tls_spki_hash,
+        payload.ext,
+        payload.mint_sig,
+    )
+
+    csr = instance_identity.load_pkcs10_csr(payload.csr_pem)
+    instance_identity.verify_csr_self_signature(csr)
+    spki_hash = instance_identity.csr_spki_sha256(csr)
+    if spki_hash != payload.tls_spki_hash:
+        raise ValidationError(
+            "tls_spki_hash does not match the CSR public key's SPKI — "
+            "the mint string does not vouch for this TLS key",
+            {
+                "code": "csr_spki_mismatch",
+                "tls_spki_hash": payload.tls_spki_hash,
+                "csr_spki_sha256": spki_hash,
+            },
+        )
+    return {field: getattr(payload, field) for field in _SATELLITE_PAYLOAD_FIELDS}
+
+
+# ============================================================================
 # Intake (public)
 # ============================================================================
 
@@ -352,6 +441,25 @@ def create_enrollment(payload: EnrollRequest, source_ip: str | None) -> dict:
                 },
             )
 
+    # Satellite registration profile (satellite handshake spec §4,
+    # Phase-1 D4): a type: satellite manifest is a push-transport
+    # provider node (target_class provider_node) and must carry the
+    # verify-before-sign payload — mint self-sig + CSR self-sig + SPKI
+    # binding, verified BEFORE anything is stored as mintable (fail
+    # closed → 400). Non-satellite types keep the default path unchanged.
+    satellite_material = None
+    if payload.type == "satellite":
+        if payload.target_class != "provider_node":
+            raise ValidationError(
+                "type: satellite requires target_class provider_node "
+                "(a satellite is a push-transport provider node)",
+                {
+                    "code": "satellite_target_class",
+                    "target_class": payload.target_class,
+                },
+            )
+        satellite_material = _verify_satellite_payload(payload)
+
     now = _now()
     pending_depth = _pending_depth()
     if pending_depth >= settings.enrollment_max_pending:
@@ -365,6 +473,26 @@ def create_enrollment(payload: EnrollRequest, source_ip: str | None) -> dict:
     expires_at = _now_plus(settings.enrollment_pending_ttl_minutes)
 
     with get_core() as core, core.write_txn():
+        # The requested JSON is the payload column of record (the repo's
+        # convention): capabilities + class ride here already; the
+        # manifest type joins them (RFC-004 §12.2 amended), and a
+        # satellite intake adds the VERIFIED material under "satellite"
+        # so approval can mint without re-verification (D4/D5).
+        requested_json = {
+            "capabilities": list(wants.capabilities),
+            "provider_capabilities": list(wants.provider_capabilities),
+            "scope_grants": list(wants.scope_grants),
+            # Enrollment class (client-platform spec §10.5) rides in
+            # the requested JSON — no schema change; legacy rows
+            # without the key read back as "provider_node" via
+            # .get("target_class", "provider_node").
+            "target_class": payload.target_class,
+            # Manifest type (RFC-004 §12.2 as amended by the satellite
+            # handshake spec v0.3 §4); legacy rows read back "server".
+            "type": payload.type,
+        }
+        if satellite_material is not None:
+            requested_json["satellite"] = satellite_material
         core._conn.execute(
             """INSERT INTO enrollments
                (id, provider_name, display_name, device_fingerprint, status,
@@ -376,16 +504,7 @@ def create_enrollment(payload: EnrollRequest, source_ip: str | None) -> dict:
                 name,
                 payload.display_name,
                 payload.device_fingerprint,
-                json.dumps({
-                    "capabilities": list(wants.capabilities),
-                    "provider_capabilities": list(wants.provider_capabilities),
-                    "scope_grants": list(wants.scope_grants),
-                    # Enrollment class (client-platform spec §10.5) rides in
-                    # the requested JSON — no schema change; legacy rows
-                    # without the key read back as "provider_node" via
-                    # .get("target_class", "provider_node").
-                    "target_class": payload.target_class,
-                }),
+                json.dumps(requested_json),
                 expires_at,
                 hash_api_key(claim_token),
                 source_ip,
@@ -716,6 +835,44 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
             {"enrollment_id": row["id"], "name": mint_name},
         )
 
+    # ---- satellite approval mint (satellite handshake spec §4, D5): the
+    # attestation (instance-key-signed, 90 d provisional) + the TLS leaf
+    # (internal CA, IP SAN 127.0.0.1 ONLY — structural; CSR-requested
+    # SANs are ignored). Runs INSIDE this txn: any raise rolls the whole
+    # mint back and the row stays pending (fail closed — including the
+    # CA-material-absent typed error). The mint lane's intake already
+    # verified the payload (verify-before-sign); approval mints WITHOUT
+    # re-verification from the stored material (D4).
+    satellite = requested.get("type") == "satellite"
+    satellite_material = requested.get("satellite") if satellite else None
+    if satellite:
+        if target_class != "provider_node":
+            # Defense in depth at mint (intake already rejected).
+            raise ValidationError(
+                "type: satellite requires target_class provider_node",
+                {
+                    "code": "satellite_target_class",
+                    "target_class": target_class,
+                },
+            )
+        if not isinstance(satellite_material, dict):
+            raise ValidationError(
+                "satellite enrollment carries no verified registration "
+                "material",
+                {"code": "satellite_material_missing",
+                 "enrollment_id": row["id"]},
+            )
+        attested = instance_identity.mint_attestation_document(
+            get_instance_id(), satellite_material["app_pubkey"]
+        )
+        csr = instance_identity.load_pkcs10_csr(satellite_material["csr_pem"])
+        leaf_pem = instance_identity.mint_satellite_leaf(csr)
+        satellite_mint = {
+            "attestation": attested["attestation"],
+            "attestation_id": attested["attestation_id"],
+            "leaf_pem": leaf_pem,
+        }
+
     # ---- client_app identity leg (spec §10.2/§10.5): before the new key
     # INSERT, inside this same txn — revoke the prior key for this device
     # label (re-enrollment: reinstall/key rotation; the SHOULD of §10.2
@@ -803,15 +960,29 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
     # provider_node only: a client_app mints NO providers row (apps are
     # clients, not provider nodes — client-platform spec §10.5). ----
     if target_class != "client_app":
+        # The manifest type + attestation_id ride the config JSON lane
+        # (no type column in the providers DDL — system-repo schema
+        # deliberately untouched; RFC-004 §12.2: provider-opaque,
+        # references-only). The attestation_id is the audit reference:
+        # audit = the provider row (satellite spec §4 A7).
+        provider_config = (
+            {
+                "type": "satellite",
+                "attestation_id": satellite_mint["attestation_id"],
+            }
+            if satellite
+            else {}
+        )
         conn.execute(
             """INSERT INTO providers
                (name, module, class, transport, interval, enabled,
                 description, config, capabilities, registered_at)
-               VALUES (?, '', '', 'push', 3600, 1, ?, '{}', ?, ?)""",
+               VALUES (?, '', '', 'push', 3600, 1, ?, ?, ?, ?)""",
             (
                 mint_name,
                 f"RFC-018 enrolled app '{row['display_name'] or mint_name}' "
                 f"(enrollment {row['id']})",
+                json.dumps(provider_config),
                 json.dumps(list(provider_caps)),
                 now,
             ),
@@ -826,6 +997,18 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
             "provider_capabilities": [],
             "scope_grants": resolved_scopes,
             "agent_entity_id": agent_entity_id,
+        })
+    elif satellite:
+        # Satellite profile (satellite spec §4): the approved JSON
+        # persists the attestation document + the TLS leaf so the claim
+        # response can serve them. Public material only (no credential).
+        approved_json = json.dumps({
+            "provider_name": mint_name,
+            "type": "satellite",
+            "capabilities": list(key_caps),
+            "provider_capabilities": list(provider_caps),
+            "scope_grants": resolved_scopes,
+            "satellite": satellite_mint,
         })
     else:
         # provider_node approved JSON is UNCHANGED (Android wire compat).
@@ -995,6 +1178,16 @@ def claim_enrollment(enrollment_id: str, claim_token: str) -> dict:
     # stays byte-identical (the landed Android app parses it).
     if approved_set.get("target_class") == "client_app":
         result["agent_id"] = approved_set.get("agent_entity_id")
+    # Satellite profile (satellite spec §4): the claim response serves
+    # the attestation document + the CA-issued TLS leaf minted at
+    # approval — public material, persisted with the approved JSON
+    # exactly for this delivery. The satellite stores both alongside its
+    # local store (§4 custody) and verifies capabilities offline (§5).
+    if approved_set.get("type") == "satellite":
+        satellite_mint = approved_set.get("satellite") or {}
+        result["attestation"] = satellite_mint.get("attestation")
+        result["tls_leaf_pem"] = satellite_mint.get("leaf_pem")
+        result["attestation_id"] = satellite_mint.get("attestation_id")
     return result
 
 

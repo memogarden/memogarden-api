@@ -24,6 +24,13 @@ class RegisterProviderRequest(BaseModel):
 
     name: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     transport: Literal["local", "push"] = "local"
+    # Manifest type (RFC-004 §12.2 as amended 2026-12-28 by the satellite
+    # handshake spec v0.3 §4): server | satellite | app. Default "server" =
+    # backward compat (legacy manifests carry no type field). A
+    # type: satellite registration gates attestation + TLS-leaf minting
+    # per satellite spec §4 — the enrollment lane (api/enrollments.py) is
+    # that gate; this schema only pins the vocabulary.
+    type: Literal["server", "satellite", "app"] = "server"
     module: str = ""
     class_name: str = Field(default="", alias="class")
     interval: int = Field(default=3600, ge=60)
