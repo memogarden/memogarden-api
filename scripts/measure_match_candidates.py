@@ -126,8 +126,10 @@ SELECT uuid, data
    AND json_array_length(data, '$.tables') > 0
 """
 
-# Deployed scan order is `ORDER BY created_at DESC` (system/core/entity.py
-# query_with_filters); uuid is a deterministic tiebreak for equal created_at.
+# Deployed scan order is `ORDER BY created_at DESC, uuid DESC`
+# (system/core/entity.py query_with_filters — slice 7 folded the uuid
+# tiebreak into the deployed contract, so equal-created_at rows walk
+# deterministically); this script mirrors it for measurement fidelity.
 TX_SQL = """
 SELECT uuid, created_at,
        json_extract(data, '$.transaction_date'),
@@ -136,7 +138,7 @@ SELECT uuid, created_at,
   FROM entity
  WHERE type = 'Transaction'
    AND superseded_by IS NULL
- ORDER BY created_at DESC, uuid
+ ORDER BY created_at DESC, uuid DESC
 """
 
 # --- product-family heuristic: strip trailing dates/numbers from the
