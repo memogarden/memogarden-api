@@ -28,6 +28,8 @@ Session 2 implements Soil bundle verbs:
 
 import json
 import logging
+import re
+from urllib.parse import urlparse
 
 from flask import Blueprint, g, jsonify, request
 from pydantic import ValidationError
@@ -261,6 +263,116 @@ def drain(data: DrainRequest):
     if change_watermarks is not None:
         change_events.publish_changes_since(change_watermarks)
     return jsonify(result), 200
+
+
+# ============================================================================
+# Satellite capability mint (satellite handshake spec §5, Phase-1 D6)
+# ============================================================================
+
+# The /apps/<slug>/ path shape the session lane binds the participant
+# from (the same Referer binding the drain session lane and the
+# notification lanes use — the origin IS the binding).
+_CAPABILITY_APP_PATTERN = re.compile(r"^/apps/([^/]+)/")
+
+
+def _bind_capability_participant() -> str:
+    """Bind the capability participant from the request's Referer
+    ``/apps/<slug>/`` path — a copy of the drain session-lane binding
+    (api/notification_lanes._bind_session_creator pattern): the BFF
+    session identifies the app, and the slug of the app page the request
+    came from IS the participant (spec §5 mint: "the BFF session
+    identifies the app (→ participant)").
+
+    Fail closed on every degenerate shape — missing Referer, a path that
+    is not an /apps/<slug>/ page, cross-host Referer — with the
+    ``satellite_capability_origin_binding`` code, never guess. Scheme and
+    port same-origin is already proven by the CSRF layer
+    (enforce_session_csrf) that ran earlier in the cookie-lane chain;
+    this check pins the HOST and PATH dimensions.
+    """
+    referer = request.headers.get("Referer")
+    if not referer:
+        raise PermissionDenied(
+            "the capability mint binds the participant from the Referer's "
+            "/apps/<slug>/ path; absent Referer fails closed",
+            {
+                "code": "satellite_capability_origin_binding",
+                "reason": "referer missing",
+            },
+        )
+    parsed = urlparse(referer)
+    match = _CAPABILITY_APP_PATTERN.match(parsed.path or "")
+    slug = match.group(1) if match else None
+    if not slug:
+        raise PermissionDenied(
+            "the capability mint requires a Referer naming an "
+            "/apps/<slug>/ page (the origin IS the binding)",
+            {
+                "code": "satellite_capability_origin_binding",
+                "reason": "referer path does not name an /apps/<slug>/ page",
+            },
+        )
+    referer_host = (parsed.hostname or "").lower()
+    request_host = (urlparse(f"//{request.host}").hostname or "").lower()
+    if not referer_host or referer_host != request_host:
+        raise PermissionDenied(
+            "the capability mint's Referer host must match the request "
+            "host (same-origin app binding)",
+            {
+                "code": "satellite_capability_origin_binding",
+                "reason": "referer host does not match the request host",
+            },
+        )
+    return slug
+
+
+@semantic_bp.route("/satellite-capability", methods=["POST"])
+def satellite_capability():
+    """Mint a per-app capability document (satellite spec §5).
+
+    The mint rides PIN ACQUISITION through the verified core lane: the
+    PWA completes the handshake + authentication, and this endpoint
+    returns the core-signed capability in the same response flow.
+    Re-minted fresh on EVERY call (no server-side cache) — each origin's
+    verified lane mints its own.
+
+    v1 lane: BFF session ONLY (the drain handler's dual-lane pattern
+    with JWT/app-key lanes out of scope v1). A cookie-authenticated
+    session on the PLATFORM SURFACE (the CSRF layer already gated the
+    unsafe method) binds the participant from the host-checked Referer
+    /apps/<slug>/ path. Everything else fails closed (PermissionDenied).
+
+    Returns:
+        200: the capability DOCUMENT per spec §5's shape
+             (proto mg-satellite-capability-1, instance_id, participant,
+             scopes, issued_at, expires_at, ext, instance_pubkey, sig)
+             with Cache-Control: no-store
+        403: no session, session off the platform surface, or a
+             degenerate Referer binding
+    """
+    from .instance_identity import mint_capability_document
+    from .middleware.platform import is_platform_request
+
+    # v1 session lane only: the cookie auth middleware sets
+    # g.auth_method = "web_session" (and never admits the cookie lane
+    # off the platform surface — the seal keeps this posture true even
+    # if a future auth path widens). JWT/app-key callers fail closed.
+    if getattr(g, "auth_method", None) != "web_session" or (
+        not is_platform_request()
+    ):
+        raise PermissionDenied(
+            "the capability mint rides the BFF session lane only "
+            "(platform surface; the participant binds from the Referer "
+            "origin)",
+            {"code": "satellite_capability_session_only"},
+        )
+    participant = _bind_capability_participant()
+    document = mint_capability_document(participant)
+    response = jsonify(document)
+    # Identity documents are never cached (spec §7 posture, same rule
+    # for the capability mint's response).
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
 
 
 @semantic_bp.route("", methods=["POST"])

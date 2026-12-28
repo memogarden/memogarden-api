@@ -710,6 +710,71 @@ def instance_health():
     return jsonify(payload), 200
 
 
+@platform_bp.route("/-/identity", methods=["GET"])
+def instance_identity_document():
+    """The identity document (server-identity spec §4) — unauthenticated
+    reserved path, Cache-Control: no-store.
+
+    The VERIFY step of the server-identity handshake: clients match
+    every pinned field (instance_id, pubkey, tls_ca_fingerprint) against
+    their pin; tls_leaf_fingerprint is informative (leaf re-mints are
+    normal). With ``?nonce=<hex>`` (32-128 LOWERCASE hex, uppercase
+    rejected without normalization — the grammar of record) the payload
+    gains the ACTIVE PROOF: an Ed25519 signature over the exact ASCII
+    string ``"<nonce-hex>:<instance_id>"`` with the instance identity
+    key — the holder-of-key check that makes loopback recognition
+    handshake-only. Malformed nonce → 400; absent nonce → the document
+    without proof (the discovery shape; clients ALWAYS send the nonce
+    when establishing or refreshing a pin, spec §4 usage rule).
+
+    TLS fingerprints read ca.crt/leaf.crt under settings.tls_dir and are
+    null when absent (documented deviation — the document stays servable
+    before CA provisioning).
+    """
+    import base64
+
+    from ..instance_identity import (
+        get_instance_identity,
+        identity_proof_string,
+        sign_with_instance_key,
+        tls_cert_fingerprints,
+        validate_nonce,
+    )
+
+    # Grammar gate BEFORE any signature is produced — the endpoint is a
+    # signing oracle for caller-chosen nonces, so the grammar caps what
+    # it will sign (spec §3 nonce rule; satellite spec §7's gate order
+    # is the satellite's own listener, Phase 2 — this surface keeps the
+    # platform Host allowlist as its outer gate).
+    nonce = request.args.get("nonce")
+    if nonce is not None:
+        validate_nonce(nonce)
+
+    identity = get_instance_identity()
+    ca_fingerprint, leaf_fingerprint = tls_cert_fingerprints()
+    payload = {
+        "instance_id": get_instance_id(),
+        "pubkey": identity.pubkey_b64,
+        "key_id": identity.key_id,
+        "tls_ca_fingerprint": ca_fingerprint,
+        "tls_leaf_fingerprint": leaf_fingerprint,
+        "api_version": API_VERSION,
+        "identity_mode": settings.identity_mode,
+    }
+    if nonce is not None:
+        sig = sign_with_instance_key(
+            identity_proof_string(nonce, payload["instance_id"]).encode("ascii")
+        )
+        payload["proof"] = {
+            "nonce": nonce,
+            "sig": base64.b64encode(sig).decode("ascii"),
+        }
+    response = jsonify(payload)
+    # Identity documents are never cached (spec §4).
+    response.headers["Cache-Control"] = "no-store"
+    return response, 200
+
+
 @platform_bp.route("/robots.txt", methods=["GET"])
 def robots_txt():
     """robots.txt (RFC-019 §11.1 reserved-exact): a personal system —
