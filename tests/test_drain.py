@@ -1826,10 +1826,11 @@ class TestDrainRetire:
 
     def test_retire_and_fact_pair_in_one_batch(self, client, app_key):
         """The done wire shape in one batch: the retire (entity lane) and
-        the Event/Note fact pair (soil lane), retire record FIRST to pin
-        order-independence — the entity lane's write txn closes before
-        the fact lane opens, and neither record references the other, so
-        no topological constraint exists."""
+        the Event/Note fact pair (soil lane), retire record FIRST — wire
+        order is irrelevant because the lanes run facts-first (the
+        schemas' conversion ordering contract), and neither record
+        references the other across lanes (fact relations reference soil
+        facts only)."""
         created = _drain(
             client, app_key, _batch([_create("task-pair", type="Task")])
         )
@@ -1861,6 +1862,146 @@ class TestDrainRetire:
         assert results["ev-1::note"]["status"] == "mapped"
         assert _entity_row(global_uuid)["superseded_by"] is not None
         assert _soil_count("Event") == 1
+        assert _soil_count("Note") == 1
+
+
+# ============================================================================
+# 10. Facts-first lane order (the schemas' conversion ordering contract —
+#     task.yaml/event.yaml: "the Event fact is yielded BEFORE the retire;
+#     a crash between them converges on replay ... a retired Task with no
+#     Event record is the unrecoverable direction and must never occur").
+#     Wire order in the batch is irrelevant; handle_drain processes the
+#     fact lane first, always.
+# ============================================================================
+
+
+class TestDrainFactsFirstLaneOrder:
+    def test_fact_lane_runs_before_entity_lane(
+        self, client, app_key, triage_scope, monkeypatch
+    ):
+        """Deterministic order proof: a done-conversion batch laid out in
+        tada's wire order [retire(Task), Event, Note] must have BOTH fact
+        records processed before the retire record — spied on the two
+        lane entry points (_process_fact_record = the fact lane's
+        processor, _validate_record = the entity lane's first per-record
+        call). Pins the schema contract against a regression back to
+        entity-first processing."""
+        from api.handlers import drain
+
+        created = _drain(
+            client, app_key, _batch([_create("task-ff-order", type="Task")])
+        )
+        assert created.get_json()["results"][0]["status"] == "mapped"
+
+        calls: list[str] = []
+        real_fact = drain._process_fact_record
+        real_entity = drain._validate_record
+
+        def spy_fact(soil, core_conn, app_id, rec, *args, **kwargs):
+            calls.append("fact:" + str(rec.get("internal_uuid")))
+            return real_fact(soil, core_conn, app_id, rec, *args, **kwargs)
+
+        def spy_entity(rec, app_id, *args, **kwargs):
+            calls.append("entity:" + str(rec.get("internal_uuid")))
+            return real_entity(rec, app_id, *args, **kwargs)
+
+        monkeypatch.setattr(drain, "_process_fact_record", spy_fact)
+        monkeypatch.setattr(drain, "_validate_record", spy_entity)
+
+        response = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _retire("task-ff-order", rtype="Task"),
+                    _event("ev-ff", "task-ff-order"),
+                    _fact(
+                        "note-ff",
+                        "Note",
+                        {
+                            "data": {"description": "why"},
+                            "metadata": {"source": APP, "day": _DAY},
+                            "relations": [
+                                {
+                                    "relation_type": "contained_by",
+                                    "target": "ev-ff",
+                                }
+                            ],
+                        },
+                    ),
+                ]
+            ),
+        )
+        results = {r["internal_uuid"]: r for r in response.get_json()["results"]}
+        assert results["task-ff-order"]["status"] == "mapped"
+        assert results["ev-ff"]["status"] == "mapped"
+        assert results["note-ff"]["status"] == "mapped"
+        # THE contract: facts processed before the entity record,
+        # regardless of the [retire, Event, Note] wire order.
+        assert calls == ["fact:ev-ff", "fact:note-ff", "entity:task-ff-order"]
+
+    def test_done_batch_end_state_and_replay(self, client, app_key, triage_scope):
+        """End-state integration: the done wire shape [retire(Task),
+        Event, Note] drains to the schema's settled state — Task
+        superseded (CONVERSION), Event + Note facts minted with the
+        Note's contained_by relation — and replaying the whole batch is
+        idempotent: the retire resolves superseded-aware (duplicate, no
+        second tombstone), the facts replay via their metadata.refs
+        mapping (duplicate, no re-mint)."""
+        created = _drain(
+            client, app_key, _batch([_create("task-ff-done", type="Task")])
+        )
+        global_uuid = created.get_json()["results"][0]["global_uuid"]
+
+        batch = _batch(
+            [
+                _retire("task-ff-done", rtype="Task"),
+                _event("ev-ff-done", "task-ff-done"),
+                _fact(
+                    "note-ff-done",
+                    "Note",
+                    {
+                        "data": {"description": "why"},
+                        "metadata": {"source": APP, "day": _DAY},
+                        "relations": [
+                            {
+                                "relation_type": "contained_by",
+                                "target": "ev-ff-done",
+                            }
+                        ],
+                    },
+                ),
+            ]
+        )
+        first = _drain(client, app_key, batch)
+        results = {r["internal_uuid"]: r for r in first.get_json()["results"]}
+        assert results["task-ff-done"]["status"] == "mapped"
+        assert results["task-ff-done"]["global_uuid"] == global_uuid
+        assert results["ev-ff-done"]["status"] == "mapped"
+        assert results["note-ff-done"]["status"] == "mapped"
+
+        row = _entity_row(global_uuid)
+        assert row["superseded_by"] is not None  # CONVERSION, not a status
+        assert _tombstone_count() == 1
+        event_uuid = results["ev-ff-done"]["global_uuid"]
+        note_uuid = results["note-ff-done"]["global_uuid"]
+        assert event_uuid.startswith("soil_")
+        assert note_uuid.startswith("soil_")
+        assert _soil_fact(event_uuid) is not None
+        assert _soil_fact(note_uuid) is not None
+        assert _soil_relation("contained_by", note_uuid, event_uuid) is not None
+
+        # Full-batch replay: idempotent all the way down.
+        replay = _drain(client, app_key, batch)
+        reruns = {r["internal_uuid"]: r for r in replay.get_json()["results"]}
+        assert reruns["task-ff-done"]["status"] == "duplicate"
+        assert reruns["task-ff-done"]["global_uuid"] == global_uuid
+        assert reruns["ev-ff-done"]["status"] == "duplicate"
+        assert reruns["ev-ff-done"]["global_uuid"] == event_uuid
+        assert reruns["note-ff-done"]["status"] == "duplicate"
+        assert reruns["note-ff-done"]["global_uuid"] == note_uuid
+        assert _tombstone_count() == 1  # no second tombstone
+        assert _soil_count("Event") == 1  # no re-mint
         assert _soil_count("Note") == 1
 
 
