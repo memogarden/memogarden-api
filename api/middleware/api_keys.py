@@ -37,26 +37,31 @@ from .service import hash_password  # Reuse password hashing for API keys
 # ============================================================================
 
 
-def generate_api_key() -> str:
+def generate_api_key(key_id: str | None = None) -> str:
     """
     Generate a new API key for agent authentication.
 
     This is a convenience wrapper around utils.secret.generate_api_key().
+
+    Args:
+        key_id: api_keys row id to embed in the plaintext (api#113
+            embedded-id format). None mints the legacy id-less shape
+            (transitional; such keys verify via the deprecated walk).
 
     Returns:
         API key string (e.g., "mg_sk_agent_abc123def456...")
 
     Example:
     ```python
-    key = generate_api_key()
-    # Returns: "mg_sk_agent_9a2b8c7d..."
+    key = generate_api_key(key_id="550e8400-e29b-41d4-a716-446655440000")
+    # Returns: "mg_sk_agent_550e8400e29b41d4a716446655440000_9a2b..."
     ```
 
     Note:
         This uses utils.secret.generate_api_key() internally.
         All API key generation is confined to utils.secret module.
     """
-    return secret.generate_api_key()
+    return secret.generate_api_key(key_id=key_id)
 
 
 def get_api_key_prefix(api_key: str) -> str:
@@ -152,7 +157,9 @@ def create_api_key(conn: sqlite3.Connection, user_id: str, data: APIKeyCreate) -
     """
     api_key_id = secret.generate_uuid()
     now = isodatetime.now()
-    plain_key = generate_api_key()
+    # api#113: the plaintext embeds the row id — verify routes by
+    # api_keys.id and pays a single bcrypt verify (no table walk).
+    plain_key = generate_api_key(key_id=api_key_id)
     key_hash = hash_api_key(plain_key)
     key_prefix = get_api_key_prefix(plain_key)
 
@@ -401,44 +408,81 @@ def verify_api_key_and_get_user(
         print(f"Authenticated user {user_id}, agent binding: {agent_entity_id}")
     ```
     """
-    # Get all active API keys and check each one
-    # (We can't hash the input key and look it up because bcrypt has random salts)
-    cursor = conn.execute(
-        """SELECT id, user_id, key_hash, agent_entity_id, grants, capabilities, expires_at
-        FROM api_keys
-        WHERE revoked_at IS NULL"""
-    )
-
     now = isodatetime.to_datetime(isodatetime.now())
-    for row in cursor.fetchall():
-        if verify_api_key(plain_key, row["key_hash"]):
-            # api#98: an expired key authenticates no longer — same
-            # treatment as a revoked one (the row stays; the console's
-            # key list flags it expired).
-            if row["expires_at"] and isodatetime.to_datetime(row["expires_at"]) <= now:
-                continue
-            # Update last_seen timestamp inside a short BEGIN IMMEDIATE write
-            # transaction when Core is provided so the write lock is committed
-            # and released immediately instead of leaking past auth. Bounded
-            # retry on SQLITE_BUSY handles burst contention under gthread.
-            if core is not None:
-                for attempt in range(1, 4):
-                    try:
-                        with core.write_txn():
-                            update_last_seen(core._get_conn(), row["id"])
-                        break
-                    except sqlite3.OperationalError as e:
-                        msg = str(e).lower()
-                        if ("locked" not in msg and "busy" not in msg) or attempt == 3:
-                            raise
-                        time.sleep(0.05 * attempt)
-            else:
-                update_last_seen(conn, row["id"])
-            grants = json.loads(row["grants"]) if row["grants"] else []
-            capabilities = json.loads(row["capabilities"]) if row["capabilities"] else []
-            return (row["user_id"], row["id"], row["agent_entity_id"], grants, capabilities)
 
-    return None
+    row = None
+    # api#113 fast path: keys minted after api#113 embed their row id
+    # (mg_sk_agent_<key_id hex>_<secret>). Route by api_keys.id, check
+    # revocation/expiry BEFORE bcrypt, then verify against that one row —
+    # exactly one verify regardless of table position. A parsed-but-
+    # unknown id (and any id-routed failure) fails closed immediately:
+    # it must NOT fall back to the walk, or a tampered id becomes a
+    # walk-amplification vector.
+    key_id = secret.parse_api_key_id(plain_key)
+    if key_id is not None:
+        candidate = conn.execute(
+            """SELECT id, user_id, key_hash, agent_entity_id, grants, capabilities, expires_at, revoked_at
+            FROM api_keys
+            WHERE id = ?""",
+            (key_id,)
+        ).fetchone()
+        if (
+            candidate is not None
+            and candidate["revoked_at"] is None
+            and not (
+                candidate["expires_at"]
+                and isodatetime.to_datetime(candidate["expires_at"]) <= now
+            )
+        ):
+            if verify_api_key(plain_key, candidate["key_hash"]):
+                row = candidate
+    else:
+        # DEPRECATED legacy walk (api#113): keys minted before
+        # id-embedding carry no extractable id, so verify against every
+        # active row in insertion order until one matches. Rotation
+        # re-mints these onto the fast path lazily (companion keys at
+        # next re-enrollment, CLI keys at next operator touch) — do not
+        # add new mint sites to this path.
+        # (We can't hash the input key and look it up because bcrypt has random salts)
+        cursor = conn.execute(
+            """SELECT id, user_id, key_hash, agent_entity_id, grants, capabilities, expires_at
+            FROM api_keys
+            WHERE revoked_at IS NULL"""
+        )
+
+        for candidate in cursor.fetchall():
+            if verify_api_key(plain_key, candidate["key_hash"]):
+                # api#98: an expired key authenticates no longer — same
+                # treatment as a revoked one (the row stays; the console's
+                # key list flags it expired).
+                if candidate["expires_at"] and isodatetime.to_datetime(candidate["expires_at"]) <= now:
+                    continue
+                row = candidate
+                break
+
+    if row is None:
+        return None
+
+    # Update last_seen timestamp inside a short BEGIN IMMEDIATE write
+    # transaction when Core is provided so the write lock is committed
+    # and released immediately instead of leaking past auth. Bounded
+    # retry on SQLITE_BUSY handles burst contention under gthread.
+    if core is not None:
+        for attempt in range(1, 4):
+            try:
+                with core.write_txn():
+                    update_last_seen(core._get_conn(), row["id"])
+                break
+            except sqlite3.OperationalError as e:
+                msg = str(e).lower()
+                if ("locked" not in msg and "busy" not in msg) or attempt == 3:
+                    raise
+                time.sleep(0.05 * attempt)
+    else:
+        update_last_seen(conn, row["id"])
+    grants = json.loads(row["grants"]) if row["grants"] else []
+    capabilities = json.loads(row["capabilities"]) if row["capabilities"] else []
+    return (row["user_id"], row["id"], row["agent_entity_id"], grants, capabilities)
 
 
 # ============================================================================
