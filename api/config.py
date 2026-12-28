@@ -116,12 +116,38 @@ class APISettings(Settings):
         """Initialize API settings.
 
         Args:
-            database_path: Path to Core database file. If None, resolved
-                via get_db_path('core') using environment variables.
+            database_path: Path to Core database file. Resolution happens
+                HERE at settings load, in order: explicit ctor argument >
+                DATABASE_PATH env > get_db_path('core') runtime context >
+                None (fail-soft). The ctor argument beating env is the
+                field's documented backward-compat contract ("if provided,
+                it is used directly") — a deliberate exception to RFC-004's
+                generic env-highest rule, because this field is not
+                TOML-backed. ":memory:" (tests) keeps winning via the
+                conftest DATABASE_PATH env lane.
             default_currency: Default currency code (e.g., "SGD", "USD")
             config_path: Optional explicit path to config.toml
             verb: Deployment verb (serve, run, deploy) for config resolution
         """
+        if database_path is None:
+            # RFC-004 env lane: the conftest test lane (DATABASE_PATH=
+            # ":memory:") and the seed script both speak this variable;
+            # empty string counts as unset.
+            database_path = os.environ.get("DATABASE_PATH") or None
+        if database_path is None:
+            # Runtime context (RFC-004 INV-PKG-001): MEMOGARDEN_CORE_DB >
+            # MEMOGARDEN_DATA_DIR/core.db > ./core.db. Resolving at config
+            # LOAD is the durable fix for the 2026-12-29 instance_id churn:
+            # the field used to stay None under the deployment config and
+            # every custody consumer re-resolved ad hoc (hotfix 8eeec2e).
+            # Fail-soft (hotfix parity): leave None on resolution failure —
+            # custody consumers keep their ephemeral/fallback branches.
+            try:
+                from system.host.environment import get_db_path
+
+                database_path = str(get_db_path("core"))
+            except (OSError, ValueError):
+                database_path = None
         super().__init__(database_path, default_currency, config_path, verb)
 
         # Apply API-specific settings from TOML config

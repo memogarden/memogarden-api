@@ -408,11 +408,11 @@ def get_instance_id() -> str:
     """Stable instance identity (spec §8.1/§8.2), memoized per-process.
 
     The id persists as a uuid4 string in a sibling `instance_id` file
-    next to the runtime database (effective_db_path — under the RFC-004
-    deployment config the db resolves via system.host.environment, not
-    settings.database_path). For ":memory:" (tests), a fresh uuid4 per
-    process — module-level memo, stable within the process, never
-    touches disk.
+    next to the runtime database (effective_db_path — the db path is
+    resolved into settings.database_path at config load, api/config.py,
+    so the marker stays next to the runtime db). For ":memory:"
+    (tests), a fresh uuid4 per process — module-level memo, stable
+    within the process, never touches disk.
     """
     global _INSTANCE_ID
     if _INSTANCE_ID is not None:

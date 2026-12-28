@@ -312,13 +312,12 @@ def validate_ed25519_pubkey(raw32: bytes) -> None:
 def effective_db_path() -> str | None:
     """The database path the instance's durable state keys off.
 
-    ``settings.database_path`` stays None under the RFC-004 deployment
-    config — the db path flows through MEMOGARDEN_DATA_DIR + verb via
-    ``system.host.environment``; the field's own contract (api/config.py)
-    says None means "resolved via get_db_path('core') using environment
-    variables". Both durable-state consumers share this helper so
-    custody lands next to the live database instead of a per-process
-    vacuum: the Phase-1 live deploy (2026-12-29) found instance_id
+    Since the 2026-12-29 config-load wiring, ``settings.database_path``
+    carries the resolved path from settings load (api/config.py), so the
+    first branch wins in every deployed shape. The
+    ``get_db_path('core')`` fallback remains as a defensive seam for
+    direct consumers and for resolution-failure parity with hotfix
+    8eeec2e: the Phase-1 live deploy (2026-12-29) found instance_id
     churning every restart AND the identity key taking its in-memory
     branch, because both keyed off the raw settings field.
     """

@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from api.config import APISettings, settings
+from api.instance_identity import effective_db_path
 from system.host.environment import get_db_path
 
 
@@ -213,3 +215,36 @@ class TestSoilPathResolution:
 
         soil = get_soil(init=False)
         assert soil.db_path == Path("./soil.db")
+
+
+class TestAPISettingsDatabasePath:
+    """Tests for APISettings.database_path resolution wiring (RFC-004)."""
+
+    def test_resolves_via_runtime_context(self, tmp_path, monkeypatch):
+        """Test that a None ctor arg resolves via the runtime context."""
+        monkeypatch.delenv("DATABASE_PATH", raising=False)
+        monkeypatch.setenv("MEMOGARDEN_DATA_DIR", str(tmp_path))
+
+        api_settings = APISettings()
+        assert api_settings.database_path == str(tmp_path / "core.db")
+
+    def test_env_lane_wins_over_resolution(self, monkeypatch):
+        """Test that the DATABASE_PATH env lane beats runtime resolution."""
+        monkeypatch.setenv("DATABASE_PATH", "/custom/test-db.sqlite")
+        monkeypatch.delenv("MEMOGARDEN_DATA_DIR", raising=False)
+        monkeypatch.delenv("MEMOGARDEN_CORE_DB", raising=False)
+
+        api_settings = APISettings()
+        assert api_settings.database_path == "/custom/test-db.sqlite"
+
+    def test_explicit_arg_beats_env(self, monkeypatch):
+        """Test that an explicit ctor argument beats the DATABASE_PATH env."""
+        monkeypatch.setenv("DATABASE_PATH", ":memory:")
+
+        api_settings = APISettings(database_path="/explicit/db.sqlite")
+        assert api_settings.database_path == "/explicit/db.sqlite"
+
+    def test_conftest_lane_is_real(self):
+        """Test that the conftest :memory: env lane reaches the singleton."""
+        assert settings.database_path == ":memory:"
+        assert effective_db_path() == ":memory:"
