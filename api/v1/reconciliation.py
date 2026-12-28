@@ -349,6 +349,27 @@ def reconciliation_detail(uuid: str):
             ).fetchall():
                 entities[erow["uuid"]] = _loads(erow["data"]) or {}
 
+    # Soil fallback (Q5 ruling: stmt.explain mints soil Note FACTS, not
+    # core entities): endpoint uuids the core fetch missed are read from
+    # the soil item table raw (house pattern; soil uuids are
+    # soil_-prefixed) and mapped to the "text" key the rendering side
+    # expects — a fact's `data.description`.
+    missing = [u for u in endpoint_plain if u not in entities]
+    if missing:
+        ph = ", ".join("?" for _ in missing)
+        with get_soil() as soil:
+            for irow in (
+                soil._get_connection()
+                .execute(
+                    f"SELECT uuid, data FROM item WHERE uuid IN ({ph})",
+                    [uid.add_soil_prefix(u) for u in missing],
+                )
+                .fetchall()
+            ):
+                entities[uid.strip_prefix(irow["uuid"])] = {
+                    "text": (_loads(irow["data"]) or {}).get("description")
+                }
+
     rows_result = []
     for table in tables:
         table_fp = table.get("table_fp")

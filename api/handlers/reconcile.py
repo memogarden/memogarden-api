@@ -41,13 +41,14 @@ Verbs:
 - stmt.meaning: set or clear one row's agent-curated `meaning` — the
   canonical interpretation of the statement line in the source's label
   vocabulary; match.candidates ranks with it (meaning-boost)
-- stmt.explain: link a free-text explanation to one row — a core Note
-  entity + an `explained_by` system relation with the same stmt_row
-  target grammar; idempotent per row (re-explain updates the note).
+- stmt.explain: link a free-text explanation to one row — a soil Note
+  fact + an `explained_by` system relation with the same stmt_row
+  target grammar; idempotent per row (identical text is a no-op;
+  changed text supersedes the old fact and mints a new one).
   Explanation is a kind of link, NOT reconciliation (operator ruling
   2026-12-09): an explained row is not a reconciled row.
-- stmt.unexplain: remove one row's explained_by edge (the Note stays —
-  delta-tracked history); idempotent when already absent
+- stmt.unexplain: remove one row's explained_by edge (the Note fact
+  stays — facts are immutable); idempotent when already absent
 """
 
 import datetime
@@ -57,12 +58,13 @@ import re
 from system.core import get_core
 from system.exceptions import ResourceNotFound, ValidationError
 from system.soil import (
+    Fact,
     SystemRelation,
     current_day,
     generate_soil_uuid,
     get_soil,
 )
-from utils import uid
+from utils import isodatetime, uid
 
 from ..artifact_spans import content_version_of
 from ..candidates_cache import invalidate_candidates
@@ -82,8 +84,9 @@ logger = logging.getLogger(__name__)
 
 RECONCILE_KIND = "reconciled_by"
 
-# stmt.explain's edge kind: source = the Note entity uuid, target = the
-# same stmt_row pointer grammar reconcile uses.
+# stmt.explain's edge kind: source = the note fact's PLAIN uuid
+# (source_type 'item' — the fact is a soil item), target = the same
+# stmt_row pointer grammar reconcile uses.
 EXPLAIN_KIND = "explained_by"
 
 # Row-level supersession (operator ruling 2026-12-09, 29-Jul card
@@ -1073,20 +1076,30 @@ def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
 
     Resolves the row through the SAME path as reconcile (artifact exists
     and is an Artifact, tables extracted, table_fp/row_key present —
-    loud 404/400 on any dangling reference), then mints a core **Note**
-    entity (`data: {text, scopes}` — the artifact's scope uuids, the
-    entity scope convention) via the same creation primitive /mg create
-    uses (`core.entity.create`), and writes an `explained_by` system
-    relation: source = the Note uuid (source_type 'entity'), target =
-    `stmt_row:<artifact>#^<table_fp>:<row_key>` (target_type 'stmt_row'
-    — reconcile's grammar). Attribution rides the with_audit Action this
-    op writes, plus `metadata.actor` on the edge (reconcile's pattern).
+    loud 404/400 on any dangling reference), then mints ONE soil **Note
+    fact** (`data: {description: <text>}` — the live fact precedent;
+    `metadata.scopes` = the artifact's scope uuids, the fact metadata
+    convention) and its two edges in the SAME soil transaction: an
+    `explained_by` system relation (source = the PLAIN fact uuid,
+    source_type 'item', target = `stmt_row:<artifact>#^<table_fp>:
+    <row_key>` — reconcile's grammar) plus a `contained_by` edge
+    parenting the fact to the statement Artifact (soil_-prefixed source
+    → plain entity target, the item→entity grammar). NO core entity is
+    minted. Attribution rides the with_audit Action this op writes,
+    plus `metadata.actor` on both edges (reconcile's pattern).
 
-    Idempotent per row: when the row already carries an explained_by
-    edge (probed by target), the existing Note's text is updated instead
-    of minting a second note+edge pair. Explaining is NOT reconciling:
-    the edge does not satisfy reconciled_by lookups, and completeness
-    treats explained rows as covered-but-unlinked.
+    Facts are immutable, so re-explaining NEVER edits text (Q5 ruling):
+    - identical text → no-op (the existing fact and edge are returned
+      untouched — no writes at all);
+    - changed text → mint a new fact, supersede the old one
+      (`superseded_by`/`superseded_at`), and retarget the row's single
+      explained_by edge at the new fact (raw SQL update — house
+      precedent: unexplain's raw DELETE). The old fact keeps its
+      contained_by edge (history); exactly ONE explained_by edge per
+      row remains.
+    Explaining is NOT reconciling: the edge does not satisfy
+    reconciled_by lookups, and completeness treats explained rows as
+    covered-but-unlinked.
     """
     artifact, tables = _load_artifact_with_tables(request.artifact)
     artifact_plain = uid.strip_prefix(artifact["uuid"])
@@ -1110,48 +1123,89 @@ def handle_stmt_explain(request: StmtExplainRequest, actor: str) -> dict:
             if rel.target == target
         ]
 
-    if existing:
-        # Re-explain: update the existing Note's text (kept uuid keeps
-        # every delta/history reference stable); the edge stays as-is.
-        note_plain = uid.strip_prefix(existing[0].source)
-        with get_core() as core:
-            note = core.entity.get_by_id(note_plain)
-            note_data = dict(note.get("data") or {})
-            note_data["text"] = request.note
-            core.entity.update_data(note_plain, note_data)
-            note_version = core.entity.get_by_id(note_plain)["version"]
-        relation_uuid = existing[0].uuid
-        created = False
-    else:
-        # Fresh explain: mint the Note (Core write commits on context
-        # exit) BEFORE the Soil write (split-store pattern).
-        with get_core() as core:
-            note_plain = core.entity.create(
-                "Note",
-                data={"text": request.note, "scopes": list(scopes)},
-            )
-            note_version = core.entity.get_by_id(note_plain)["version"]
+    now = isodatetime.now()
 
+    def _note_fact() -> Fact:
+        """One immutable soil Note fact (re-explain supersedes, never edits)."""
+        return Fact(
+            uuid=generate_soil_uuid(),
+            _type="Note",
+            realized_at=now,
+            canonical_at=now,
+            fidelity="full",
+            data={"description": request.note},
+            metadata={"scopes": list(scopes), "source": "stmt-explain"},
+        )
+
+    def _contained_by(fact_uuid: str) -> SystemRelation:
+        """The fact→artifact parenting edge (item→entity grammar)."""
+        return SystemRelation(
+            uuid=generate_soil_uuid(),
+            kind="contained_by",
+            source=uid.add_soil_prefix(fact_uuid),
+            source_type="item",
+            target=artifact_plain,
+            target_type="entity",
+            created_at=current_day(),
+            metadata={"actor": actor},
+        )
+
+    if existing:
+        relation_uuid = existing[0].uuid
+        old_note_plain = uid.strip_prefix(existing[0].source)
         with get_soil() as soil:
+            old_fact = soil.get_fact(old_note_plain)
+        if old_fact is not None and \
+                old_fact.data.get("description") == request.note:
+            # Identical text: no-op — no writes at all, not even
+            # touching the fact (Q5 ruling).
+            note_ref = uid.add_soil_prefix(old_note_plain)
+            created = False
+        else:
+            # Changed text: mint the new fact, supersede the old one,
+            # retarget the edge — ONE soil txn. The old fact keeps its
+            # contained_by edge (history); the new fact gets its own.
+            with get_soil() as soil:
+                fact = _note_fact()
+                soil.create_fact(fact)
+                soil.mark_superseded(old_note_plain, fact.uuid, now)
+                conn = soil._get_connection()
+                conn.execute(
+                    "UPDATE system_relation SET source = ?, "
+                    "source_type = 'item' WHERE uuid = ?",
+                    (uid.strip_prefix(fact.uuid), relation_uuid),
+                )
+                soil.create_relation(_contained_by(fact.uuid))
+            note_ref = fact.uuid
+            created = False
+    else:
+        # Fresh explain: ONE soil txn — the Note fact, the explained_by
+        # edge (plain fact uuid source), and the contained_by parenting
+        # edge. No core entity (Q5 ruling: notes are facts).
+        with get_soil() as soil:
+            fact = _note_fact()
+            soil.create_fact(fact)
             relation_uuid = soil.create_relation(SystemRelation(
                 uuid=generate_soil_uuid(),
                 kind=EXPLAIN_KIND,
-                source=note_plain,
-                source_type="entity",
+                source=uid.strip_prefix(fact.uuid),
+                source_type="item",
                 target=target,
                 target_type="stmt_row",
                 created_at=current_day(),
                 metadata={"actor": actor},
             ))
-            created = True
+            soil.create_relation(_contained_by(fact.uuid))
+        note_ref = fact.uuid
+        created = True
 
     invalidate_candidates(artifact_plain)
     return {
         "relation": relation_uuid,
-        "note": uid.add_core_prefix(note_plain),
-        "note_version": note_version,
+        "note": note_ref,
+        "note_version": None,  # facts have no version
         "created": created,
-        "source_type": "entity",
+        "source_type": "item",
         "target": target,
         "target_type": "stmt_row",
     }
@@ -1163,7 +1217,7 @@ def handle_stmt_unexplain(request: StmtUnexplainRequest, actor: str) -> dict:
 
     Resolves the artifact loudly (404/400 on missing/unextracted), then
     deletes the `explained_by` edge whose target is that row's stmt_row
-    pointer. The Note entity is deliberately KEPT — it is delta-tracked
+    pointer. The Note fact is deliberately KEPT — facts are immutable
     history; only the link goes. Idempotent-absent-ok: an already-absent
     edge reports `deleted: False` instead of 404ing (unlike
     unreconcile, whose missing edge is a loud caller error).

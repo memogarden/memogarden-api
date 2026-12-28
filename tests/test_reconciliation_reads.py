@@ -18,6 +18,7 @@ import copy
 import pytest
 
 from api import candidates_cache
+from system.soil import SystemRelation, current_day, generate_soil_uuid, get_soil
 from utils import uid
 
 # ---------------------------------------------------------------------------
@@ -346,6 +347,58 @@ class TestReconciliationDetail:
             headers={"X-API-Key": auth_headers_apikey["X-API-Key"]},
         )
         assert response.status_code == 401
+
+
+class TestExplanationSources:
+    """explanation.text resolution (W1 note-facts): stmt.explain mints
+    soil Note FACTS — the detail read resolves fact text via its soil
+    fallback (data.description); legacy entity-sourced explained_by
+    edges (the backport's origin state) still resolve through the core
+    fetch."""
+
+    def test_fact_explained_row_text_from_fact(self, client, auth_headers, core):
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+        assert (
+            _explain(client, auth_headers, artifact, note="fee waived after call").status_code
+            == 200
+        )
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        assert response.status_code == 200
+        row = response.get_json()["rows"][0]
+        assert row["state"] == "explained"
+        assert row["explanation"]["text"] == "fee waived after call"
+
+    def test_legacy_entity_explained_row_text_from_core(self, client, auth_headers, core):
+        """A legacy entity-sourced explained_by edge (core Note entity +
+        edge, fixture-written direct — the pre-W1 shape) still renders:
+        the core fetch covers it, no soil fallback needed."""
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+        note_uuid = core.entity.create(
+            "Note", data={"text": "legacy entity note", "scopes": []}
+        )
+        core._conn.commit()
+        with get_soil() as soil:
+            soil.create_relation(SystemRelation(
+                uuid=generate_soil_uuid(),
+                kind="explained_by",
+                source=note_uuid,
+                source_type="entity",
+                target=f"stmt_row:{artifact}#^a7k:m3p",
+                target_type="stmt_row",
+                created_at=current_day(),
+                metadata={"actor": "test"},
+            ))
+
+        response = client.get(
+            f"/api/v1/reconciliation/{uid.add_core_prefix(artifact)}", headers=auth_headers
+        )
+        assert response.status_code == 200
+        row = response.get_json()["rows"][0]
+        assert row["state"] == "explained"
+        assert row["explanation"]["text"] == "legacy entity note"
 
 
 # ---------------------------------------------------------------------------

@@ -1,11 +1,14 @@
 """Tests for the stmt.explain / stmt.unexplain verbs — row explanations.
 
-stmt.explain mints a core Note entity and links it to one extracted
-statement row with an `explained_by` system relation (source = Note
-uuid, target = the same stmt_row pointer grammar reconcile uses);
-idempotent per row — re-explaining updates the existing Note's text
-instead of minting a second pair. stmt.unexplain removes the edge but
-KEEPS the Note (delta-tracked history); idempotent when already absent.
+stmt.explain mints a soil Note FACT (an `item` row, `_type='Note'`) and
+links it to one extracted statement row with an `explained_by` system
+relation (source = the plain fact uuid, source_type 'item', target =
+the same stmt_row pointer grammar reconcile uses), plus a `contained_by`
+edge parenting the fact to the statement Artifact; idempotent per row —
+re-explaining NEVER edits text (facts are immutable, Q5 ruling):
+identical text is a no-op, changed text supersedes the old fact, mints
+a new one, and retargets the edge. stmt.unexplain removes the edge but
+KEEPS the fact (immutable history); idempotent when already absent.
 
 Explanation is a kind of link, not reconciliation (operator ruling
 2026-12-09): completeness treats explained rows as covered, never as
@@ -14,6 +17,8 @@ reconciled links.
 The seeded artifact mirrors tests/test_reconcile.py: one extracted
 table (table_fp 'a7k') holding one row (row_key 'm3p').
 """
+
+import json
 
 from utils import uid
 
@@ -94,7 +99,7 @@ def _explained_by_edges(artifact_plain):
         rows = (
             soil._get_connection()
             .execute(
-                "SELECT uuid, source, target FROM system_relation "
+                "SELECT uuid, source, source_type, target FROM system_relation "
                 "WHERE kind = 'explained_by' AND target LIKE ?",
                 (f"stmt_row:{artifact_plain}#%",),
             )
@@ -103,7 +108,7 @@ def _explained_by_edges(artifact_plain):
         return [dict(r) for r in rows]
 
 
-def _note_count():
+def _explained_edge_count():
     with _get_soil() as soil:
         row = (
             soil._get_connection()
@@ -112,6 +117,52 @@ def _note_count():
             )
             .fetchone()
         )
+    return row["n"]
+
+
+def _contained_by_edges(artifact_plain):
+    """All contained_by edges targeting the artifact (plain uuid)."""
+    with _get_soil() as soil:
+        rows = (
+            soil._get_connection()
+            .execute(
+                "SELECT uuid, source, source_type, target, target_type "
+                "FROM system_relation "
+                "WHERE kind = 'contained_by' AND target = ?",
+                (artifact_plain,),
+            )
+            .fetchall()
+        )
+        return [dict(r) for r in rows]
+
+
+def _soil_notes():
+    """All soil Note facts (data/metadata JSON-parsed), stable order."""
+    with _get_soil() as soil:
+        rows = (
+            soil._get_connection()
+            .execute(
+                "SELECT uuid, _type, realized_at, canonical_at, integrity_hash, "
+                "fidelity, superseded_by, superseded_at, data, metadata "
+                "FROM item WHERE _type = 'Note' ORDER BY realized_at, uuid",
+            )
+            .fetchall()
+        )
+    facts = []
+    for r in rows:
+        fact = dict(r)
+        fact["data"] = json.loads(fact["data"]) if fact["data"] else {}
+        fact["metadata"] = json.loads(fact["metadata"]) if fact["metadata"] else {}
+        facts.append(fact)
+    return facts
+
+
+def _core_note_entity_count(core):
+    """Live-or-superseded core entities of type Note (the guard: the
+    explain verb must mint ZERO of these)."""
+    row = core._conn.execute(
+        "SELECT COUNT(*) AS n FROM entity WHERE type = 'Note'"
+    ).fetchone()
     return row["n"]
 
 
@@ -131,11 +182,15 @@ def _note_by_uuid(core, note_plain):
 
 
 class TestStmtExplainVerb:
-    """stmt.explain — mint Note + explained_by edge for one row."""
+    """stmt.explain — mint a Note FACT + explained_by + contained_by
+    edges for one row (Q5 ruling: no core entity)."""
 
-    def test_explain_mints_note_and_relation(self, client, auth_headers, core):
+    def test_explain_mints_note_fact_and_edges(self, client, auth_headers, core):
+        """Fresh explain (spec case 1): one soil Note fact + both edges,
+        zero core Note entities."""
         scopes = ["00000000-0000-0000-0000-00000000sc01"]
         artifact = _create_entity(core, "Artifact", _artifact_data(scopes))
+        notes_before = _core_note_entity_count(core)
 
         response = client.post("/mg", json=_explain_payload(artifact), headers=auth_headers)
         assert response.status_code == 200
@@ -145,32 +200,108 @@ class TestStmtExplainVerb:
         result = data["result"]
         assert result["created"] is True
         assert result["relation"].startswith("soil_")
-        assert result["note"].startswith("core_")
-        assert result["source_type"] == "entity"
+        assert result["note"].startswith("soil_")
+        assert result["note_version"] is None  # facts have no version
+        assert result["source_type"] == "item"
         assert result["target_type"] == "stmt_row"
         # The target is the exact statement-row pointer (plain artifact).
         assert result["target"] == f"stmt_row:{artifact}#^a7k:m3p"
 
-        # The Note entity exists with the note text + the artifact's
-        # scopes (entity convention: scopes live in data).
-        note = _note_by_uuid(core, uid.strip_prefix(result["note"]))
-        assert note["type"] == "Note"
-        assert note["data"]["text"] == NOTE_TEXT
-        assert note["data"]["scopes"] == scopes
+        # ZERO new core Note entities (Q5 ruling — asserted explicitly
+        # here and by the guard test below).
+        assert _core_note_entity_count(core) == notes_before
 
-        # The edge: source = the Note (plain), target = the row pointer.
+        # The fact: one soil item row, `_type='Note'`, integrity hash
+        # computed, text in data.description, the artifact's scopes in
+        # metadata (fact metadata convention).
+        facts = _soil_notes()
+        assert len(facts) == 1
+        fact = facts[0]
+        assert fact["uuid"] == result["note"]
+        assert fact["_type"] == "Note"
+        assert fact["integrity_hash"] is not None
+        assert fact["fidelity"] == "full"
+        assert fact["superseded_by"] is None
+        assert fact["data"] == {"description": NOTE_TEXT}
+        assert fact["metadata"]["scopes"] == scopes
+        assert fact["metadata"]["source"] == "stmt-explain"
+
+        # The explained_by edge: source = the PLAIN fact uuid
+        # (source_type 'item'), target = the row pointer.
         edges = _explained_by_edges(artifact)
         assert len(edges) == 1
         assert edges[0]["source"] == uid.strip_prefix(result["note"])
+        assert edges[0]["source_type"] == "item"
         assert edges[0]["target"] == f"stmt_row:{artifact}#^a7k:m3p"
 
-    def test_explain_is_idempotent_updates_text(self, client, auth_headers, core):
+        # The contained_by edge: soil_-prefixed fact → plain artifact
+        # entity (the item→entity grammar).
+        parents = _contained_by_edges(artifact)
+        assert len(parents) == 1
+        assert parents[0]["source"] == result["note"]
+        assert parents[0]["source_type"] == "item"
+        assert parents[0]["target"] == artifact
+        assert parents[0]["target_type"] == "entity"
+
+    def test_explain_mints_zero_core_note_entities(self, client, auth_headers, core):
+        """Guard (spec case 6): handle_stmt_explain creates ZERO core
+        entities of type Note — fresh explain AND re-explain."""
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+        assert _core_note_entity_count(core) == 0
+
+        assert client.post("/mg", json=_explain_payload(artifact), headers=auth_headers).status_code == 200
+        assert _core_note_entity_count(core) == 0
+
+        assert (
+            client.post(
+                "/mg",
+                json=_explain_payload(artifact, note="Changed explanation."),
+                headers=auth_headers,
+            ).status_code
+            == 200
+        )
+        assert _core_note_entity_count(core) == 0
+
+    def test_explain_identical_text_is_noop(self, client, auth_headers, core):
+        """Re-explain with IDENTICAL text (spec case 2): no new fact,
+        created: False, still exactly one edge, old fact NOT superseded
+        (facts are immutable — identical text writes nothing)."""
         artifact = _create_entity(core, "Artifact", _artifact_data())
 
         first = client.post("/mg", json=_explain_payload(artifact), headers=auth_headers)
         assert first.status_code == 200
         first_result = first.get_json()["result"]
-        assert first_result["created"] is True
+
+        second = client.post("/mg", json=_explain_payload(artifact), headers=auth_headers)
+        assert second.status_code == 200
+        second_result = second.get_json()["result"]
+        assert second_result["created"] is False
+        assert second_result["relation"] == first_result["relation"]
+        assert second_result["note"] == first_result["note"]
+
+        # No new fact row; the old fact is untouched (NOT superseded).
+        facts = _soil_notes()
+        assert len(facts) == 1
+        assert facts[0]["superseded_by"] is None
+        assert facts[0]["superseded_at"] is None
+        assert facts[0]["data"]["description"] == NOTE_TEXT
+
+        # Still exactly one explained_by edge.
+        assert _explained_edge_count() == 1
+        assert len(_explained_by_edges(artifact)) == 1
+        # ...and still only the one contained_by edge.
+        assert len(_contained_by_edges(artifact)) == 1
+
+    def test_explain_changed_text_supersedes_fact(self, client, auth_headers, core):
+        """Re-explain with CHANGED text (spec case 3): mint a new fact,
+        supersede the old one, retarget the edge — exactly ONE
+        explained_by edge remains, the new fact gets contained_by, and
+        the old fact keeps its own (history)."""
+        artifact = _create_entity(core, "Artifact", _artifact_data())
+
+        first = client.post("/mg", json=_explain_payload(artifact), headers=auth_headers)
+        assert first.status_code == 200
+        first_result = first.get_json()["result"]
 
         second = client.post(
             "/mg",
@@ -180,26 +311,45 @@ class TestStmtExplainVerb:
         assert second.status_code == 200
         second_result = second.get_json()["result"]
         assert second_result["created"] is False
+        # Same edge row (retargeted), NEW fact.
         assert second_result["relation"] == first_result["relation"]
-        assert second_result["note"] == first_result["note"]
+        assert second_result["note"] != first_result["note"]
 
-        # Exactly one edge and one note despite the two explain calls,
-        # and the note text is the LATEST one.
-        assert _note_count() == 1
+        # Two fact rows: old superseded_by → the new uuid, superseded_at set.
+        facts = _soil_notes()
+        assert len(facts) == 2
+        by_uuid = {f["uuid"]: f for f in facts}
+        old = by_uuid[first_result["note"]]
+        new = by_uuid[second_result["note"]]
+        assert old["superseded_by"] == second_result["note"]
+        assert old["superseded_at"] is not None
+        assert new["superseded_by"] is None
+        assert new["data"]["description"] == "Updated explanation."
+
+        # The edge is retargeted at the new fact — exactly one remains.
         edges = _explained_by_edges(artifact)
         assert len(edges) == 1
-        note = _note_by_uuid(core, edges[0]["source"])
-        assert note["data"]["text"] == "Updated explanation."
+        assert edges[0]["source"] == uid.strip_prefix(second_result["note"])
+        assert edges[0]["source_type"] == "item"
+        assert _explained_edge_count() == 1
+
+        # contained_by: the new fact gets one; the old fact keeps its
+        # own (history).
+        parents = _contained_by_edges(artifact)
+        assert {p["source"] for p in parents} == {
+            first_result["note"],
+            second_result["note"],
+        }
 
     def test_explain_artifact_scopes_default_empty(self, client, auth_headers, core):
-        """An artifact without data.scopes yields a note with no scopes
-        key content (empty list) — never a crash."""
+        """An artifact without data.scopes yields a fact with an empty
+        metadata.scopes list — never a crash."""
         artifact = _create_entity(core, "Artifact", _artifact_data())
         response = client.post("/mg", json=_explain_payload(artifact), headers=auth_headers)
         assert response.status_code == 200
-        note_ref = response.get_json()["result"]["note"]
-        note = _note_by_uuid(core, uid.strip_prefix(note_ref))
-        assert note["data"]["scopes"] == []
+        facts = _soil_notes()
+        assert len(facts) == 1
+        assert facts[0]["metadata"]["scopes"] == []
 
     def test_explain_does_not_reconcile(self, client, auth_headers, core):
         """An explained row is NOT a reconciled row: no reconciled_by
@@ -292,7 +442,7 @@ class TestStmtExplainVerb:
 
 
 class TestStmtUnexplainVerb:
-    """stmt.unexplain — remove the explained_by edge, keep the Note."""
+    """stmt.unexplain — remove the explained_by edge, keep the fact."""
 
     def test_unexplain_deletes_edge_keeps_note(self, client, auth_headers, core):
         artifact = _create_entity(core, "Artifact", _artifact_data())
@@ -307,12 +457,17 @@ class TestStmtUnexplainVerb:
         assert result["relation"] == first.get_json()["result"]["relation"]
         assert result["target"] == f"stmt_row:{artifact}#^a7k:m3p"
 
-        # Edge gone, Note entity kept (delta-tracked history).
+        # Edge gone; the Note FACT stays live (immutable history — NOT
+        # superseded), with its contained_by parenting edge intact.
         assert _explained_by_edges(artifact) == []
-        assert _note_count() == 0
-        note = _note_by_uuid(core, uid.strip_prefix(note_ref))
-        assert note["type"] == "Note"
-        assert note["data"]["text"] == NOTE_TEXT
+        assert _explained_edge_count() == 0
+        facts = _soil_notes()
+        assert len(facts) == 1
+        assert facts[0]["uuid"] == note_ref
+        assert facts[0]["superseded_by"] is None
+        assert facts[0]["superseded_at"] is None
+        assert facts[0]["data"]["description"] == NOTE_TEXT
+        assert len(_contained_by_edges(artifact)) == 1
 
         # Completeness falls back to open after the delete.
         completeness = client.post(
