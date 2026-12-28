@@ -407,16 +407,20 @@ _INSTANCE_ID: str | None = None
 def get_instance_id() -> str:
     """Stable instance identity (spec §8.1/§8.2), memoized per-process.
 
-    If settings.database_path is a real file (not ":memory:"), the id
-    persists as a uuid4 string in a sibling `instance_id` file next to
-    the database. For ":memory:" (tests), a fresh uuid4 per process —
-    module-level memo, stable within the process, never touches disk.
+    The id persists as a uuid4 string in a sibling `instance_id` file
+    next to the runtime database (effective_db_path — under the RFC-004
+    deployment config the db resolves via system.host.environment, not
+    settings.database_path). For ":memory:" (tests), a fresh uuid4 per
+    process — module-level memo, stable within the process, never
+    touches disk.
     """
     global _INSTANCE_ID
     if _INSTANCE_ID is not None:
         return _INSTANCE_ID
 
-    db_path = settings.database_path
+    from ..instance_identity import effective_db_path
+
+    db_path = effective_db_path()
     if db_path and db_path != ":memory:":
         db_file = Path(db_path)
         if db_file.is_file():

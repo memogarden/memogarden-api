@@ -13,6 +13,11 @@ House rules: no mocks — real Flask test client, real database via the
 conftest fixtures, real JWTs signed with the configured secret.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import jwt as pyjwt
 import pytest
 
@@ -104,6 +109,73 @@ def test_health_instance_id_stable(platform_client):
     first = platform_client.get("/-/health").get_json()["instance_id"]
     second = platform_client.get("/-/health").get_json()["instance_id"]
     assert first == second
+
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+
+
+def _run_fresh_process(env_overrides, code):
+    """Run `code` in a FRESH interpreter (no conftest env) with
+    DATABASE_PATH stripped — the deployment-config shape, where the db
+    resolves via MEMOGARDEN_DATA_DIR and settings.database_path is
+    None."""
+    env = {k: v for k, v in os.environ.items() if k != "DATABASE_PATH"}
+    env.update(env_overrides)
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        cwd=_REPO_ROOT,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.strip()
+
+
+def test_instance_id_persists_across_processes(tmp_path):
+    """Regression (live find, 2026-12-29 Phase-1 deploy): under the
+    RFC-004 deployment config settings.database_path is None — the id
+    must persist in the instance_id marker next to the runtime core.db,
+    not churn per process. Two fresh processes agree; the marker
+    carries the value."""
+    (tmp_path / "core.db").write_bytes(b"")
+    env = {
+        "MEMOGARDEN_DATA_DIR": str(tmp_path),
+        "MEMOGARDEN_VERB": "run",
+        "MEMOGARDEN_IDENTITY_DIR": str(tmp_path / "identity"),
+    }
+    code = (
+        "from api.middleware.platform import get_instance_id; "
+        "print(get_instance_id())"
+    )
+    first = _run_fresh_process(env, code)
+    second = _run_fresh_process(env, code)
+    assert first and first == second
+    assert (tmp_path / "instance_id").read_text().strip() == first
+
+
+def test_identity_key_persists_across_processes(tmp_path):
+    """Regression (live find, 2026-12-29 Phase-1 deploy): the instance
+    identity key takes the PERSISTED-custody branch (not the in-memory
+    test branch) under the deployment config — two fresh processes
+    report the SAME pubkey and the key file exists with 0600 custody."""
+    (tmp_path / "core.db").write_bytes(b"")
+    identity_dir = tmp_path / "identity"
+    env = {
+        "MEMOGARDEN_DATA_DIR": str(tmp_path),
+        "MEMOGARDEN_VERB": "run",
+        "MEMOGARDEN_IDENTITY_DIR": str(identity_dir),
+    }
+    code = (
+        "from api.instance_identity import get_instance_identity; "
+        "print(get_instance_identity().pubkey_b64)"
+    )
+    first = _run_fresh_process(env, code)
+    second = _run_fresh_process(env, code)
+    assert first and first == second
+    key_files = list(identity_dir.glob("*.pem"))
+    assert len(key_files) == 1
+    assert key_files[0].stat().st_mode & 0o777 == 0o600
 
 
 # ============================================================================

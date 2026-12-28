@@ -305,6 +305,34 @@ def validate_ed25519_pubkey(raw32: bytes) -> None:
 
 
 # ============================================================================
+# Effective database path (deployment-config contract)
+# ============================================================================
+
+
+def effective_db_path() -> str | None:
+    """The database path the instance's durable state keys off.
+
+    ``settings.database_path`` stays None under the RFC-004 deployment
+    config — the db path flows through MEMOGARDEN_DATA_DIR + verb via
+    ``system.host.environment``; the field's own contract (api/config.py)
+    says None means "resolved via get_db_path('core') using environment
+    variables". Both durable-state consumers share this helper so
+    custody lands next to the live database instead of a per-process
+    vacuum: the Phase-1 live deploy (2026-12-29) found instance_id
+    churning every restart AND the identity key taking its in-memory
+    branch, because both keyed off the raw settings field.
+    """
+    if settings.database_path:
+        return settings.database_path
+    try:
+        from system.host.environment import get_db_path as _canonical_db_path
+
+        return str(_canonical_db_path("core"))
+    except (OSError, ValueError):
+        return None
+
+
+# ============================================================================
 # Instance identity keypair (D1) — lazy mint, per-process memo
 # ============================================================================
 
@@ -344,7 +372,7 @@ def _load_or_mint_key() -> Ed25519PrivateKey:
     settings.identity_dir (dir 0700) — except on ":memory:" databases
     (tests), where the key stays in-memory, mirroring get_instance_id().
     """
-    db_path = settings.database_path
+    db_path = effective_db_path()
     if not db_path or db_path == ":memory:":
         return Ed25519PrivateKey.generate()
 
