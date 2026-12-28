@@ -16,7 +16,7 @@ Response envelope (error):
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ============================================================================
 # Request Envelope
@@ -135,6 +135,16 @@ class QueryRequest(SemanticRequest):
 
     Session 1: Basic equality filters only
     Future: Full DSL with operators (any, not, etc.)
+
+    Pagination (agent-surface lane #2, slice 7): the canonical window keys
+    are `count` (page size, 1-500) and `start_index` (0-based offset). The
+    aliases `limit` and `offset` are accepted for callers that speak the
+    common REST vocabulary — previously they were SILENTLY DROPPED by
+    pydantic (unknown keys), so "limit ignored / offset no-op" misbehaved
+    without any error. Canonical wins when both forms are provided
+    (count over limit, start_index over offset); the alias alone promotes
+    to the canonical key before validation, so handlers and the response
+    envelope only ever see start_index/count.
     """
     op: Literal["query", "query_relation"] = "query"  # type: ignore[var-annotated]
     target_type: Literal["entity", "fact", "relation"] = Field(
@@ -147,7 +157,37 @@ class QueryRequest(SemanticRequest):
         description="Field-value filters (basic equality in Session 1)"
     )
     start_index: int = Field(default=0, description="Pagination start index", ge=0)
-    count: int = Field(default=20, description="Max results to return", ge=1, le=100)
+    count: int = Field(default=20, description="Max results to return", ge=1, le=500)
+    # Aliases (slice 7): accepted and resolved to the canonical keys by the
+    # model validator below — canonical wins when both are provided.
+    limit: int | None = Field(
+        default=None,
+        description="Alias for count (accepted; count wins when both given)",
+        ge=1,
+        le=500,
+    )
+    offset: int | None = Field(
+        default=None,
+        description="Alias for start_index (accepted; start_index wins when both given)",
+        ge=0,
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_pagination_aliases(cls, data: Any) -> Any:
+        """Promote limit/offset aliases to count/start_index.
+
+        Canonical wins when both are provided; the alias fills in only
+        when the canonical key is absent. None-checks (not falsiness) so
+        explicit values of 0 on start_index/offset stay authoritative.
+        """
+        if isinstance(data, dict):
+            if data.get("count") is None and data.get("limit") is not None:
+                data["count"] = data["limit"]
+            if data.get("start_index") is None and data.get("offset") is not None:
+                data["start_index"] = data["offset"]
+        return data
+
     # P4 delta walks (slice C, 2026-12-17): optional change-feed sync cursor.
     # When present, the query is restricted to rows whose uuid appears in the
     # TARGET PLANE's change_log with seq > since_seq (soil.change_log for

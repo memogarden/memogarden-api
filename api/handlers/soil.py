@@ -592,11 +592,20 @@ def handle_query_facts(request: QueryRequest, actor: str) -> dict:
         where_parts.append("superseded_by IS NULL")
 
         # Build full query
+        # Slice 7 (agent-surface lane #2): realized_at alone is not a total
+        # order — facts created in the same microsecond tie, and WITHOUT a
+        # tiebreaker their relative order is unspecified, making paged walks
+        # unstable (rows repeated or skipped across pages). uuid is the
+        # item table's PRIMARY KEY — unique, so realized_at DESC + uuid DESC
+        # is a TOTAL order and every walk of the same rows yields the same
+        # gap-free sequence. (item has no seq column — change_log.seq is per
+        # plane, not per row — and uuid4 is not monotonic; uniqueness is
+        # what matters for determinism.)
         where_clause = " AND ".join(where_parts) if where_parts else "1=1"
         query = f"""
             SELECT * FROM item
             WHERE {where_clause}
-            ORDER BY realized_at DESC
+            ORDER BY realized_at DESC, uuid DESC
             LIMIT ? OFFSET ?
         """
 

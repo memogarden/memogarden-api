@@ -375,3 +375,98 @@ class TestFactQueryPlannerIndexes:
         )
         assert day_result["total"] == 1
         assert day_result["results"][0]["uuid"] == second["uuid"]
+
+
+class TestFactPaginationAliases:
+    """Slice 7 (agent-surface lane #2): limit/offset aliases on the fact
+    lane — one QueryRequest serves both lanes, so the alias resolution
+    (canonical wins when both given) applies here identically."""
+
+    def test_limit_equals_count_window(self, client, auth_headers):
+        for i in range(3):
+            _add(client, auth_headers, "Note", {"description": f"f{i}"})
+
+        result = _query(client, auth_headers, type="Note", limit=2)
+        assert result["total"] == 3
+        assert result["count"] == 2  # alias promoted to count
+        assert result["start_index"] == 0
+
+    def test_offset_equals_start_index_window(self, client, auth_headers):
+        added = [
+            _add(client, auth_headers, "Note", {"description": f"f{i}"})["uuid"]
+            for i in range(4)
+        ]
+        expected = list(reversed(added))  # realized_at DESC = newest first
+        full = _query(client, auth_headers, type="Note")
+        assert [r["uuid"] for r in full["results"]] == expected
+
+        result = _query(client, auth_headers, type="Note", offset=1, count=2)
+        assert result["start_index"] == 1
+        assert [r["uuid"] for r in result["results"]] == expected[1:3]
+
+    def test_canonical_wins_when_both_given(self, client, auth_headers):
+        added = [
+            _add(client, auth_headers, "Note", {"description": f"f{i}"})["uuid"]
+            for i in range(5)
+        ]
+        expected = list(reversed(added))  # realized_at DESC
+        result = _query(
+            client, auth_headers,
+            type="Note", start_index=1, count=2, limit=4, offset=0,
+        )
+        assert result["start_index"] == 1  # start_index beats offset
+        assert result["count"] == 2  # count beats limit
+        assert [r["uuid"] for r in result["results"]] == expected[1:3]
+
+
+class TestFactTieStability:
+    """Slice 7: ORDER BY realized_at DESC + uuid DESC is a total order on
+    the item table. All facts below share one realized_at (clock pinned),
+    so the uuid tiebreaker alone decides order; every page size walks the
+    same deterministic gap-free sequence, identical across two walks."""
+
+    N = 6
+
+    @pytest.fixture(autouse=True)
+    def pinned_clock_tied_facts(self, monkeypatch, client, auth_headers):
+        """Pin isodatetime.now so every fact added in this test shares one
+        realized_at (the real timestamp string, frozen)."""
+        import utils.isodatetime as isodatetime
+
+        self.fixed_now = isodatetime.now()
+        monkeypatch.setattr(isodatetime, "now", lambda: self.fixed_now)
+        self.uuids = [
+            _add(client, auth_headers, "Note", {"seq": i})["uuid"]
+            for i in range(self.N)
+        ]
+
+    def _walk(self, client, auth_headers, count):
+        """Walk with the documented recipe: advance start_index by the
+        requested count until a page comes back empty."""
+        seen, start = [], 0
+        while True:
+            result = _query(
+                client, auth_headers, type="Note", start_index=start, count=count
+            )
+            seen.extend(r["uuid"] for r in result["results"])
+            if not result["results"]:
+                break
+            start += count
+            if start > result["total"]:
+                break
+        return seen
+
+    def test_walk_is_gap_free_and_deterministic(self, client, auth_headers):
+        full = _query(client, auth_headers, type="Note")
+        assert full["total"] == self.N
+
+        reference = self._walk(client, auth_headers, 1)
+        assert sorted(reference) == sorted(self.uuids)  # gap-free, no dupes
+        assert len(reference) == self.N
+
+        # Every page size yields the identical sequence
+        for count in range(1, self.N + 1):
+            assert self._walk(client, auth_headers, count) == reference
+
+        # Identical across two walks (determinism, not luck)
+        assert self._walk(client, auth_headers, 2) == reference

@@ -1514,3 +1514,100 @@ class TestSemanticAPIContextVerbs:
         )
 
         assert response.status_code == 401
+
+
+class TestQueryPaginationCaps:
+    """Slice 7 (agent-surface lane #2): the /mg query window contract.
+
+    Canonical keys count/start_index; aliases limit/offset accepted
+    (canonical wins when both given). Cap raised 100 -> 500 (batch walks).
+    Pydantic violations surface as the api's standard ValidationError
+    envelope — HTTP 400, error.type "ValidationError" (this api maps
+    pydantic errors to 400, not 422).
+    """
+
+    def _create(self, client, auth_headers, n, prefix="cap"):
+        uuids = []
+        for i in range(n):
+            r = client.post(
+                "/mg",
+                json={"op": "create", "type": "Entity", "data": {"label": f"{prefix}-{i}"}},
+                headers=auth_headers,
+            )
+            assert r.status_code == 200, r.get_json()
+            uuids.append(r.get_json()["result"]["uuid"])
+        return uuids
+
+    def _query(self, client, auth_headers, **params):
+        return client.post("/mg", json={"op": "query", **params}, headers=auth_headers)
+
+    def test_count_500_accepted(self, client, auth_headers):
+        """count=500 validates (cap raised 100 -> 500); the window is a
+        LIMIT, so fewer matching rows is fine — the page carries what
+        exists and the envelope echoes the canonical keys."""
+        self._create(client, auth_headers, 3)
+        r = self._query(client, auth_headers, type="Entity", count=500)
+        assert r.status_code == 200, r.get_json()
+        result = r.get_json()["result"]
+        assert result["total"] == 3
+        assert result["count"] == 3
+        assert result["start_index"] == 0
+
+    def test_count_501_rejected(self, client, auth_headers):
+        """count=501 exceeds the raised cap -> the api's ValidationError
+        envelope (HTTP 400 — this api maps pydantic errors to 400)."""
+        r = self._query(client, auth_headers, count=501)
+        assert r.status_code == 400
+        error = r.get_json()["error"]
+        assert error["type"] == "ValidationError"
+        assert any("count" in str(e.get("loc")) for e in error["details"]["errors"])
+
+    def test_limit_alias_cap_500_ok_501_rejected(self, client, auth_headers):
+        """The alias carries the same raised cap: limit=500 validates,
+        limit=501 is a ValidationError."""
+        ok = self._query(client, auth_headers, limit=500)
+        assert ok.status_code == 200, ok.get_json()
+
+        bad = self._query(client, auth_headers, limit=501)
+        assert bad.status_code == 400
+        assert bad.get_json()["error"]["type"] == "ValidationError"
+
+    def test_alias_bounds_enforced(self, client, auth_headers):
+        """Alias field bounds: limit ge=1, offset ge=0 — violations reject
+        instead of the old silent drop."""
+        for params in ({"limit": 0}, {"limit": -3}, {"offset": -1}):
+            r = self._query(client, auth_headers, **params)
+            assert r.status_code == 400, params
+            assert r.get_json()["error"]["type"] == "ValidationError"
+
+    def test_limit_offset_accepted_not_dropped(self, client, auth_headers):
+        """The foxhole this slice closes: limit/offset previously fell to
+        pydantic's unknown-key drop, so 'limit ignored / offset no-op'
+        misbehaved silently. Now the alias alone drives the window."""
+        uuids = self._create(client, auth_headers, 5)
+        r = self._query(client, auth_headers, type="Entity", limit=2)
+        assert r.status_code == 200
+        result = r.get_json()["result"]
+        assert result["count"] == 2  # was: default 20 (alias dropped)
+
+        r = self._query(client, auth_headers, type="Entity", limit=2, offset=1)
+        result = r.get_json()["result"]
+        assert result["count"] == 2
+        assert result["start_index"] == 1
+        expected = list(reversed(uuids))  # created_at DESC = newest first
+        assert [row["uuid"] for row in result["results"]] == expected[1:3]
+
+    def test_canonical_wins_when_both_given(self, client, auth_headers):
+        """count beats limit and start_index beats offset when both forms
+        are present — one window, no ambiguity."""
+        uuids = self._create(client, auth_headers, 6)
+
+        r = self._query(client, auth_headers, type="Entity", count=1, limit=3)
+        result = r.get_json()["result"]
+        assert result["count"] == 1  # count wins
+        assert result["results"][0]["uuid"] == uuids[-1]  # newest first
+
+        r = self._query(client, auth_headers, type="Entity", start_index=2, offset=0)
+        result = r.get_json()["result"]
+        assert result["start_index"] == 2  # start_index wins
+        assert result["results"][0]["uuid"] == uuids[-3]  # 3rd newest

@@ -574,7 +574,9 @@ def _query_entities_delta(
 ) -> tuple[list[dict], int]:
     """P4 slice C: delta-restricted entity query — query_with_filters'
     WHERE semantics (same type filter, same data-field path rule and
-    json_extract shape, same ORDER BY created_at DESC, same
+    json_extract shape, same ORDER BY created_at DESC + uuid DESC
+    tiebreak — slice 7 made the tiebreak part of the deployed contract so
+    equal-created_at rows walk deterministically — and same
     include_superseded=False liveness) plus the core.change_log
     restriction the system method has no parameter for. Built handler-side
     because this slice changes no system code; the filter clause helper
@@ -591,7 +593,7 @@ def _query_entities_delta(
 
     rows = core._conn.execute(
         f"SELECT * FROM entity WHERE {predicate} "
-        "ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        "ORDER BY created_at DESC, uuid DESC LIMIT ? OFFSET ?",
         [*predicate_params, request.count, request.start_index],
     ).fetchall()
 
