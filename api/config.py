@@ -281,6 +281,44 @@ class APISettings(Settings):
         self.platform_port = int(platform_config.get("port", 7400))
         self.platform_hostnames = list(platform_config.get("hostnames", []))
 
+        # Instance identity + TLS custody (satellite-handshake Phase 1;
+        # server_identity_handshake_specification_v0_1 §3, satellite spec
+        # §4): identity_dir holds the instance identity keypair (dir 0700,
+        # key file 0600 — the HACM-deviation file custody), tls_dir holds
+        # the internal CA (ca.key/ca.crt) whose leaves satellite approvals
+        # chain to. Env override > TOML [platform] > the documented custody
+        # defaults — the same precedence identity_mode uses above.
+        self.identity_dir = os.environ.get(
+            "MEMOGARDEN_IDENTITY_DIR",
+            platform_config.get(
+                "identity_dir",
+                str(Path.home() / ".config" / "memogarden" / "identity"),
+            ),
+        )
+        self.tls_dir = os.environ.get(
+            "MEMOGARDEN_TLS_DIR",
+            platform_config.get(
+                "tls_dir",
+                str(Path.home() / ".config" / "memogarden" / "tls"),
+            ),
+        )
+
+        # Satellite-handshake validity windows (satellite spec §4/§5, both
+        # provisional(2026-12-28) defaults): the attestation's 90-day
+        # hygiene window, the capability's short 7-day lifetime (staleness
+        # visible via the DEGRADED indicator), and the TLS leaf's validity
+        # (the internal CA's ≈5 y leaf precedent). [api] section, plain
+        # defaults.
+        self.attestation_validity_days = int(
+            api_config.get("attestation_validity_days", 90)
+        )
+        self.capability_validity_days = int(
+            api_config.get("capability_validity_days", 7)
+        )
+        self.satellite_leaf_validity_days = int(
+            api_config.get("satellite_leaf_validity_days", 1825)
+        )
+
         # Instance display name (spec §8.2 /-/health advertisement).
         self.instance_name = platform_config.get(
             "instance_name", socket.gethostname()
