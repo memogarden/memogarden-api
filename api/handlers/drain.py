@@ -91,6 +91,36 @@ days-since-epoch ``created_at``). Results gain an additive ``via`` field
 carry their ``soil_``-prefixed ``global_uuid`` (remap re-derivation
 depends on it).
 
+Note edits and edge maintenance (tada#7, contract §4-§5): a Note record
+may carry ``payload.supersedes`` — the previous head's ref, resolved with
+the fact resolver (``soil_`` global / internal uuid). An old note that is
+itself already superseded is a rejected ("superseded note is not the live
+head", mirroring ``coherence.amend_fact``'s strict guard); otherwise
+``soil.mark_superseded(old, new, now)`` runs in the SAME soil txn right
+after ``create_fact`` — no ``supersedes`` relation row (the W1
+stmt-explain idiom). Records carrying ``supersedes`` or any
+entity-typed relation SKIP the snapshot adopt lookup (P5: their
+``task_source_id`` matches their own earlier version / the import-era
+done snapshot and would return a false ``duplicate via=adopt``).
+Relation entries gain an OPTIONAL ``target_type``: ``"item"`` (default —
+byte-identical to the importer grammar, soil facts only) or ``"entity"``
+(the W1 ``contained_by`` grammar: stored source ``soil_<fact>``,
+source_type ``'item'``, target PLAIN entity uuid). Entity-typed targets
+resolve through the ENTITY resolver (``_resolve_relation_target``), so a
+``core_``-prefixed target is legal there and still rejected outright on
+item-typed entries — and the fact lane's dependency on the entity lane
+runs through PERSISTED lookups ONLY, never in-batch: entity mints land
+in the later pass, so a not-yet-drained entity target defers to a later
+batch exactly like every other cross-batch ordering case. ``type =
+"Relation"`` records (op ``retarget``) move one edge in one soil txn:
+``source`` / ``to_target`` resolve as fact refs, ``from_target`` as an
+entity ref (superseded-aware); the (kind, source, from) edge is deleted
+if present (raw SQL — the unexplain precedent; ``sysrel_change_delete``
+logs it) and the (kind, source, to) edge inserted via the idempotent
+``create_relation`` — ``mapped`` when inserted, ``duplicate`` when the
+to-edge already existed (replay). Retarget idempotency is
+existence-based; no ref is stored on the edge.
+
 Retire effect (the 2026-12-17 lane-completion slice): records with
 ``op = "retire"`` end an entity in Core's own grammar — the Task grammar
 ends by CONVERSION (schemas/task.yaml: "retire the entity, the fact
@@ -120,10 +150,14 @@ included) SECOND, regardless of wire order within the batch — a crash
 mid-batch can then only leave the convergent direction (the Event fact
 already in soil; the done-set re-delivers and the retire replays as an
 idempotent noop). The swap is dependency-safe: fact records are
-create-only and reference soil facts only (a fact relation targeting a
-``core_`` uuid is rejected outright), so no fact record depends on the
-entity lane, and a retire record carries no relations — the fact pair
-it rides with references only its own Event.
+create-only; item-typed fact relations reference soil facts only (a
+``core_`` target on an item-typed entry is still rejected outright),
+and the entity-typed relations plus Relation retarget records tada#7
+added touch the entity lane through PERSISTED lookups only, never
+in-batch (entity mints land in the later pass, and the entity resolver
+is superseded-aware) — so the facts-first order cannot invert a
+same-batch dependency, and a retire record carries no relations — the
+fact pair it rides with references only its own Event.
 
 Create-side native-uid adoption (the duplicate-twins follow-up, same
 slice): a CREATE whose ref/native-uid lookups all miss falls back to
@@ -176,8 +210,16 @@ DRAINABLE_ENTITY_TYPES = frozenset(BASELINE_ENTITY_TYPES - {"Scope"})
 # Slice 5.1b fact lane (ruling R1): the snapshot fact types tada drains.
 # A record's ``type`` routes per-record — these go to the soil lane,
 # entity types above to the (unchanged) core lane, anything else is a
-# rejected (per-record discriminator, design decision 1).
+# rejected (per-record discriminator, design decision 1). tada#7 adds
+# one more fact-lane citizen: Relation records (edge maintenance) route
+# by RELATION_RECORD_TYPE below.
 DRAINABLE_FACT_TYPES = frozenset({"Event", "Note"})
+
+# tada#7 (contract §4c): edge-maintenance records ride the fact lane —
+# their payload names soil facts plus the entity edge being moved, and
+# the writes are soil writes (system_relation), so the soil txn is the
+# right home.
+RELATION_RECORD_TYPE = "Relation"
 
 _DRAIN_OPS = frozenset({"create", "amend", "retire"})
 
@@ -187,8 +229,23 @@ _FACT_OP = "create"
 # The fact payload's closed shape (design decision 2). Unlike the entity
 # payload (schema-identical free-form fields), an unknown fact payload key
 # would be silently dropped by the mint — a typo'd canonical_at would
-# corrupt fidelity invisibly — so unknown keys are rejected.
-_FACT_PAYLOAD_FIELDS = frozenset({"data", "metadata", "canonical_at", "relations"})
+# corrupt fidelity invisibly — so unknown keys are rejected. tada#7 adds
+# ``supersedes`` (the previous note head — the edit story; §4b).
+_FACT_PAYLOAD_FIELDS = frozenset(
+    {"data", "metadata", "canonical_at", "relations", "supersedes"}
+)
+
+# tada#7 (contract §4a): relation entries gain an optional target_type —
+# "item" (default, byte-identical: soil facts only) or "entity" (the W1
+# contained_by grammar, plain entity uuid target).
+_RELATION_TARGET_TYPES = frozenset({"item", "entity"})
+
+# tada#7 (contract §4c): the retarget record's closed payload shape —
+# the one op Relation records support.
+_RETARGET_OP = "retarget"
+_RELATION_PAYLOAD_FIELDS = frozenset(
+    {"relation_type", "source", "from_target", "to_target"}
+)
 
 # Request-size guard for the sync worker (unspecified in the spec; the
 # SDK chunks its drain_log into batches well below this).
@@ -518,7 +575,8 @@ def _validate_fact_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     if op != _FACT_OP:
         return (
             f"facts are immutable: op must be {_FACT_OP!r}, got {op!r} "
-            "(no amend lane — supersession is not a drain operation)",
+            "(no amend lane — note edits supersede via payload.supersedes, "
+            "tada#7)",
             None,
         )
 
@@ -574,6 +632,15 @@ def _validate_fact_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     if canonical_at is not None and not isinstance(canonical_at, str):
         return "payload.canonical_at must be an ISO-8601 string", None
 
+    # tada#7 (§4b): supersedes names the previous head; the resolver
+    # below owns unknown/unmapped verdicts, so here it only needs to be
+    # a usable ref.
+    supersedes = payload.get("supersedes")
+    if supersedes is not None and (
+        not isinstance(supersedes, str) or not supersedes
+    ):
+        return "payload.supersedes must be a non-empty string", None
+
     for ts_key in ("client_created_at", "client_updated_at"):
         value = rec.get(ts_key)
         if value is not None and not isinstance(value, str):
@@ -592,6 +659,16 @@ def _validate_fact_record(rec, app_id: str) -> tuple[str | None, dict | None]:
                 return (
                     "payload.relations entries must be objects with a "
                     "non-empty 'target' string",
+                    None,
+                )
+            # tada#7 (§4a): target_type is optional; absent = "item"
+            # (byte-identical legacy). Anything else is a caller bug —
+            # loud rejected, never a guessed edge grammar.
+            target_type = rel.get("target_type")
+            if target_type is not None and target_type not in _RELATION_TARGET_TYPES:
+                return (
+                    "payload.relations target_type must be 'item' or "
+                    f"'entity', got {target_type!r}",
                     None,
                 )
 
@@ -649,28 +726,52 @@ def _resolve_fact_relation_target(soil, app_id: str, target: str, overlay: dict)
     return mapped, None
 
 
-def _resolve_fact_relations(soil, app_id: str, payload: dict, overlay: dict):
-    """Fact-lane relation resolution. Returns (resolved_relations, None)
-    or (None, (status, reason))."""
+def _resolve_fact_relations(
+    soil, core, app_id: str, payload: dict, overlay: dict, entity_overlay: dict
+):
+    """Fact-lane relation resolution (tada#7 §4a: per-entry dispatch on
+    target_type). Returns (resolved_relations, None) or
+    (None, (status, reason)). Item-typed entries (the default, absent
+    target_type included) resolve exactly as before — byte-identical
+    legacy path. Entity-typed entries resolve through the ENTITY
+    resolver: ``core_``-prefixed targets are legal only here, and the
+    stored form strips the prefix (the W1 item→entity grammar — plain
+    entity uuid target). Entity resolution reads PERSISTED state plus
+    ``entity_overlay``, which is empty for the whole fact pass (entity
+    mints land in the later pass) — an in-batch entity target is a
+    deferred, never a false hit."""
     relations = payload.get("relations")
     if not relations:
         return None, None
     resolved: list[dict] = []
     for rel in relations:
         target = rel["target"]
-        soil_uuid, failure = _resolve_fact_relation_target(
-            soil, app_id, target, overlay
-        )
-        if soil_uuid is None:
-            # Unresolvable target: an unknown global uuid is a rejected,
-            # a not-yet-drained internal uuid is a deferred (spec §7.3,
-            # mirrored verbatim from the entity lane).
-            status, reason = failure
-            return None, (status, reason)
-        if soil_uuid != target:
-            resolved.append({**rel, "target": soil_uuid})
+        if rel.get("target_type") == "entity":
+            resolved_uuid, failure = _resolve_relation_target(
+                core, app_id, target, entity_overlay
+            )
+            if resolved_uuid is not None:
+                # Strip to the plain entity uuid — the stored item→entity
+                # grammar (reconcile.handle_stmt_explain's _contained_by).
+                resolved.append(
+                    {**rel, "target": uid.strip_prefix(resolved_uuid)}
+                )
+                continue
         else:
-            resolved.append(rel)
+            soil_uuid, failure = _resolve_fact_relation_target(
+                soil, app_id, target, overlay
+            )
+            if soil_uuid is not None:
+                if soil_uuid != target:
+                    resolved.append({**rel, "target": soil_uuid})
+                else:
+                    resolved.append(rel)
+                continue
+        # Unresolvable target: an unknown global uuid is a rejected,
+        # a not-yet-drained internal uuid is a deferred (spec §7.3,
+        # mirrored verbatim from the entity lane).
+        status, reason = failure
+        return None, (status, reason)
     return resolved, None
 
 
@@ -700,20 +801,30 @@ def _resolve_default_scope(core_conn, cache: dict) -> str | None:
 
 def _process_fact_record(
     soil,
-    core_conn,
+    core,
     app_id: str,
     rec,
     device_label: str | None,
     overlay: dict,
+    entity_overlay: dict,
     scope_cache: dict,
     lane: str = "app_key",
     actor: str | None = None,
 ) -> dict:
     """One fact record inside the soil write txn. Resolution order per
     design decision 4: (a) own-lane ref replay → duplicate via="ref";
-    (b) cross-lane adopt → duplicate via="adopt"; (c) mint → mapped
-    via="mint". Ambiguity from either lookup is a rejected — never a
+    (b) cross-lane adopt → duplicate via="adopt", SKIPPED for records
+    carrying ``supersedes`` or an entity-typed relation (P5, tada#7 —
+    the snapshot key would match their own earlier version); (c) mint →
+    mapped via="mint", with ``payload.supersedes`` resolved and
+    ``mark_superseded`` applied in the same txn (contract §4b/§5).
+    Ambiguity from either lookup is a rejected — never a
     mint-on-ambiguity (design decision 5).
+
+    ``core`` is the Core HANDLE (not just ``core._conn``) since tada#7:
+    entity-typed relation targets resolve through the entity resolver,
+    which needs existence checks + persisted ref lookups. Core is only
+    ever READ here — every write stays in the soil txn.
     """
     reason, parsed = _validate_fact_record(rec, app_id)
     if reason is not None:
@@ -748,36 +859,49 @@ def _process_fact_record(
     # payload's day when it carries one (recurring tasks yield one Event
     # per (source_id, day); decision 5). A record without its source key
     # cannot adopt (nothing to match); ambiguity → rejected, never mint.
-    if rtype == "Event":
-        adopt_id = payload["data"].get("source_id")
-    else:
-        adopt_id = metadata.get("task_source_id")
-    if isinstance(adopt_id, str) and adopt_id:
-        day = metadata.get("day")
-        try:
-            adopted = soil.find_fact_by_source(
-                app_id,
-                adopt_id,
-                day=day if isinstance(day, str) else None,
-                item_type=rtype,
-            )
-        except ValueError as exc:
-            return _result(
-                internal_uuid,
-                "rejected",
-                reason=f"ambiguous source ref: {exc}",
-            )
-        if adopted is not None:
-            adopted_uuid = adopted["uuid"]
-            # Recorded so same-batch relation targets (a Note's Event)
-            # resolve even when this record was an adopt, not a mint.
-            overlay[internal_uuid] = adopted_uuid
-            return _result(
-                internal_uuid,
-                "duplicate",
-                global_uuid=adopted_uuid,
-                via="adopt",
-            )
+    #
+    # P5 bypass (tada#7): a record that carries supersedes or an
+    # entity-typed relation is a drain-lane VERSION of its task's note
+    # (an edit, or the live phase's entity-parented head) — its
+    # task_source_id matches its own earlier version / the import-era
+    # done snapshot, so the snapshot lookup would adopt THAT and drop
+    # the newer text as a false duplicate. The own-lane ref replay (a)
+    # still ran first, unchanged.
+    adopt_bypass = payload.get("supersedes") is not None or any(
+        isinstance(rel, dict) and rel.get("target_type") == "entity"
+        for rel in (payload.get("relations") or [])
+    )
+    if not adopt_bypass:
+        if rtype == "Event":
+            adopt_id = payload["data"].get("source_id")
+        else:
+            adopt_id = metadata.get("task_source_id")
+        if isinstance(adopt_id, str) and adopt_id:
+            day = metadata.get("day")
+            try:
+                adopted = soil.find_fact_by_source(
+                    app_id,
+                    adopt_id,
+                    day=day if isinstance(day, str) else None,
+                    item_type=rtype,
+                )
+            except ValueError as exc:
+                return _result(
+                    internal_uuid,
+                    "rejected",
+                    reason=f"ambiguous source ref: {exc}",
+                )
+            if adopted is not None:
+                adopted_uuid = adopted["uuid"]
+                # Recorded so same-batch relation targets (a Note's Event)
+                # resolve even when this record was an adopt, not a mint.
+                overlay[internal_uuid] = adopted_uuid
+                return _result(
+                    internal_uuid,
+                    "duplicate",
+                    global_uuid=adopted_uuid,
+                    via="adopt",
+                )
 
     # (c) Mint via the importer persistence path: payload.data untouched;
     # the server overlays refs.<app_id> + the drain provenance block into
@@ -785,10 +909,36 @@ def _process_fact_record(
     # realized_at (handle_add semantics); scope outcome mirrors the
     # importer lane's (explicit payload scopes win — SG-7 — otherwise the
     # fail-closed triage default).
-    resolved, failure = _resolve_fact_relations(soil, app_id, payload, overlay)
+    resolved, failure = _resolve_fact_relations(
+        soil, core, app_id, payload, overlay, entity_overlay
+    )
     if failure is not None:
         status, reason = failure
         return _result(internal_uuid, status, reason=reason)
+
+    # (d) supersedes (tada#7 §4b/§5): resolve the previous head with the
+    # fact resolver (soil_ global / internal via overlay + persisted
+    # refs). Its verdicts are the contract's: unmapped internal →
+    # deferred, unknown soil_ global → rejected. An old note that is
+    # ITSELF already superseded is a rejected — a new version may only
+    # fork from the live head (mirrors coherence.amend_fact's strict
+    # guard; a defer here would retry forever, so it is terminal).
+    supersedes_ref = payload.get("supersedes")
+    old_note_uuid = None
+    if supersedes_ref is not None:
+        old_note_uuid, failure = _resolve_fact_relation_target(
+            soil, app_id, supersedes_ref, overlay
+        )
+        if old_note_uuid is None:
+            status, reason = failure
+            return _result(internal_uuid, status, reason=reason)
+        old_fact = soil.get_fact(uid.strip_prefix(old_note_uuid))
+        if old_fact is not None and old_fact.superseded_by is not None:
+            return _result(
+                internal_uuid,
+                "rejected",
+                reason="superseded note is not the live head",
+            )
 
     now = isodatetime.now()
     mint_metadata = dict(metadata)
@@ -800,7 +950,7 @@ def _process_fact_record(
     if drain_block:
         mint_metadata["drain"] = drain_block
     if not isinstance(mint_metadata.get("scopes"), list):
-        triage = _resolve_default_scope(core_conn, scope_cache)
+        triage = _resolve_default_scope(core._conn, scope_cache)
         if triage:
             mint_metadata["scopes"] = [triage]
 
@@ -821,11 +971,26 @@ def _process_fact_record(
     fact_uuid = soil.create_fact(fact)
     overlay[internal_uuid] = fact_uuid
 
+    if old_note_uuid is not None:
+        # Same txn as the mint, after create_fact (contract §4b). No
+        # supersedes relation row — the W1 stmt-explain idiom
+        # (reconcile.handle_stmt_explain): supersession columns only.
+        # mark_superseded normalizes prefixes itself
+        # (database.mark_superseded); the row exists (resolved above), so
+        # the bool return is not consulted.
+        soil.mark_superseded(
+            uid.strip_prefix(old_note_uuid), fact_uuid, now
+        )
+
     if resolved:
         # Relation rows built exactly like the importer runtime
         # (provider.create_relations → SystemRelation with a
         # days-since-epoch created_at — tada's _RELATION_EPOCH is
         # datetime(2020, 1, 1, UTC), which is system.soil.current_day()).
+        # tada#7: entity-typed entries store the W1 item→entity grammar
+        # (target already stripped to the plain uuid by the resolver);
+        # item-typed entries store the importer item→item grammar —
+        # absent target_type stays "item", byte-identical.
         from system.soil import current_day
         from system.soil.relation import SystemRelation
 
@@ -837,7 +1002,7 @@ def _process_fact_record(
                     source=fact_uuid,
                     source_type="item",
                     target=rel["target"],
-                    target_type="item",
+                    target_type=rel.get("target_type", "item"),
                     created_at=current_day(),
                     evidence=None,
                     metadata=None,
@@ -847,6 +1012,165 @@ def _process_fact_record(
     return _result(
         internal_uuid, "mapped", global_uuid=fact_uuid, via="mint"
     )
+
+
+def _validate_relation_record(rec, app_id: str) -> tuple[str | None, dict | None]:
+    """Structural + field validation for one Relation record (tada#7
+    contract §4c). Exactly one op (``retarget``) and a closed payload of
+    four non-empty string fields — anything else is a caller bug, loud
+    per-record rejected. Same (reason, parsed) contract as
+    _validate_fact_record.
+    """
+    if not isinstance(rec, dict):
+        return "record must be an object", None
+
+    internal_uuid = rec.get("internal_uuid")
+    if _bad_internal_uuid(internal_uuid):
+        return "invalid internal_uuid (non-empty string, <=128 chars, no control chars)", None
+
+    rtype = rec.get("type")
+    if rtype != RELATION_RECORD_TYPE:  # pragma: no cover - routed
+        return (
+            f"type must be {RELATION_RECORD_TYPE!r} for relation "
+            f"records, got {rtype!r}",
+            None,
+        )
+
+    op = rec.get("op")
+    if op != _RETARGET_OP:
+        return (
+            f"relation records support only op {_RETARGET_OP!r} "
+            "(edge moves; edges are not facts or entities to mint), "
+            f"got {op!r}",
+            None,
+        )
+
+    payload = rec.get("payload")
+    if not isinstance(payload, dict):
+        return "payload must be an object", None
+
+    unknown = sorted(set(payload) - _RELATION_PAYLOAD_FIELDS)
+    if unknown:
+        return (
+            "unknown payload field(s): {} (allowed: {})".format(
+                ", ".join(unknown), ", ".join(sorted(_RELATION_PAYLOAD_FIELDS))
+            ),
+            None,
+        )
+    for key in sorted(_RELATION_PAYLOAD_FIELDS):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value:
+            return f"payload.{key} must be a non-empty string", None
+
+    return None, {"internal_uuid": internal_uuid, "payload": payload}
+
+
+def _process_relation_record(
+    soil,
+    core,
+    app_id: str,
+    rec,
+    overlay: dict,
+    entity_overlay: dict,
+) -> dict:
+    """One Relation record (op ``retarget``, tada#7 contract §4c/§5, P6)
+    inside the soil write txn: move the (kind, source, from_target) edge
+    to (kind, source, to_target) — delete if present (raw SQL, the
+    unexplain precedent; ``sysrel_change_delete`` logs it), insert via
+    the idempotent ``create_relation`` unless present.
+
+    Ref grammar (P3): ``source`` and ``to_target`` are FACT refs (the
+    fact resolver); ``from_target`` is an ENTITY ref — the live-phase
+    edge it removes points at the Task entity, whose stored form is the
+    plain uuid (the W1 item→entity grammar). Verdicts: unresolvable
+    source / to_target defer or reject per the fact resolver; an
+    unresolvable from_target is a REJECTED (the note cannot have been
+    parented to a target that never drained — a defer would retry
+    forever). Idempotency is EXISTENCE-based (P6: no ref is stored on
+    the edge): a replay finds the to-edge already present and reports
+    duplicate without writing. The result carries
+    ``global_uuid = <note soil uuid>`` either way (the client's settle
+    path expects one on fact-lane records).
+    """
+    reason, parsed = _validate_relation_record(rec, app_id)
+    if reason is not None:
+        return _result(
+            rec.get("internal_uuid") if isinstance(rec, dict) else None,
+            "rejected",
+            reason=reason,
+        )
+
+    internal_uuid = parsed["internal_uuid"]
+    payload = parsed["payload"]
+    kind = payload["relation_type"]
+
+    # Resolve all three refs BEFORE any write (deferred = no partial
+    # application). source/to_target ride the fact overlay (a same-batch
+    # Event mint precedes the retarget in the conversion order); the
+    # entity overlay is empty for the whole fact pass, so from_target
+    # resolves through PERSISTED state only — the live row first, the
+    # superseded-row fallback second (a retarget replayed after the
+    # same-batch retire still resolves).
+    source, failure = _resolve_fact_relation_target(
+        soil, app_id, payload["source"], overlay
+    )
+    if source is None:
+        status, reason = failure
+        return _result(internal_uuid, status, reason=reason)
+    to_uuid, failure = _resolve_fact_relation_target(
+        soil, app_id, payload["to_target"], overlay
+    )
+    if to_uuid is None:
+        status, reason = failure
+        return _result(internal_uuid, status, reason=reason)
+    from_uuid, failure = _resolve_relation_target(
+        core, app_id, payload["from_target"], entity_overlay
+    )
+    if from_uuid is None:
+        _status, reason = failure
+        return _result(internal_uuid, "rejected", reason=reason)
+
+    # Existence probe for the verdict (P6): mapped when this call
+    # inserts, duplicate when the to-edge already existed (replay).
+    existing_to = soil._get_connection().execute(
+        "SELECT uuid FROM system_relation "
+        "WHERE kind = ? AND source = ? AND target = ?",
+        (kind, source, to_uuid),
+    ).fetchone()
+
+    # Delete the from-edge if present — the stored item→entity form is
+    # (prefixed fact source, PLAIN entity target), so strip the
+    # resolver's core_ prefix. Zero rowcount is fine (P6: delete is
+    # best-effort; the verdict rides the insert).
+    soil._get_connection().execute(
+        "DELETE FROM system_relation WHERE kind = ? AND source = ? "
+        "AND target = ?",
+        (kind, source, uid.strip_prefix(from_uuid)),
+    )
+
+    if existing_to is not None:
+        return _result(internal_uuid, "duplicate", global_uuid=source)
+
+    from system.soil import current_day
+    from system.soil.relation import SystemRelation
+
+    # The to-edge is the done-phase grammar: note fact → Event FACT,
+    # item→item (soil_-prefixed endpoints — create_fact/find_fact_by_ref
+    # return the prefixed form).
+    soil.create_relation(
+        SystemRelation(
+            uuid=generate_soil_uuid(),
+            kind=kind,
+            source=source,
+            source_type="item",
+            target=to_uuid,
+            target_type="item",
+            created_at=current_day(),
+            evidence=None,
+            metadata=None,
+        )
+    )
+    return _result(internal_uuid, "mapped", global_uuid=source)
 
 
 def _authorize_app(core, app_id: str) -> None:
@@ -1223,17 +1547,21 @@ def handle_drain(body) -> dict:
         lane, actor = _authorize_drain_caller(core, body.app_id)
 
         # Per-record discriminator (design decision 1): the record's type
-        # routes it — DRAINABLE_FACT_TYPES to the soil lane (processed in
-        # its own pass FIRST, below; facts live in the soil DB and Core
-        # owns the entity connection only — design decision 8), everything
-        # else to the entity lane unchanged. Results stay in request
-        # order — PROCESSING order is facts-first regardless of wire
-        # order, per the schemas' conversion contract (task.yaml/
-        # event.yaml: the Event fact lands before the Task retire).
+        # routes it — DRAINABLE_FACT_TYPES plus tada#7's Relation
+        # retarget records to the soil lane (processed in its own pass
+        # FIRST, below; facts live in the soil DB and Core owns the
+        # entity connection only — design decision 8), everything else to
+        # the entity lane unchanged. Results stay in request order —
+        # PROCESSING order is facts-first regardless of wire order, per
+        # the schemas' conversion contract (task.yaml/event.yaml: the
+        # Event fact lands before the Task retire).
         entity_indices: list[int] = []
         fact_indices: list[int] = []
         for idx, rec in enumerate(body.records):
-            if isinstance(rec, dict) and rec.get("type") in DRAINABLE_FACT_TYPES:
+            if isinstance(rec, dict) and (
+                rec.get("type") in DRAINABLE_FACT_TYPES
+                or rec.get("type") == RELATION_RECORD_TYPE
+            ):
                 fact_indices.append(idx)
             else:
                 entity_indices.append(idx)
@@ -1254,26 +1582,47 @@ def handle_drain(body) -> dict:
         # direction: the fact already in soil, the retire replaying as an
         # idempotent noop; the reverse would mint retired-Tasks-with-no-
         # Event, the unrecoverable direction): soil DB, own write txn
-        # (design decision 8 — a fact record touches only the soil DB, so
-        # per-record atomicity is preserved; the entity loop below opens
-        # Core's write_txn only after this txn has closed).
+        # (design decision 8, amended tada#7 — a fact-lane record still
+        # WRITES only the soil DB, so per-record atomicity is preserved;
+        # entity-typed relation targets and retarget from_targets READ
+        # Core through the entity resolver's persisted lookups, and the
+        # entity loop below opens Core's write_txn only after this txn
+        # has closed). One overlay PER NAMESPACE: fact_overlay for soil
+        # uuids, entity_overlay read-only here (empty for the whole pass
+        # — entity mints land in the later pass, so entity-typed targets
+        # never resolve in-batch).
         if fact_indices:
             with get_soil() as soil:
                 with soil.write_txn():
                     scope_cache: dict = {}
                     fact_overlay: dict[str, str] = {}
                     for idx in fact_indices:
-                        results[idx] = _process_fact_record(
-                            soil,
-                            core._conn,
-                            body.app_id,
-                            body.records[idx],
-                            device_label,
-                            fact_overlay,
-                            scope_cache,
-                            lane=lane,
-                            actor=actor,
-                        )
+                        rec = body.records[idx]
+                        if (
+                            isinstance(rec, dict)
+                            and rec.get("type") == RELATION_RECORD_TYPE
+                        ):
+                            results[idx] = _process_relation_record(
+                                soil,
+                                core,
+                                body.app_id,
+                                rec,
+                                fact_overlay,
+                                entity_overlay,
+                            )
+                        else:
+                            results[idx] = _process_fact_record(
+                                soil,
+                                core,
+                                body.app_id,
+                                rec,
+                                device_label,
+                                fact_overlay,
+                                entity_overlay,
+                                scope_cache,
+                                lane=lane,
+                                actor=actor,
+                            )
 
         # Entity lane second (facts-first, above, per the conversion
         # contract).
