@@ -1653,6 +1653,27 @@ class TestDrainFactSupersedes:
         assert "unknown global" in result["reason"]
         assert _soil_count("Note") == 0
 
+    def test_supersedes_cross_type_rejected(self, client, app_key):
+        """A version forks from its own kind only: a resolved supersedes
+        ref that is an Event (not a Note) is a rejected, nothing is
+        minted, and the Event is left untouched."""
+        event = _drain(
+            client, app_key, _batch([_event("u5::2026-12-29", "u5")])
+        ).get_json()["results"][0]
+        assert event["status"] == "mapped"
+        payload = _note_payload("v2")
+        payload["supersedes"] = event["global_uuid"]
+        result = _drain(
+            client,
+            app_key,
+            _batch([_fact("u5::note::v2", "Note", payload)]),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "must reference a Note" in result["reason"]
+        assert _soil_count("Note") == 0
+        with _soil() as soil:
+            assert soil.get_fact(event["global_uuid"]).superseded_by is None
+
     def test_entity_parented_note_bypasses_snapshot_adopt(
         self, client, app_key
     ):

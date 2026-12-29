@@ -98,10 +98,10 @@ itself already superseded is a rejected ("superseded note is not the live
 head", mirroring ``coherence.amend_fact``'s strict guard); the
 internal-uuid spelling reaches that verdict through a superseded-aware
 ref fallback (the live-only lookups miss a retired head by construction);
-otherwise
-``soil.mark_superseded(old, new, now)`` runs in the SAME soil txn right
-after ``create_fact`` — no ``supersedes`` relation row (the W1
-stmt-explain idiom). Records carrying ``supersedes`` or any
+otherwise ``soil.mark_superseded(old, new, now)`` runs in the SAME soil
+txn right after ``create_fact`` — no ``supersedes`` relation row (the W1
+stmt-explain idiom). ``supersedes`` must name a fact of the record's own
+type. Records carrying ``supersedes`` or any
 entity-typed relation SKIP the snapshot adopt lookup (P5: their
 ``task_source_id`` matches their own earlier version / the import-era
 done snapshot and would return a false ``duplicate via=adopt``).
@@ -962,6 +962,17 @@ def _process_fact_record(
                     )
             return _result(internal_uuid, status, reason=reason)
         old_fact = soil.get_fact(uid.strip_prefix(old_note_uuid))
+        if old_fact is not None and old_fact._type != rtype:
+            # A version forks from its own kind only — a Note supersedes a
+            # Note; a resolved ref of another fact type is a caller bug.
+            return _result(
+                internal_uuid,
+                "rejected",
+                reason=(
+                    f"supersedes must reference a {rtype} fact, got "
+                    f"{old_fact._type}"
+                ),
+            )
         if old_fact is not None and old_fact.superseded_by is not None:
             return _result(
                 internal_uuid,
