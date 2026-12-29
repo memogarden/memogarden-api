@@ -95,7 +95,10 @@ Note edits and edge maintenance (tada#7, contract §4-§5): a Note record
 may carry ``payload.supersedes`` — the previous head's ref, resolved with
 the fact resolver (``soil_`` global / internal uuid). An old note that is
 itself already superseded is a rejected ("superseded note is not the live
-head", mirroring ``coherence.amend_fact``'s strict guard); otherwise
+head", mirroring ``coherence.amend_fact``'s strict guard); the
+internal-uuid spelling reaches that verdict through a superseded-aware
+ref fallback (the live-only lookups miss a retired head by construction);
+otherwise
 ``soil.mark_superseded(old, new, now)`` runs in the SAME soil txn right
 after ``create_fact`` — no ``supersedes`` relation row (the W1
 stmt-explain idiom). Records carrying ``supersedes`` or any
@@ -931,6 +934,32 @@ def _process_fact_record(
         )
         if old_note_uuid is None:
             status, reason = failure
+            # The live-only lookups miss a SUPERSEDED old head by
+            # construction (the superseded_by IS NULL filter is on every
+            # fact lookup — contract §1), and a soil_-prefixed ref is
+            # the one spelling that gets through (get_fact reads the
+            # row directly). So on a deferred INTERNAL ref, fall back to
+            # the superseded-aware ref lookup: found there means the
+            # old head exists but is retired → the §5 rejection; still
+            # missing means it never drained → the defer stands (the
+            # client retries until the head arrives).
+            if status == "deferred" and not uid.has_soil_prefix(supersedes_ref):
+                try:
+                    retired = soil.find_fact_by_ref(
+                        app_id, supersedes_ref, include_superseded=True
+                    )
+                except ValueError as exc:
+                    return _result(
+                        internal_uuid,
+                        "rejected",
+                        reason=f"ambiguous supersedes ref: {exc}",
+                    )
+                if retired is not None:
+                    return _result(
+                        internal_uuid,
+                        "rejected",
+                        reason="superseded note is not the live head",
+                    )
             return _result(internal_uuid, status, reason=reason)
         old_fact = soil.get_fact(uid.strip_prefix(old_note_uuid))
         if old_fact is not None and old_fact.superseded_by is not None:

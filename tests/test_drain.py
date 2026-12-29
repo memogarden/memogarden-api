@@ -13,6 +13,12 @@ cross-lane ADOPT of importer-lane facts via find_fact_by_source
 (data.source_id / metadata.task_source_id + metadata.day), with
 fact-relation deferral mirroring the entity lane and an additive via
 field on fact results.
+
+tada#7 (notes-carrier contract §4-§5): fact relation ops — relation
+entries gain an optional target_type (entity-typed entries store the W1
+item→entity grammar), note edits supersede via payload.supersedes (P5
+adopt bypass), and type=Relation records retarget one edge with
+existence-based idempotency.
 """
 
 import json
@@ -1414,6 +1420,561 @@ class TestDrainFactRelations:
             ).get_json()["results"][0]
             assert result["status"] == "deferred"
         assert _soil_count("Note") == 0
+
+
+# ============================================================================
+# 9b. Fact relation ops (tada#7, contract §4-§5): entity-typed relation
+#     targets (the W1 item→entity grammar), supersedes-based note edits
+#     (P5 adopt bypass), and Relation retarget records.
+# ============================================================================
+
+
+def _note_payload(
+    description, task_source_id="X", day=_DAY, relations=None, **meta_extra
+):
+    """The live-note wire shape (contract §4a): data.description only;
+    client-owned metadata passes through untouched (note_version
+    included)."""
+    metadata = {"source": APP, "day": day, "task_source_id": task_source_id}
+    metadata.update(meta_extra)
+    payload = {
+        "data": {"description": description},
+        "metadata": metadata,
+    }
+    if relations is not None:
+        payload["relations"] = relations
+    return payload
+
+
+def _retarget(internal_uuid, source, from_target, to_target):
+    """The Relation retarget wire shape (contract §4c)."""
+    return {
+        "internal_uuid": internal_uuid,
+        "type": "Relation",
+        "op": "retarget",
+        "payload": {
+            "relation_type": "contained_by",
+            "source": source,
+            "from_target": from_target,
+            "to_target": to_target,
+        },
+    }
+
+
+def _sysrel_change_rows():
+    """The system_relation rows of the soil change_log in seq order —
+    the retarget leaves exactly one delete + one insert row."""
+    with _soil() as soil:
+        rows = soil._get_connection().execute(
+            "SELECT uuid, kind FROM change_log "
+            "WHERE tbl = 'system_relation' ORDER BY seq"
+        ).fetchall()
+    return [(row["uuid"], row["kind"]) for row in rows]
+
+
+class TestDrainFactEntityRelations:
+    def test_entity_parented_note_mints_w1_grammar(
+        self, client, app_key, auth_headers
+    ):
+        """Contract §4a/§3-P3 (live phase): an entity-typed contained_by
+        stores the W1 grammar — source soil_<fact>, source_type 'item',
+        PLAIN entity target — and the /mg fact read echoes the edge with
+        a core_-prefixed target."""
+        created = _status_map(
+            _drain(client, app_key, _batch([_create("task-live", type="Task")]))
+        )
+        assert created["task-live"]["status"] == "mapped"
+        task_global = created["task-live"]["global_uuid"]
+        task_plain = task_global.split("core_", 1)[-1]
+
+        payload = _note_payload(
+            "live note",
+            relations=[
+                {
+                    "relation_type": "contained_by",
+                    "target": "task-live",
+                    "target_type": "entity",
+                }
+            ],
+        )
+        result = _drain(
+            client, app_key, _batch([_fact("task-live::note", "Note", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "mapped"
+        note_global = result["global_uuid"]
+
+        row = _soil_relation("contained_by", note_global, task_plain)
+        assert row is not None
+        assert row["source_type"] == "item"
+        assert row["target_type"] == "entity"
+        assert row["target"] == task_plain  # plain — no core_ prefix
+
+        response = client.post(
+            "/mg",
+            json={"op": "query", "target_type": "fact", "type": "Note"},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        notes = response.get_json()["result"]["results"]
+        assert len(notes) == 1
+        assert notes[0]["relations"] == [
+            {"relation_type": "contained_by", "target": task_global}
+        ]
+
+    def test_mixed_entries_item_core_target_still_rejects(
+        self, client, app_key
+    ):
+        """A core_ target is legal ONLY on an entity-typed entry: the
+        item-typed entry beside it still rejects the whole record (the
+        fact resolver's byte-identical guard, per-entry dispatch)."""
+        created = _status_map(
+            _drain(client, app_key, _batch([_create("task-mix", type="Task")]))
+        )
+        assert created["task-mix"]["status"] == "mapped"
+
+        payload = _note_payload(
+            "mixed",
+            relations=[
+                {
+                    "relation_type": "contained_by",
+                    "target": "task-mix",
+                    "target_type": "entity",
+                },
+                {
+                    "relation_type": "contained_by",
+                    "target": "core_00000000-0000-4000-8000-000000000000",
+                },
+            ],
+        )
+        result = _drain(
+            client, app_key, _batch([_fact("mix-note", "Note", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "core entities" in result["reason"]
+        assert _soil_count("Note") == 0
+
+
+class TestDrainFactSupersedes:
+    """tada#7 §4b/§5: note edits = supersede + mint. The versioned
+    internal uuid is the idempotency key (P1); chain semantics ride
+    supersedes; metadata.note_version is client-owned pass-through."""
+
+    def test_edit_supersedes_old_and_mints_new(self, client, app_key):
+        first = _status_map(
+            _drain(
+                client, app_key, _batch([_fact("u1::note", "Note", _note_payload("v1"))])
+            )
+        )
+        assert first["u1::note"]["status"] == "mapped"
+        v1_global = first["u1::note"]["global_uuid"]
+
+        payload = _note_payload("v2", note_version=2)
+        payload["supersedes"] = "u1::note"
+        second = _drain(
+            client,
+            app_key,
+            _batch([_fact("u1::note::v2", "Note", payload)], batch_id="b2"),
+        ).get_json()["results"][0]
+        # mapped via mint — NOT duplicate via=adopt: P5 bypasses the
+        # snapshot lookup even though task_source_id matches v1's own
+        # metadata (the false-adopt that would drop the newer text).
+        assert second["status"] == "mapped"
+        assert second["via"] == "mint"
+
+        v1 = _soil_fact(v1_global)
+        assert v1.superseded_by == second["global_uuid"]
+        # no supersedes relation row (the W1 stmt-explain idiom)
+        with _soil() as soil:
+            rel_count = soil._get_connection().execute(
+                "SELECT COUNT(*) FROM system_relation"
+            ).fetchone()[0]
+        assert rel_count == 0
+
+    def test_superseded_old_head_rejected(self, client, app_key):
+        """A new version may only fork from the live head (amend_fact's
+        strict guard): an edit naming an already-superseded old head is
+        a rejected, not a silent retarget."""
+        _status_map(
+            _drain(
+                client, app_key, _batch([_fact("u2::note", "Note", _note_payload("v1"))])
+            )
+        )
+        payload2 = _note_payload("v2")
+        payload2["supersedes"] = "u2::note"
+        second = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch([_fact("u2::note::v2", "Note", payload2)], batch_id="b2"),
+            )
+        )
+        assert second["u2::note::v2"]["status"] == "mapped"
+
+        payload3 = _note_payload("v3-off-stale-head")
+        payload3["supersedes"] = "u2::note"
+        third = _drain(
+            client,
+            app_key,
+            _batch([_fact("u2::note::v3", "Note", payload3)], batch_id="b3"),
+        ).get_json()["results"][0]
+        assert third["status"] == "rejected"
+        assert "superseded note is not the live head" in third["reason"]
+        assert _soil_count("Note") == 2
+
+    def test_unmapped_internal_supersedes_defers(self, client, app_key):
+        first = _status_map(
+            _drain(
+                client, app_key, _batch([_fact("u3::note", "Note", _note_payload("v1"))])
+            )
+        )
+        v1_global = first["u3::note"]["global_uuid"]
+        payload = _note_payload("v2")
+        payload["supersedes"] = "u-ghost::note"
+        result = _drain(
+            client,
+            app_key,
+            _batch([_fact("u3::note::v2", "Note", payload)], batch_id="b2"),
+        ).get_json()["results"][0]
+        assert result["status"] == "deferred"
+        assert "not yet drained" in result["reason"]
+        # deferred = nothing applied; the old head stays live
+        assert _soil_count("Note") == 1
+        assert _soil_fact(v1_global).superseded_by is None
+
+    def test_unknown_soil_global_supersedes_rejected(self, client, app_key):
+        payload = _note_payload("v2")
+        payload["supersedes"] = "soil_00000000-0000-4000-8000-000000000000"
+        result = _drain(
+            client,
+            app_key,
+            _batch([_fact("u4::note::v2", "Note", payload)]),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown global" in result["reason"]
+        assert _soil_count("Note") == 0
+
+    def test_entity_parented_note_bypasses_snapshot_adopt(
+        self, client, app_key
+    ):
+        """P5: an entity-parented note with the same task_source_id
+        MINTS, while the legacy snapshot note (no relations) still
+        adopts the import-era fact. Order matters: the adopt runs
+        FIRST — a minted live note sharing the snapshot key would make
+        the adopt lookup ambiguous."""
+        seeded = _seed_importer_fact(
+            "Note",
+            {"description": "done snapshot"},
+            {"day": _DAY, "task_source_id": "X"},
+        )
+        created = _status_map(
+            _drain(client, app_key, _batch([_create("task-adopt", type="Task")]))
+        )
+        assert created["task-adopt"]["status"] == "mapped"
+
+        records = [
+            _fact(
+                "X::2026-12-13::note",
+                "Note",
+                _note_payload("done snapshot"),
+            ),
+            _fact(
+                "task-adopt::note",
+                "Note",
+                _note_payload(
+                    "live note",
+                    relations=[
+                        {
+                            "relation_type": "contained_by",
+                            "target": "task-adopt",
+                            "target_type": "entity",
+                        }
+                    ],
+                ),
+            ),
+        ]
+        results = _status_map(_drain(client, app_key, _batch(records)))
+        assert results["X::2026-12-13::note"]["status"] == "duplicate"
+        assert results["X::2026-12-13::note"]["via"] == "adopt"
+        assert results["X::2026-12-13::note"]["global_uuid"] == seeded
+        assert results["task-adopt::note"]["status"] == "mapped"
+        assert results["task-adopt::note"]["via"] == "mint"
+        assert _soil_count("Note") == 2
+
+
+class TestDrainRelationRetarget:
+    """tada#7 §4c/§5 + P6: Relation records move one edge in one soil
+    txn — raw-SQL delete (the unexplain precedent), idempotent
+    create_relation insert, EXISTENCE-based idempotency."""
+
+    def _seed_live_note(self, client, app_key, task_internal):
+        """A drained Task + an entity-parented note on it (the live
+        phase). Returns (task_global, note_global, old_edge_row)."""
+        created = _status_map(
+            _drain(
+                client, app_key, _batch([_create(task_internal, type="Task")])
+            )
+        )
+        assert created[task_internal]["status"] == "mapped"
+        task_global = created[task_internal]["global_uuid"]
+        payload = _note_payload(
+            "live note",
+            relations=[
+                {
+                    "relation_type": "contained_by",
+                    "target": task_internal,
+                    "target_type": "entity",
+                }
+            ],
+        )
+        note = _drain(
+            client,
+            app_key,
+            _batch(
+                [_fact(f"{task_internal}::note", "Note", payload)],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert note["status"] == "mapped"
+        note_global = note["global_uuid"]
+        old_edge = _soil_relation(
+            "contained_by", note_global, task_global.split("core_", 1)[-1]
+        )
+        assert old_edge is not None
+        return task_global, note_global, old_edge
+
+    def test_retarget_moves_edge_to_event_fact(self, client, app_key):
+        """The done conversion's middle leg: the note's parenting edge
+        moves off the Task entity onto the Event FACT (item→item) in
+        one soil txn; change_log gains exactly the delete + insert
+        rows (sysrel_change_delete / sysrel_change_insert)."""
+        task_global, note_global, old_edge = self._seed_live_note(
+            client, app_key, "task-rt"
+        )
+        task_plain = task_global.split("core_", 1)[-1]
+
+        records = [
+            _event("X::2026-12-13", "X"),
+            _retarget(
+                "task-rt::2026-12-13::note::retarget",
+                source="task-rt::note",
+                from_target="task-rt",
+                to_target="X::2026-12-13",
+            ),
+        ]
+        results = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b3"))
+        )
+        assert results["X::2026-12-13"]["status"] == "mapped"
+        event_global = results["X::2026-12-13"]["global_uuid"]
+        retarget = results["task-rt::2026-12-13::note::retarget"]
+        assert retarget["status"] == "mapped"
+        assert retarget["global_uuid"] == note_global
+
+        # old edge gone; the new edge is the done-phase item→item grammar
+        assert _soil_relation("contained_by", note_global, task_plain) is None
+        new_edge = _soil_relation("contained_by", note_global, event_global)
+        assert new_edge is not None
+        assert new_edge["target_type"] == "item"
+
+        assert _sysrel_change_rows() == [
+            (old_edge["uuid"], "insert"),
+            (old_edge["uuid"], "delete"),
+            (new_edge["uuid"], "insert"),
+        ]
+
+    def test_retarget_replay_is_duplicate_without_writes(
+        self, client, app_key
+    ):
+        task_global, note_global, _old_edge = self._seed_live_note(
+            client, app_key, "task-rp"
+        )
+        records = [
+            _event("X::2026-12-13", "X"),
+            _retarget(
+                "task-rp::2026-12-13::note::retarget",
+                source="task-rp::note",
+                from_target="task-rp",
+                to_target="X::2026-12-13",
+            ),
+        ]
+        first = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b3"))
+        )
+        assert first["task-rp::2026-12-13::note::retarget"]["status"] == "mapped"
+        after_first = _sysrel_change_rows()
+
+        replay = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b4"))
+        )
+        retarget = replay["task-rp::2026-12-13::note::retarget"]
+        assert retarget["status"] == "duplicate"
+        assert retarget["global_uuid"] == note_global
+        # existence-based idempotency (P6): not a single new change_log row
+        assert _sysrel_change_rows() == after_first
+
+    def test_retarget_unresolved_source_defers(self, client, app_key):
+        _drain(client, app_key, _batch([_event("X::2026-12-13", "X")]))
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _retarget(
+                        "rt-def",
+                        source="u-ghost-note",
+                        from_target="u-ghost-task",
+                        to_target="X::2026-12-13",
+                    )
+                ],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "deferred"
+        assert "not yet drained" in result["reason"]
+        # deferred = no partial application: no edge rows touched
+        assert _sysrel_change_rows() == []
+
+    def test_retarget_unknown_from_target_rejected(self, client, app_key):
+        """P6/§5: an unresolvable from_target is terminal rejected — the
+        note cannot have been parented to a target that never drained,
+        and a defer here would retry forever."""
+        _drain(client, app_key, _batch([_event("X::2026-12-13", "X")]))
+        note = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch([_fact("u5::note", "Note", _note_payload("n"))], batch_id="b2"),
+            )
+        )
+        assert note["u5::note"]["status"] == "mapped"
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _retarget(
+                        "rt-rej",
+                        source="u5::note",
+                        from_target="core_00000000-0000-4000-8000-000000000000",
+                        to_target="X::2026-12-13",
+                    )
+                ],
+                batch_id="b3",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown global" in result["reason"]
+        assert _sysrel_change_rows() == []
+
+    def test_conversion_wire_order_event_retarget_retire(
+        self, client, app_key
+    ):
+        """Contract §7: the done conversion drains as [Event, retarget,
+        retire] in ONE batch — facts-first processing lands the note on
+        the Event FACT (item→item) before the Task retires."""
+        task_global, note_global, _old_edge = self._seed_live_note(
+            client, app_key, "task-conv"
+        )
+        task_plain = task_global.split("core_", 1)[-1]
+
+        records = [
+            _event("Y::2026-12-13", "Y"),
+            _retarget(
+                "task-conv::2026-12-13::note::retarget",
+                source="task-conv::note",
+                from_target="task-conv",
+                to_target="Y::2026-12-13",
+            ),
+            _retire("task-conv", rtype="Task"),
+        ]
+        body = _drain(
+            client, app_key, _batch(records, batch_id="b3")
+        ).get_json()
+        assert [r["status"] for r in body["results"]] == [
+            "mapped",
+            "mapped",
+            "mapped",
+        ]
+        event_global = body["results"][0]["global_uuid"]
+
+        new_edge = _soil_relation("contained_by", note_global, event_global)
+        assert new_edge is not None
+        assert new_edge["target_type"] == "item"
+        assert _soil_relation("contained_by", note_global, task_plain) is None
+        assert _entity_row(task_global)["superseded_by"] is not None
+
+
+class TestDrainRelationTargetType:
+    @pytest.mark.parametrize("bad", ["core", "", 17])
+    def test_invalid_target_type_rejected(self, client, app_key, bad):
+        payload = _note_payload(
+            "n",
+            relations=[
+                {
+                    "relation_type": "contained_by",
+                    "target": "X::2026-12-13",
+                    "target_type": bad,
+                }
+            ],
+        )
+        result = _drain(
+            client, app_key, _batch([_fact(f"tt-{bad}", "Note", payload)])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected", result
+        assert "target_type" in result["reason"]
+        assert _soil_count("Note") == 0
+
+    def test_explicit_item_target_type_is_byte_identical(
+        self, client, app_key
+    ):
+        """target_type: "item" spelled explicitly must drain exactly like
+        the absent default — same verdict shape, same stored row the
+        pre-change lane wrote."""
+        records = [
+            _event("X::2026-12-13", "X"),
+            _fact(
+                "X::2026-12-13::note",
+                "Note",
+                _note_payload(
+                    "n",
+                    relations=[
+                        {
+                            "relation_type": "contained_by",
+                            "target": "X::2026-12-13",
+                            "target_type": "item",
+                        }
+                    ],
+                ),
+            ),
+        ]
+        results = _drain(client, app_key, _batch(records)).get_json()["results"]
+        assert [r["status"] for r in results] == ["mapped", "mapped"]
+        assert results[1]["via"] == "mint"
+        row = _soil_relation(
+            "contained_by", results[1]["global_uuid"], results[0]["global_uuid"]
+        )
+        assert row is not None
+        assert row["source_type"] == "item"
+        assert row["target_type"] == "item"
+        assert isinstance(row["created_at"], int)
+
+    def test_relation_record_op_create_rejected(self, client, app_key):
+        """Relation records support exactly one op: a create smuggled
+        onto the type is a loud per-record rejected."""
+        rec = {
+            "internal_uuid": "rt-op",
+            "type": "Relation",
+            "op": "create",
+            "payload": {
+                "relation_type": "contained_by",
+                "source": "s",
+                "from_target": "f",
+                "to_target": "t",
+            },
+        }
+        result = _drain(client, app_key, _batch([rec])).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "op" in result["reason"] and "retarget" in result["reason"]
 
 
 class TestDrainFactValidation:
