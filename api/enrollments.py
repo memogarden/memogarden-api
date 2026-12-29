@@ -862,6 +862,15 @@ def _mint_approval(conn, row, decided_by: str, approved: ApproveRequest | None,
                 {"code": "satellite_material_missing",
                  "enrollment_id": row["id"]},
             )
+        # api#115 (handshake spec §5 data path): the satellite's drain
+        # rides the app-key lane, so the minted key needs the app_drain
+        # capability — granted HERE, approval-side: the device requests
+        # only provider_push (frozen wire contract; intake validation is
+        # untouched), and the union also guarantees the key can never
+        # mint unrestricted (an empty request still carries app_drain,
+        # keeping the restricted-key gate armed).
+        if "app_drain" not in key_caps:
+            key_caps = list(key_caps) + ["app_drain"]
         attested = instance_identity.mint_attestation_document(
             get_instance_id(), satellite_material["app_pubkey"]
         )
