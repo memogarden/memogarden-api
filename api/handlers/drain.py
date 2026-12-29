@@ -6,7 +6,8 @@ Route lives in api/semantic.py (the ``mg_api``/``sse``/``app_drain``
 capability trio all ride the /mg path family); this module holds the
 semantics.
 
-Auth posture — two lanes (spec §7.3):
+Auth posture — three lanes (spec §7.3; satellite per handshake spec §5,
+api#115):
 
 - **App-key lane** (the original, byte-identical): X-API-Key with the
   ``app_drain`` capability AND the key bound to a client-app Agent
@@ -26,6 +27,14 @@ Auth posture — two lanes (spec §7.3):
   surface (defensive seal; the cookie lane is platform-only in
   decorators), no credential — is rejected with the same
   ``drain_app_key_only`` code the app-key-only posture always raised.
+- **Satellite lane** (api#115, handshake spec §5 data path): an
+  enrolled satellite's unbound key (``enrolled:<provider>`` name +
+  providers config ``type: "satellite"``; ``app_drain`` granted
+  approval-side at the enrollment mint) drains on its own lane —
+  optional ``drain_participants`` allowlist from the same config,
+  provenance ``actor`` = the provider name. Every intermediate miss
+  (key gone, name not ``enrolled:``, no provider row, config not
+  satellite) falls through to the app-key lane's checks unchanged.
 
 Edits by global uuid (§7.3-adjacent extension, slice 5.1c): an AMEND
 whose ``internal_uuid`` is ``core_``-prefixed resolves DIRECTLY to that
@@ -37,10 +46,11 @@ entities included). CREATE records keep internal-uuid idempotency: a
 rejected — global uuids are minted only by Core at drain (spec §7.3).
 
 Provenance gains an additive ``lane`` field (``"session"`` |
-``"app_key"``) in the drain block — the P13 audit criterion; the
-session lane additionally stamps ``actor`` (the operator username).
-Additive only: consumers ignore unknown fields, pre-5.1c records
-without ``lane`` remain valid.
+``"app_key"`` | ``"satellite"``) in the drain block — the P13 audit
+criterion; the session lane additionally stamps ``actor`` (the
+operator username), and the satellite lane stamps ``actor`` too (the
+provider name, api#115). Additive only: consumers ignore unknown
+fields, pre-5.1c records without ``lane`` remain valid.
 
 Mapping/idempotency: the app-local internal uuid persists as
 ``data.refs.<app_id>`` on the minted entity (the ``refs.<system>``
@@ -510,11 +520,13 @@ def _drain_provenance(
     payload fields plus drain metadata; absent values are omitted, not
     nulled).
 
-    Slice 5.1c: ``lane`` ("session" | "app_key") is stamped on every
-    record — additive, so consumers built before the field (and records
-    drained before it existed) stay valid. The session lane also stamps
-    ``actor`` (the operator username behind the BFF session) — the P13
-    audit criterion (operator attribution visible, no cross-app drain).
+    Slice 5.1c: ``lane`` ("session" | "app_key" | "satellite", the
+    latter api#115) is stamped on every record — additive, so consumers
+    built before the field (and records drained before it existed) stay
+    valid. The session lane also stamps ``actor`` (the operator
+    username behind the BFF session) — the P13 audit criterion
+    (operator attribution visible, no cross-app drain) — and the
+    satellite lane stamps ``actor`` with the provider name (api#115).
     The app-key lane needs no ``actor`` stamp: its attribution already
     rides the entity hash chain via the key → Agent binding (RFC-010).
     """
@@ -1331,6 +1343,70 @@ def _authorize_session(app_id: str) -> str | None:
     return getattr(g, "username", None)
 
 
+def _authorize_satellite(core, app_id: str) -> str | None:
+    """Satellite lane resolution (api#115, handshake spec §5 data
+    path): the presenting key is a satellite's key iff it is UNBOUND
+    (satellite keys mint with ``agent_entity_id = NULL``), named
+    ``enrolled:<provider_name>``, and its provider row's config JSON
+    carries ``type: "satellite"`` — the same config the approval mint
+    wrote (satellite spec §4). The provider row IS the authority:
+    retiring/deleting it (or flipping its config) un-admits the key —
+    every intermediate miss returns ``None`` so the caller falls
+    through to ``_authorize_app`` and non-satellite unbound keys keep
+    today's exact rejection codes (fail closed — a retired satellite
+    is just a miss).
+
+    Participant policy: a non-empty ``drain_participants`` list in the
+    same config pins the drainable app_ids (core never sees the
+    capability document — participant verification is this provider-row
+    config policy, not a crypto check); a non-member is a 403
+    ``drain_participant_mismatch``. Malformed config (invalid JSON,
+    non-dict) reads as not-satellite.
+
+    Returns:
+        The provider name (the provenance ``actor`` handle) when the
+        key IS a live satellite's, else ``None`` (fall through).
+    """
+    key_id = getattr(g, "api_key_id", None)
+    if not key_id:
+        return None
+    key_row = core._conn.execute(
+        "SELECT name FROM api_keys WHERE id = ?", (key_id,)
+    ).fetchone()
+    if key_row is None:
+        return None
+    name = key_row["name"] or ""
+    if not name.startswith("enrolled:"):
+        return None
+    provider_name = name[len("enrolled:"):]
+    provider_row = core._conn.execute(
+        "SELECT config FROM providers WHERE name = ?", (provider_name,)
+    ).fetchone()
+    if provider_row is None:
+        return None
+    try:
+        config = (
+            json.loads(provider_row["config"])
+            if provider_row["config"]
+            else None
+        )
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(config, dict) or config.get("type") != "satellite":
+        return None
+    participants = config.get("drain_participants")
+    if isinstance(participants, list) and participants and app_id not in participants:
+        raise PermissionDenied(
+            "app_id is not in the satellite provider's drain_participants "
+            "allowlist",
+            {
+                "code": "drain_participant_mismatch",
+                "provider": provider_name,
+            },
+        )
+    return provider_name
+
+
 def _authorize_drain_caller(core, app_id: str) -> tuple[str, str | None]:
     """Lane dispatch (spec §7.3 session-drain block, provisional
     2026-12-14). Returns ``(lane, actor_handle)``:
@@ -1341,6 +1417,11 @@ def _authorize_drain_caller(core, app_id: str) -> tuple[str, str | None]:
     - ``("session", <username>)`` — a cookie+CSRF BFF session on the
       PLATFORM SURFACE ONLY, admitted with ``app_id`` bound to the
       Referer origin (``_authorize_session``).
+    - ``("satellite", <provider_name>)`` — an enrolled satellite's
+      unbound key (``enrolled:<provider>`` + providers config
+      ``type: "satellite"``, ``app_drain`` granted approval-side,
+      api#115 / handshake spec §5); participant policy rides the
+      provider row's config (``_authorize_satellite``).
 
     Everything else raises ``PermissionDenied`` with the SAME
     ``drain_app_key_only`` code the app-key-only posture always raised:
@@ -1352,6 +1433,13 @@ def _authorize_drain_caller(core, app_id: str) -> tuple[str, str | None]:
     """
     auth_method = getattr(g, "auth_method", None)
     if auth_method == "api_key":
+        # Satellite sub-lane first (api#115): an unbound key resolves
+        # through its provider row; any miss falls through to the
+        # bound-key path so today's rejection codes stand unchanged.
+        if getattr(g, "actor_type", None) == "api_key":
+            satellite_actor = _authorize_satellite(core, app_id)
+            if satellite_actor is not None:
+                return "satellite", satellite_actor
         _authorize_app(core, app_id)
         return "app_key", None
     if auth_method == "web_session":
