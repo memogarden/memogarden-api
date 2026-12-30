@@ -7,8 +7,17 @@ This module provides user authentication operations:
 
 Confines bcrypt dependency to this module only - all password operations
 go through this service's public API.
+
+api#114: bcrypt truncates its input at 72 bytes, which left the tail of
+long inputs (the 109-char embedded-id API key format among them)
+hash-invisible — tampering beyond the window still authenticated.
+hash_password therefore pre-hashes with the sha256 hexdigest before
+bcrypt, and verify_password dual-verifies: the pre-hash path first,
+then direct bcrypt so legacy hashes at rest keep working (no schema
+change, no migration, nothing invalidated).
 """
 
+import hashlib
 import sqlite3
 
 import bcrypt
@@ -33,13 +42,23 @@ def _get_bcrypt_work_factor() -> int:
 
 def hash_password(password: str) -> str:
     """
-    Hash a password using bcrypt.
+    Hash a password using bcrypt over a sha256 pre-hash (api#114).
+
+    bcrypt truncates its input at 72 bytes, so hashing raw bytes let the
+    tail of long inputs (the 109-char API key format among them) go
+    hash-invisible. New hashes therefore bcrypt the sha256 HEXDIGEST of
+    the input — 64 ASCII chars, no NUL bytes — instead of the raw bytes:
+    every byte of any input length feeds the hash, and the hexdigest
+    fits bcrypt's 72-byte window with margin.
 
     Uses a work factor of 12 for good security/performance balance.
-    The hash includes a random salt automatically.
+    The hash includes a random salt automatically. The stored hash keeps
+    the standard "$2b$..." bcrypt shape — the pre-hash is invisible at
+    rest.
 
     Args:
-        password: Plain text password
+        password: Plain text password (or API key — api_keys.py reuses
+            this function for key hashing)
 
     Returns:
         Bcrypt hash as a string (includes salt and algorithm info)
@@ -50,23 +69,29 @@ def hash_password(password: str) -> str:
     # Returns: "$2b$12$..." (60 character hash)
     ```
     """
-    password_bytes = password.encode("utf-8")
+    prehash = hashlib.sha256(password.encode("utf-8")).hexdigest()
     work_factor = _get_bcrypt_work_factor()
     salt = bcrypt.gensalt(rounds=work_factor)
-    hashed = bcrypt.hashpw(password_bytes, salt)
+    hashed = bcrypt.hashpw(prehash.encode("utf-8"), salt)
     return hashed.decode("utf-8")
 
 
 def verify_password(password: str, password_hash: str) -> bool:
     """
-    Verify a password against a bcrypt hash.
+    Verify a password against a bcrypt hash (dual-verify, api#114).
+
+    Tries the sha256-pre-hash path first (hashes minted after api#114),
+    then falls back to direct bcrypt comparison so hashes minted before
+    the pre-hash scheme keep verifying unchanged — no migration, nothing
+    invalidated. Legacy-hash inputs pay one extra checkpw per verify
+    until rotated (re-mint).
 
     Args:
         password: Plain text password to verify
         password_hash: Bcrypt hash to compare against
 
     Returns:
-        True if password matches hash, False otherwise
+        True if password matches hash under either scheme, False otherwise
 
     Example:
     ```python
@@ -74,9 +99,11 @@ def verify_password(password: str, password_hash: str) -> bool:
         print("Password correct")
     ```
     """
-    password_bytes = password.encode("utf-8")
     hash_bytes = password_hash.encode("utf-8")
-    return bcrypt.checkpw(password_bytes, hash_bytes)
+    prehash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    if bcrypt.checkpw(prehash.encode("utf-8"), hash_bytes):
+        return True
+    return bcrypt.checkpw(password.encode("utf-8"), hash_bytes)
 
 
 # ============================================================================
