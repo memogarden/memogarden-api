@@ -49,6 +49,42 @@ def _scopes_of(core, entity_uuid):
     return data.get("scopes")
 
 
+def _hash_of(core, entity_uuid):
+    """(hash, version) of an entity row — churn detection for the sweep."""
+    row = core._conn.execute(
+        "SELECT hash, version FROM entity WHERE uuid = ?", (entity_uuid,)
+    ).fetchone()
+    return row["hash"], row["version"]
+
+
+def _facts(fact_type):
+    from system.soil import get_soil
+
+    with get_soil() as soil:
+        rows = (
+            soil._get_connection()
+            .execute("SELECT * FROM item WHERE _type = ?", (fact_type,))
+            .fetchall()
+        )
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["data"] = json.loads(item["data"]) if item["data"] else {}
+        item["metadata"] = json.loads(item["metadata"]) if item.get("metadata") else {}
+        out.append(item)
+    return out
+
+
+def _deltas_for(plain_uuid):
+    from utils import uid
+
+    plain = uid.strip_prefix(plain_uuid)
+    return [
+        d for d in _facts("EntityDelta")
+        if d["data"].get("entity_id") == plain
+    ]
+
+
 class TestApplyCascade:
     def test_edit_cascades_scopes_across_series(self, client, auth_headers, core):
         hh = _make_event(core, "e-1", series_key="series-1")
@@ -154,6 +190,140 @@ class TestApplyCascade:
         assert response.status_code >= 400
         assert _scopes_of(core, target) is None      # primary rolled back too
         assert _scopes_of(core, good_sib) is None    # sibling untouched
+        # api#118: the sweep's deltas ride the same txn — nothing survives
+        assert _deltas_for(target) == []
+        assert _deltas_for(good_sib) == []
+        assert _deltas_for(bad_sib) == []
+
+
+# ---------------------------------------------------------------------------
+# cascade sweep deltas (api#118)
+# ---------------------------------------------------------------------------
+
+class TestCascadeDeltas:
+    """api#118: the sweep mints ONE EntityDelta per changed sibling inside
+    the edit's transaction; converged siblings are true no-ops (no write,
+    no hash churn, no delta)."""
+
+    def test_cascade_emits_one_delta_per_changed_sibling(self, client, auth_headers, core):
+        from utils import uid
+
+        target = _make_event(core, "d-1", series_key="series-d")
+        sib1 = _make_event(core, "d-2", series_key="series-d")
+        sib2 = _make_event(core, "d-3", series_key="series-d",
+                           scopes_key_absent=False)
+        # sib2 carries an earlier different decision → non-empty "from"
+        core._conn.execute(
+            """UPDATE entity SET data = json_set(data, '$.scopes',
+                   json_array('scope-ns')) WHERE uuid = ?""",
+            (sib2,),
+        )
+        core._conn.commit()
+        pre = {u: _hash_of(core, u) for u in (sib1, sib2)}
+
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": target,
+                  "set": {"scopes": ["scope-household"]}},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+
+        assert len(_deltas_for(sib1)) == 1
+        assert len(_deltas_for(sib2)) == 1
+        d1 = _deltas_for(sib1)[0]
+        d2 = _deltas_for(sib2)[0]
+        assert {d1["data"]["entity_id"], d2["data"]["entity_id"]} == {sib1, sib2}
+        assert d1["data"]["ops"]["changed"] == {
+            "scopes": {"from": [], "to": ["scope-household"]}}
+        assert d2["data"]["ops"]["changed"] == {
+            "scopes": {"from": ["scope-ns"], "to": ["scope-household"]}}
+        for uuid_, d in ((sib1, d1), (sib2, d2)):
+            assert d["data"]["entity_uuid"] == uid.add_core_prefix(uuid_)
+            assert d["data"]["entity_type"] == "Event"
+            assert d["metadata"]["source"] == "semantic_api"
+            assert d["metadata"]["lane"] == "entity_edit"
+            pre_hash, _ = pre[uuid_]
+            post_hash, _ = _hash_of(core, uuid_)
+            assert d["data"]["parent"] == pre_hash
+            assert d["data"]["commit"] == post_hash
+        # the primary edit is still audited by exactly one delta of its own
+        assert len(_deltas_for(target)) == 1
+
+    def test_converged_sibling_not_written_and_delta_free(self, client, auth_headers, core):
+        target = _make_event(core, "cv-1", series_key="series-cv")
+        sib = _make_event(core, "cv-2", series_key="series-cv",
+                          scopes_key_absent=False)
+        # sib already carries the destination scopes → true no-op member
+        core._conn.execute(
+            """UPDATE entity SET data = json_set(data, '$.scopes',
+                   json_array('scope-household')) WHERE uuid = ?""",
+            (sib,),
+        )
+        core._conn.commit()
+        pre_hash, pre_version = _hash_of(core, sib)
+
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": target,
+                  "set": {"scopes": ["scope-household"]}},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+
+        assert _scopes_of(core, sib) == ["scope-household"]
+        assert _hash_of(core, sib) == (pre_hash, pre_version)  # not written at all
+        assert _deltas_for(sib) == []
+        assert len(_deltas_for(target)) == 1  # primary delta still minted
+
+    def test_delta_stream_reconstructs_sibling_hash_chains(self, client, auth_headers, core):
+        """Two successive sweeps chain per sibling: delta2.parent ==
+        delta1.commit and the last commit is the row's current hash
+        (mirrors test_delta_stream_reconstructs_hash_chain)."""
+        target = _make_event(core, "ch-1", series_key="series-ch")
+        sib = _make_event(core, "ch-2", series_key="series-ch")
+        _, pre_version = _hash_of(core, sib)
+
+        for scopes in (["scope-a"], ["scope-b"]):
+            response = client.post(
+                "/mg",
+                json={"op": "edit", "target": target, "set": {"scopes": scopes}},
+                headers=auth_headers,
+            )
+            assert response.status_code == 200, response.get_json()
+
+        deltas = _deltas_for(sib)
+        assert len(deltas) == 2
+        first = next(d for d in deltas
+                     if d["data"]["ops"]["changed"]["scopes"]["to"] == ["scope-a"])
+        second = next(d for d in deltas
+                      if d["data"]["ops"]["changed"]["scopes"]["to"] == ["scope-b"])
+        assert first["data"]["ops"]["changed"] == {
+            "scopes": {"from": [], "to": ["scope-a"]}}
+        assert second["data"]["ops"]["changed"] == {
+            "scopes": {"from": ["scope-a"], "to": ["scope-b"]}}
+        assert second["data"]["parent"] == first["data"]["commit"]
+        row = core._conn.execute(
+            "SELECT hash, previous_hash FROM entity WHERE uuid = ?", (sib,)
+        ).fetchone()
+        assert second["data"]["commit"] == row["hash"]
+        assert second["data"]["parent"] == row["previous_hash"]
+        assert _hash_of(core, sib)[1] == pre_version + 2  # exactly the two writes
+
+    def test_cascade_opt_out_emits_no_sibling_deltas(self, client, auth_headers, core):
+        target = _make_event(core, "oo-1", series_key="series-oo")
+        sib = _make_event(core, "oo-2", series_key="series-oo")
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": target,
+                  "set": {"scopes": ["scope-household"]},
+                  "cascade_series": False},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+        assert _scopes_of(core, sib) is None
+        assert _deltas_for(sib) == []
+        assert len(_deltas_for(target)) == 1  # primary edit still audited
 
 
 # ---------------------------------------------------------------------------

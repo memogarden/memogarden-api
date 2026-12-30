@@ -81,6 +81,42 @@ def _scopes_of(core, entity_uuid):
     return _data_field(core, entity_uuid, "scopes")
 
 
+def _hash_of(core, entity_uuid):
+    """(hash, version) of an entity row — churn detection for the sweep."""
+    row = core._conn.execute(
+        "SELECT hash, version FROM entity WHERE uuid = ?", (entity_uuid,)
+    ).fetchone()
+    return row["hash"], row["version"]
+
+
+def _facts(fact_type):
+    from system.soil import get_soil
+
+    with get_soil() as soil:
+        rows = (
+            soil._get_connection()
+            .execute("SELECT * FROM item WHERE _type = ?", (fact_type,))
+            .fetchall()
+        )
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["data"] = json.loads(item["data"]) if item["data"] else {}
+        item["metadata"] = json.loads(item["metadata"]) if item.get("metadata") else {}
+        out.append(item)
+    return out
+
+
+def _deltas_for(plain_uuid):
+    from utils import uid
+
+    plain = uid.strip_prefix(plain_uuid)
+    return [
+        d for d in _facts("EntityDelta")
+        if d["data"].get("entity_id") == plain
+    ]
+
+
 class TestMemberCascade:
     def test_backfill_sweeps_all_live_members(self, client, auth_headers, core):
         cal = _make_calendar(core, scopes=["scope-household"])
@@ -160,6 +196,10 @@ class TestMemberCascade:
         assert response.status_code >= 400
         assert _scopes_of(core, cal) == []          # primary rolled back too
         assert _scopes_of(core, good) is None       # member untouched
+        # api#118: the sweep's deltas ride the same txn — nothing survives
+        assert _deltas_for(cal) == []
+        assert _deltas_for(good) == []
+        assert _deltas_for(bad) == []
 
     def test_non_calendar_target_ignores_flag(self, client, auth_headers, core):
         evt = _make_member(core, "solo-1", calendar_id="cal-x")
@@ -172,6 +212,121 @@ class TestMemberCascade:
         )
         assert response.status_code == 200, response.get_json()
         assert _scopes_of(core, m1) is None
+
+
+# ---------------------------------------------------------------------------
+# member sweep deltas (api#118)
+# ---------------------------------------------------------------------------
+
+class TestCascadeDeltas:
+    """api#118: the member backfill mints ONE EntityDelta per changed
+    member inside the edit's transaction; converged members are true
+    no-ops (no write, no hash churn, no delta)."""
+
+    def test_backfill_emits_one_delta_per_changed_member(self, client, auth_headers, core):
+        from utils import uid
+
+        cal = _make_calendar(core)
+        m1 = _make_member(core, "dm-1")                        # unlabeled
+        m2 = _make_member(core, "dm-2", scopes=["scope-ns"])   # earlier decision
+        pre = {u: _hash_of(core, u) for u in (m1, m2)}
+
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": cal, "set": {"scopes": ["scope-household"]},
+                  "cascade_members": True},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+
+        assert len(_deltas_for(m1)) == 1
+        assert len(_deltas_for(m2)) == 1
+        d1 = _deltas_for(m1)[0]
+        d2 = _deltas_for(m2)[0]
+        assert {d1["data"]["entity_id"], d2["data"]["entity_id"]} == {m1, m2}
+        assert d1["data"]["ops"]["changed"] == {
+            "scopes": {"from": [], "to": ["scope-household"]}}
+        assert d2["data"]["ops"]["changed"] == {
+            "scopes": {"from": ["scope-ns"], "to": ["scope-household"]}}
+        for uuid_, d in ((m1, d1), (m2, d2)):
+            assert d["data"]["entity_uuid"] == uid.add_core_prefix(uuid_)
+            assert d["data"]["entity_type"] == "Event"
+            assert d["metadata"]["source"] == "semantic_api"
+            assert d["metadata"]["lane"] == "entity_edit"
+            pre_hash, _ = pre[uuid_]
+            post_hash, _ = _hash_of(core, uuid_)
+            assert d["data"]["parent"] == pre_hash
+            assert d["data"]["commit"] == post_hash
+        # the Calendar's own edit is audited by exactly one delta of its own
+        assert len(_deltas_for(cal)) == 1
+
+    def test_converged_member_not_written_and_delta_free(self, client, auth_headers, core):
+        cal = _make_calendar(core)
+        m1 = _make_member(core, "cm-1")                             # changed
+        m2 = _make_member(core, "cm-2", scopes=["scope-household"])  # converged
+        pre_hash, pre_version = _hash_of(core, m2)
+
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": cal, "set": {"scopes": ["scope-household"]},
+                  "cascade_members": True},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+
+        assert _scopes_of(core, m2) == ["scope-household"]
+        assert _hash_of(core, m2) == (pre_hash, pre_version)  # not written at all
+        assert _deltas_for(m2) == []
+        assert len(_deltas_for(m1)) == 1   # the changed member is audited
+        assert len(_deltas_for(cal)) == 1  # primary delta still minted
+
+    def test_delta_stream_reconstructs_member_hash_chains(self, client, auth_headers, core):
+        """Two successive backfills chain per member: delta2.parent ==
+        delta1.commit and the last commit is the row's current hash
+        (mirrors test_delta_stream_reconstructs_hash_chain)."""
+        cal = _make_calendar(core)
+        member = _make_member(core, "hm-1")
+        _, pre_version = _hash_of(core, member)
+
+        for scopes in (["scope-a"], ["scope-b"]):
+            response = client.post(
+                "/mg",
+                json={"op": "edit", "target": cal, "set": {"scopes": scopes},
+                      "cascade_members": True},
+                headers=auth_headers,
+            )
+            assert response.status_code == 200, response.get_json()
+
+        deltas = _deltas_for(member)
+        assert len(deltas) == 2
+        first = next(d for d in deltas
+                     if d["data"]["ops"]["changed"]["scopes"]["to"] == ["scope-a"])
+        second = next(d for d in deltas
+                      if d["data"]["ops"]["changed"]["scopes"]["to"] == ["scope-b"])
+        assert first["data"]["ops"]["changed"] == {
+            "scopes": {"from": [], "to": ["scope-a"]}}
+        assert second["data"]["ops"]["changed"] == {
+            "scopes": {"from": ["scope-a"], "to": ["scope-b"]}}
+        assert second["data"]["parent"] == first["data"]["commit"]
+        row = core._conn.execute(
+            "SELECT hash, previous_hash FROM entity WHERE uuid = ?", (member,)
+        ).fetchone()
+        assert second["data"]["commit"] == row["hash"]
+        assert second["data"]["parent"] == row["previous_hash"]
+        assert _hash_of(core, member)[1] == pre_version + 2  # exactly the two writes
+
+    def test_without_cascade_no_member_deltas(self, client, auth_headers, core):
+        cal = _make_calendar(core)
+        member = _make_member(core, "nm-1")
+        response = client.post(
+            "/mg",
+            json={"op": "edit", "target": cal, "set": {"scopes": ["scope-household"]}},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200, response.get_json()
+        assert _scopes_of(core, member) is None
+        assert _deltas_for(member) == []
+        assert len(_deltas_for(cal)) == 1  # primary edit still audited
 
 
 # ---------------------------------------------------------------------------
