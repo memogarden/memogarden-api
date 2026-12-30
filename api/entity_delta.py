@@ -3,7 +3,11 @@ verb family (Slice A N2).
 
 The delta shape is the provider_runtime upsert machinery's generic
 field-diff (ops.changed = {field: {from, to}}) — verbs mirror it (the
-12-12 precedent; handle_edit writes NO delta). metadata.source carries
+12-12 precedent). Since W2 (2026-12-30), handle_edit and handle_fold
+also emit EntityDelta in the same state transaction (direct
+soil.create_fact writers, NOT record_verb_write — their with_audit
+Action facts must not double up), metadata source "semantic_api"
+(lane "entity_edit" / "conversation_fold"). metadata.source carries
 the lane stamp the recursion guards read (memo §7 step 5):
 "notifications_api" for creator lanes, "memogarden-control" for the
 evaluation lane; metadata.lane names the lane. Every verb write lands

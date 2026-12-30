@@ -26,7 +26,8 @@ from contextlib import nullcontext
 
 from system.core import get_core
 from system.exceptions import PermissionDenied, ResourceNotFound, ValidationError
-from utils import uid
+from system.soil import Fact, generate_soil_uuid, get_soil
+from utils import isodatetime, uid
 
 from ..events import (
     publish_context_updated,
@@ -318,7 +319,16 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
     # and never rides the caller's state transaction.
     core_ctx = nullcontext(core) if core is not None else get_core()
     with core_ctx as core:
-        with core.write_txn():
+        # W2 delta-integrity (spec B §1): the EntityDelta is STATE AUDIT,
+        # not attribution — it rides a soil write_txn wrapped AROUND the
+        # core state transaction, so any edit that fails mid-flight
+        # (including a bulk caller's failing txn) rolls the delta back
+        # with the state. Soil and Core are separate databases; soil
+        # committing immediately AFTER the core commit keeps the
+        # provider_runtime guarantee ("commits can lose an EntityDelta
+        # (recovered on the next upsert) but must never orphan one") —
+        # the API lane has no replay, so the wrap is the discipline.
+        with get_soil() as soil, soil.write_txn(), core.write_txn():
             # RFC-010 INV-1: identity guard BEFORE lookup — Agent uuids are
             # stored core_-prefixed, so the stripped lookup below would 404
             # on them and the guard would never run
@@ -366,6 +376,11 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
                          "code": "scope_write_denied"},
                     )
 
+            # W2 (spec B §1): pre-edit snapshot for the delta diff — taken
+            # BEFORE the set/unset mutations below mutate current_data in
+            # place (current_data is the parsed dict object itself).
+            pre_data = dict(current_data)
+
             # Apply set operations
             if request.set:
                 # RFC-011: entity scope labels live in data.scopes as plain
@@ -394,11 +409,69 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
                 for field in request.unset:
                     current_data.pop(field, None)
 
-            # Update entity data and hash via Core API
-            core.entity.update_data(entity_id, current_data)
+            # W2 (spec B §1): diff the affected field set against the
+            # pre-edit snapshot. set → {from: old|None, to: new}; unset →
+            # {from: old, to: None}; unset of a missing field diffs to
+            # nothing (old None, new None). Empty diff = no-op edit → the
+            # primary write is SKIPPED below: update_data would still
+            # refresh hash/updated_at, leaving a chain transition the
+            # delta stream cannot reconstruct (the provider lane returns
+            # "noop" before its write for the same reason — "an empty
+            # delta would be noise in the stream").
+            changed = {}
+            for field in list((request.set or {}).keys()) + list(request.unset or []):
+                old = pre_data.get(field)
+                new = current_data.get(field)
+                if old != new:
+                    changed[field] = {"from": old, "to": new}
+
+            if changed:
+                # Update entity data and hash via Core API. A no-op edit
+                # skips this entirely: writing anyway would refresh
+                # hash/updated_at and leave a chain transition the delta
+                # stream cannot reconstruct (the provider lane returns
+                # "noop" before its write for the same reason). Cascades
+                # below still run — they are explicit opt-in intent and
+                # idempotent (D8), so a re-backfill with unchanged scopes
+                # is a legitimate operation.
+                core.entity.update_data(entity_id, current_data)
 
             # Fetch updated entity
             row = core.entity.get_by_id(entity_id)
+
+            # W2 delta-integrity (spec B §1): ONE EntityDelta per
+            # state-changing edit, emitted in the SAME transaction as the
+            # state write (the soil.write_txn wrapping this core.write_txn
+            # — see the with-statement above). Shape mirrors the
+            # provider_runtime upsert machinery (provider_runtime.py).
+            # Attribution stays with with_audit (Action facts, separate
+            # best-effort context); this is the state-audit half the KEY
+            # LOOP requires.
+            if changed:
+                new_hash = core.entity.get_current_hash(entity_id)
+                soil.create_fact(
+                    Fact(
+                        uuid=generate_soil_uuid(),
+                        _type="EntityDelta",
+                        realized_at=isodatetime.now(),
+                        canonical_at=isodatetime.now(),
+                        data={
+                            # entity_uuid per the entitydelta schema
+                            # (core_-prefixed); entity_id mirrors it plain
+                            # because the RFC-008 orphan checker reads
+                            # data.entity_id.
+                            "entity_uuid": uid.add_core_prefix(entity_id),
+                            "entity_id": entity_id,
+                            "entity_type": current.get("type"),
+                            "commit": new_hash,
+                            "parent": current.get("hash"),
+                            "ops": {"changed": changed},
+                        },
+                        metadata={"source": "semantic_api", "lane": "entity_edit"},
+                        integrity_hash=None,  # computed by create_fact
+                        fidelity="full",
+                    )
+                )
 
             # api#94: recurring-series scope cascade — a scope decision on one
             # instance of a series is a decision about the series (contact
