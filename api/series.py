@@ -42,7 +42,7 @@ def series_key(data: dict) -> str | None:
 
 def series_members(core, entity_type: str, key: str,
                    exclude_uuid: str | None = None) -> list:
-    """Live entities of one series (raw rows: uuid, data, created_at).
+    """Live entities of one series (raw rows: uuid, data, hash, created_at).
 
     Args:
         core: open Core context (caller manages `with get_core()`).
@@ -52,14 +52,15 @@ def series_members(core, entity_type: str, key: str,
         exclude_uuid: optional uuid to leave out (the edit target).
 
     Returns:
-        List of sqlite3.Row (uuid, data, created_at), live only
-        (superseded_by IS NULL), most recent first.
+        List of sqlite3.Row (uuid, data, hash, created_at), live only
+        (superseded_by IS NULL), most recent first. hash is the row's
+        pre-write chain hash — the cascade sweep's delta parent (api#118).
     """
     placeholders = ", ".join(
         f"json_extract(data, '$.{field}')" for field in SERIES_KEY_FIELDS
     )
     sql = f"""
-        SELECT uuid, data, created_at FROM entity
+        SELECT uuid, data, hash, created_at FROM entity
         WHERE type = ? AND superseded_by IS NULL
           AND (? IN ({placeholders}))
     """

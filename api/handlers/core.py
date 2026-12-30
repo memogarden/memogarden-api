@@ -289,6 +289,48 @@ def handle_get(request: GetRequest, actor: str) -> dict:
         return _add_core_prefix(entity)
 
 
+def _mint_entity_delta(soil, *, entity_id: str, entity_type: str,
+                       parent: str, commit: str, changed: dict) -> None:
+    """Mint ONE EntityDelta for a state-changing entity write (W2, api#118).
+
+    Shared by the handle_edit primary mint and the two cascade sweeps
+    (series siblings, calendar members): identical Fact shape modulo
+    values, identical source/lane stamps. Callers MUST run inside the
+    handle_edit soil.write_txn wrap so a mid-edit failure rolls the
+    delta back with the state it audits.
+
+    Args:
+        soil: open soil store with the write_txn active.
+        entity_id: plain (unprefixed) entity uuid.
+        entity_type: type of the edited entity row.
+        parent: the entity's hash BEFORE the write (chain parent).
+        commit: the entity's hash AFTER the write (get_current_hash).
+        changed: {field: {"from": old, "to": new}} diff of the write.
+    """
+    soil.create_fact(
+        Fact(
+            uuid=generate_soil_uuid(),
+            _type="EntityDelta",
+            realized_at=isodatetime.now(),
+            canonical_at=isodatetime.now(),
+            data={
+                # entity_uuid per the entitydelta schema (core_-prefixed);
+                # entity_id mirrors it plain because the RFC-008 orphan
+                # checker reads data.entity_id.
+                "entity_uuid": uid.add_core_prefix(entity_id),
+                "entity_id": entity_id,
+                "entity_type": entity_type,
+                "commit": commit,
+                "parent": parent,
+                "ops": {"changed": changed},
+            },
+            metadata={"source": "semantic_api", "lane": "entity_edit"},
+            integrity_hash=None,  # computed by create_fact
+            fidelity="full",
+        )
+    )
+
+
 @with_audit
 def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
     """Handle edit verb - edit entity with set/unset semantics.
@@ -442,35 +484,19 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
             # W2 delta-integrity (spec B §1): ONE EntityDelta per
             # state-changing edit, emitted in the SAME transaction as the
             # state write (the soil.write_txn wrapping this core.write_txn
-            # — see the with-statement above). Shape mirrors the
-            # provider_runtime upsert machinery (provider_runtime.py).
-            # Attribution stays with with_audit (Action facts, separate
-            # best-effort context); this is the state-audit half the KEY
-            # LOOP requires.
+            # — see the with-statement above). Attribution stays with
+            # with_audit (Action facts, separate best-effort context);
+            # this is the state-audit half the KEY LOOP requires. The two
+            # cascade sweeps below mint through the same helper (api#118),
+            # so all three Fact shapes stay identical.
             if changed:
-                new_hash = core.entity.get_current_hash(entity_id)
-                soil.create_fact(
-                    Fact(
-                        uuid=generate_soil_uuid(),
-                        _type="EntityDelta",
-                        realized_at=isodatetime.now(),
-                        canonical_at=isodatetime.now(),
-                        data={
-                            # entity_uuid per the entitydelta schema
-                            # (core_-prefixed); entity_id mirrors it plain
-                            # because the RFC-008 orphan checker reads
-                            # data.entity_id.
-                            "entity_uuid": uid.add_core_prefix(entity_id),
-                            "entity_id": entity_id,
-                            "entity_type": current.get("type"),
-                            "commit": new_hash,
-                            "parent": current.get("hash"),
-                            "ops": {"changed": changed},
-                        },
-                        metadata={"source": "semantic_api", "lane": "entity_edit"},
-                        integrity_hash=None,  # computed by create_fact
-                        fidelity="full",
-                    )
+                _mint_entity_delta(
+                    soil,
+                    entity_id=entity_id,
+                    entity_type=current.get("type"),
+                    parent=current.get("hash"),
+                    commit=core.entity.get_current_hash(entity_id),
+                    changed=changed,
                 )
 
             # api#94: recurring-series scope cascade — a scope decision on one
@@ -481,6 +507,11 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
             # cascade_series: false opts out for an instance-only override.
             # Same transaction as the primary edit — write_txn rolls back on
             # exception, so a mid-sweep failure leaves nothing changed.
+            # api#118: siblings already carrying the destination are TRUE
+            # no-ops — skipped entirely (no write, no hash churn, no delta);
+            # each CHANGED sibling gets ONE EntityDelta minted in this
+            # transaction, so the delta stream can reconstruct the sweep's
+            # hash transitions.
             scopes_touched = (
                 (request.set is not None and "scopes" in request.set)
                 or (request.unset is not None and "scopes" in request.unset)
@@ -494,15 +525,27 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
                         s_data = sibling["data"]
                         if isinstance(s_data, str):
                             s_data = json.loads(s_data)
-                        old_labels = set(s_data.get("scopes") or [])
+                        old_scopes = list(s_data.get("scopes") or [])
+                        # set semantics — list order is not semantic, same
+                        # predicate as the symmetric-difference gate below
+                        if set(old_scopes) == set(new_scopes):
+                            continue  # converged: not written, no delta
                         if enforcement_enabled() and not requester_has_all_scopes():
                             # Same symmetric label gate as the primary edit
                             # (RFC-011 D2): the sweep relabels instances too, so
                             # each changed label needs the caller's grant.
-                            for changed in old_labels.symmetric_difference(set(new_scopes)):
-                                require_scope_grant(changed)
+                            for label in set(old_scopes).symmetric_difference(set(new_scopes)):
+                                require_scope_grant(label)
                         s_data["scopes"] = new_scopes
                         core.entity.update_data(sibling["uuid"], s_data)
+                        _mint_entity_delta(
+                            soil,
+                            entity_id=sibling["uuid"],
+                            entity_type=row["type"],
+                            parent=sibling["hash"],
+                            commit=core.entity.get_current_hash(sibling["uuid"]),
+                            changed={"scopes": {"from": old_scopes, "to": new_scopes}},
+                        )
 
             # Calendar slice (2026-12-04): a scope decision on a Calendar
             # entity may backfill its member events — OPT-IN via
@@ -511,9 +554,12 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
             # events — and blanket relabels of that size must never be an
             # accident). The console's backfill dialog is the gate. Same
             # transaction as the primary edit; members already carrying the
-            # destination are no-ops (D8 idempotency: update_data still
-            # runs, but produces no changed-fields delta); per-member
-            # symmetric label gate exactly as in the series sweep.
+            # destination are TRUE no-ops — skipped entirely (no write, no
+            # hash churn, no delta; api#118 corrects the old D8 note —
+            # update_data used to run anyway and churn the hash chain with
+            # no delta record). Changed members each get ONE EntityDelta;
+            # per-member symmetric label gate exactly as in the series
+            # sweep.
             if request.cascade_members and scopes_touched and row.get("type") == "Calendar":
                 c_key = calendar_key(row.get("data") or {})
                 if c_key is not None:
@@ -522,12 +568,22 @@ def handle_edit(request: EditRequest, actor: str, *, core=None) -> dict:
                         m_data = member["data"]
                         if isinstance(m_data, str):
                             m_data = json.loads(m_data)
-                        old_labels = set(m_data.get("scopes") or [])
+                        old_scopes = list(m_data.get("scopes") or [])
+                        if set(old_scopes) == set(new_scopes):
+                            continue  # converged: not written, no delta
                         if enforcement_enabled() and not requester_has_all_scopes():
-                            for changed in old_labels.symmetric_difference(set(new_scopes)):
-                                require_scope_grant(changed)
+                            for label in set(old_scopes).symmetric_difference(set(new_scopes)):
+                                require_scope_grant(label)
                         m_data["scopes"] = new_scopes
                         core.entity.update_data(member["uuid"], m_data)
+                        _mint_entity_delta(
+                            soil,
+                            entity_id=member["uuid"],
+                            entity_type="Event",
+                            parent=member["hash"],
+                            commit=core.entity.get_current_hash(member["uuid"]),
+                            changed={"scopes": {"from": old_scopes, "to": new_scopes}},
+                        )
 
         # Session 20B: Publish SSE event for Scope modification (post-commit)
         if row.get("type") == "Scope":

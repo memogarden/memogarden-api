@@ -48,7 +48,7 @@ def calendar_key(data: dict) -> dict | None:
 
 
 def calendar_members(core, key: dict, exclude_uuid: str | None = None) -> list:
-    """Live member events of one calendar (raw rows: uuid, data, created_at).
+    """Live member events of one calendar (raw rows: uuid, data, hash, created_at).
 
     Args:
         core: open Core context (caller manages ``with get_core()``).
@@ -56,10 +56,12 @@ def calendar_members(core, key: dict, exclude_uuid: str | None = None) -> list:
         exclude_uuid: optional uuid to leave out (the edit target).
 
     Returns:
-        List of sqlite3.Row, live only (superseded_by IS NULL).
+        List of sqlite3.Row, live only (superseded_by IS NULL). hash is
+        the row's pre-write chain hash — the member sweep's delta parent
+        (api#118).
     """
     sql = """
-        SELECT uuid, data, created_at FROM entity
+        SELECT uuid, data, hash, created_at FROM entity
         WHERE type = 'Event' AND superseded_by IS NULL
           AND json_extract(data, '$.source') = ?
           AND json_extract(data, '$.account') = ?
