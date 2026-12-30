@@ -212,6 +212,17 @@ class TestIntake:
         assert response.status_code == 409
         assert "already" in response.get_json()["error"]["message"]
 
+    def test_intake_after_retire_frees_name(self, client, auth_headers):
+        """api#117: retiring the registered provider frees the name —
+        enrollment intake for it succeeds instead of 409 (the retire
+        lane's get_provider 404 IS intake's free-name oracle)."""
+        _register_push_provider(client, auth_headers, "retired-app")
+        response = client.delete("/api/v1/providers/retired-app",
+                                 headers=auth_headers)
+        assert response.status_code == 200, response.get_json()
+        response = _enroll(client, name="retired-app")
+        assert response.status_code == 201, response.get_json()
+
     def test_intake_queue_depth_429(self, client, monkeypatch):
         monkeypatch.setattr(settings, "enrollment_max_pending", 1)
         first = _enroll(client, name="queue-app-1")

@@ -754,3 +754,235 @@ class TestProviderRunTagging:
         assert row["triggered_by"] == "heartbeat"
         assert row["triggered_by_key"] == "test-key"
         _wait_for_finish(client, auth_headers, "testprov")
+
+
+# ============================================================================
+# Provider retire (api#117): hard delete of the registry plane + revocation
+# of enrollment-minted keys. Infra rows (enrollments, api_keys,
+# provider_accounts, provider_runs) are inserted directly — the same house
+# style as the run-tagging tests above.
+# ============================================================================
+
+def _app_conn():
+    """A connection to the flask_app fixture's database (resolved at call
+    time so conftest's patch is in effect; test_enrollment_flow precedent)."""
+    from system.core import _create_connection
+
+    return _create_connection()
+
+
+def _count(sql: str, params: tuple) -> int:
+    """Row count over a direct predicate, on its own connection."""
+    conn = _app_conn()
+    try:
+        return conn.execute(
+            f"SELECT COUNT(*) AS n FROM (SELECT * FROM {sql})", params
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+
+
+def _fetchone(sql: str, params: tuple):
+    conn = _app_conn()
+    try:
+        return conn.execute(sql, params).fetchone()
+    finally:
+        conn.close()
+
+
+def _insert_account(provider_name: str, account_id: str) -> None:
+    """Direct provider_accounts row (register_account's shape minus the
+    class-introspection gate — the dummy module is not account-backed)."""
+    from system.core import get_core
+    from utils import isodatetime
+
+    now = isodatetime.now()
+    with get_core() as core, core.write_txn():
+        core._conn.execute(
+            """INSERT INTO provider_accounts
+               (id, provider_name, platform, subject, label, status,
+                credential_ref, created_at, updated_at)
+               VALUES (?, ?, 'google', 'sub@example.com', 'lbl', 'active',
+                       'google:sub@example.com', ?, ?)""",
+            (account_id, provider_name, now, now),
+        )
+
+
+def _mint_key(key_id: str, key_name: str, user_id: str,
+              revoked_at: str | None = None) -> None:
+    """Direct api_keys row in the approve-path mint shape (api/enrollments.py):
+    the entity row first, then the key — revoked_at pre-sets an
+    already-revoked key (the retire lane must not re-touch it)."""
+    from system.core import get_core
+    from utils import isodatetime
+
+    now = isodatetime.now()
+    with get_core() as core, core.write_txn():
+        core._conn.execute(
+            """INSERT INTO entity (uuid, type, hash, version,
+                   created_at, updated_at, data)
+               VALUES (?, 'ApiKey', 'test-hash', 1, ?, ?, '{}')""",
+            (key_id, now, now),
+        )
+        core._conn.execute(
+            """INSERT INTO api_keys
+               (id, user_id, name, description, key_hash, key_prefix,
+                grants, capabilities, expires_at, created_at, revoked_at)
+               VALUES (?, ?, ?, 'api#117 retire fixture', 'test-hash',
+                       'mg_sk_t', '[]', '["provider_push"]', NULL, ?, ?)""",
+            (key_id, user_id, key_name, now, revoked_at),
+        )
+
+
+def _insert_enrollment(enrollment_id: str, provider_name: str, user_id: str,
+                       status: str = "claimed", key_id: str | None = None) -> None:
+    """Direct enrollments row (intake shape): api_key_id set only when the
+    enrollment minted a key — the retire oracle selects
+    api_key_id IS NOT NULL."""
+    from system.core import get_core
+    from utils import isodatetime
+
+    now = isodatetime.now()
+    with get_core() as core, core.write_txn():
+        core._conn.execute(
+            """INSERT INTO enrollments
+               (id, provider_name, display_name, device_fingerprint, status,
+                requested, decided_at, decided_by, expires_at, api_key_id,
+                source_ip, created_at, updated_at)
+               VALUES (?, ?, 'Test Device', 'fp-117', ?, '{}', ?, ?,
+                       '2030-01-01T00:00:00+00:00', ?, '127.0.0.1', ?, ?)""",
+            (enrollment_id, provider_name, status, now, user_id, key_id,
+             now, now),
+        )
+
+
+def _insert_run(run_id: str, provider_name: str, status: str = "running") -> None:
+    from system.core import get_core
+    from utils import isodatetime
+
+    with get_core() as core, core.write_txn():
+        core._conn.execute(
+            """INSERT INTO provider_runs
+               (id, provider_name, account_id, status, started_at, triggered_by)
+               VALUES (?, ?, '', ?, ?, 'manual')""",
+            (run_id, provider_name, status, isodatetime.now()),
+        )
+
+
+class TestProviderRetire:
+    def test_retire_requires_jwt(
+        self, client, auth_headers, auth_headers_apikey, dummy_module
+    ):
+        """Retiring ingestion code and revoking its minted keys is a trust
+        act (RFC-015 §2.1 #6): JWT-only, mirroring POST "" registration —
+        API keys are never accepted."""
+        assert _register(client, auth_headers, _payload(dummy_module)).status_code == 201
+
+        denied = client.delete(
+            "/api/v1/providers/testprov", headers=auth_headers_apikey
+        )
+        assert denied.status_code == 401
+        bare = client.delete("/api/v1/providers/testprov")
+        assert bare.status_code == 401
+
+        allowed = client.delete("/api/v1/providers/testprov", headers=auth_headers)
+        assert allowed.status_code == 200
+
+    def test_retire_cascades_and_revokes_keys(
+        self, client, auth_headers, test_user_app, dummy_module
+    ):
+        """Retire removes the providers row + its provider_accounts rows,
+        sets revoked_at on enrollment-minted keys (live ones only — an
+        already-revoked row is untouched and unlisted), keeps run history
+        and enrollment records, and frees the name: get_provider 404s
+        (enrollment intake's oracle) and re-registration succeeds."""
+        assert _register(client, auth_headers, _payload(dummy_module)).status_code == 201
+        _insert_account("testprov", "acct-1")
+
+        live_key = str(uuid.uuid4())
+        _mint_key(live_key, "enrolled:testprov", test_user_app["id"])
+        _insert_enrollment(str(uuid.uuid4()), "testprov", test_user_app["id"],
+                           key_id=live_key)
+        dead_key = str(uuid.uuid4())
+        _mint_key(dead_key, "enrolled:testprov-old", test_user_app["id"],
+                  revoked_at="2020-01-01T00:00:00+00:00")
+        _insert_enrollment(str(uuid.uuid4()), "testprov", test_user_app["id"],
+                           key_id=dead_key)
+        _insert_enrollment(str(uuid.uuid4()), "testprov", test_user_app["id"],
+                           status="pending")  # minted nothing — left alone
+        _insert_run(str(uuid.uuid4()), "testprov", status="success")
+
+        response = client.delete("/api/v1/providers/testprov", headers=auth_headers)
+        assert response.status_code == 200, response.get_json()
+        body = response.get_json()
+        assert set(body.keys()) == {"retired", "accounts_removed", "keys_revoked"}
+        assert body["retired"] == "testprov"
+        assert body["accounts_removed"] == 1
+        assert body["keys_revoked"] == [{"id": live_key, "name": "enrolled:testprov"}]
+
+        # The name is free — get_provider 404s (enrollment intake's oracle)
+        assert client.get(
+            "/api/v1/providers/testprov", headers=auth_headers
+        ).status_code == 404
+
+        assert _count("provider_accounts WHERE provider_name = ?",
+                      ("testprov",)) == 0
+        assert _count("providers WHERE name = ?", ("testprov",)) == 0
+        assert _count("provider_runs WHERE provider_name = ?",
+                      ("testprov",)) == 1  # run history kept
+        assert _count("enrollments WHERE provider_name = ?",
+                      ("testprov",)) == 3  # enrollment records kept
+
+        live_row = _fetchone(
+            "SELECT revoked_at FROM api_keys WHERE id = ?", (live_key,)
+        )
+        assert live_row["revoked_at"] is not None
+        dead_row = _fetchone(
+            "SELECT revoked_at FROM api_keys WHERE id = ?", (dead_key,)
+        )
+        assert dead_row["revoked_at"] == "2020-01-01T00:00:00+00:00"  # not re-stamped
+
+        # ...and re-registration succeeds
+        assert _register(client, auth_headers, _payload(dummy_module)).status_code == 201
+
+    def test_retire_unknown_name_404(self, client, auth_headers):
+        response = client.delete(
+            "/api/v1/providers/no_such_provider", headers=auth_headers
+        )
+        assert response.status_code == 404
+        assert response.get_json()["error"]["type"] == "ResourceNotFound"
+
+    def test_retire_refused_while_run_in_flight(
+        self, client, auth_headers, dummy_module
+    ):
+        """A status='running' provider_runs row blocks retire with 409;
+        once the row leaves 'running', retire succeeds."""
+        assert _register(client, auth_headers, _payload(dummy_module)).status_code == 201
+        run_id = str(uuid.uuid4())
+        _insert_run(run_id, "testprov", status="running")
+
+        refused = client.delete("/api/v1/providers/testprov", headers=auth_headers)
+        assert refused.status_code == 409
+        assert refused.get_json()["error"]["type"] == "ConflictError"
+        # the refused retire must not have touched the registry plane
+        assert client.get(
+            "/api/v1/providers/testprov", headers=auth_headers
+        ).status_code == 200
+
+        conn = _app_conn()
+        try:
+            conn.execute(
+                "UPDATE provider_runs SET status = 'failed', finished_at = ? "
+                "WHERE id = ?",
+                ("2026-01-01T00:00:00+00:00", run_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        allowed = client.delete("/api/v1/providers/testprov", headers=auth_headers)
+        assert allowed.status_code == 200
+        assert client.get(
+            "/api/v1/providers/testprov", headers=auth_headers
+        ).status_code == 404
+
