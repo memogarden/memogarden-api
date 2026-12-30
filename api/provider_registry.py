@@ -467,6 +467,106 @@ def set_scope_policy(name: str, policy: dict | None) -> dict:
     return get_provider(name)
 
 
+def retire_provider(name: str) -> dict:
+    """Retire a provider: hard-delete its registry rows and revoke the
+    keys its enrollments minted (api#117).
+
+    Ruled semantics (api#117 decision of record):
+    - Hard delete, not tombstone — no DDL, no status column (precedent:
+      the 2026-12-30 satellite retirement was performed by hand exactly
+      this way; phase2-smoke finding F5).
+    - Cascade: the providers row and its provider_accounts rows are
+      DELETEd (subordinate registry rows); the HACM credentials the
+      accounts reference are operator-managed and stay untouched
+      (remove_account precedent, INV-2). Every api_keys row minted by
+      the provider's enrollments is revoked — revoked_at stamped, never
+      deleted; only rows still live (revoked_at IS NULL) are touched,
+      and keys_revoked lists exactly those (an already-revoked row keeps
+      its first stamp and is not re-listed).
+    - Refused while a run is in flight: a provider_runs row with
+      status='running' for the name raises LockConflictError (409).
+      The running-row check and every write happen in ONE transaction
+      under _RUNS_LOCK + core.write_txn() — the serialization claim_run
+      uses — so a run cannot claim mid-retire.
+    - Pending enrollments for the name are left alone (inert; TTL
+      expiry; the operator can reject them from the console).
+    - Audit trail = the preserved rows (provider_runs, enrollments,
+      revoked api_keys) + one logger.warning line. Registry-plane verbs
+      log only; write_verb_audit is a semantic-plane convention — no
+      Action facts are minted.
+
+    The name is freed on success: get_provider 404s (which is enrollment
+    intake's free-name oracle) and re-registration succeeds.
+
+    Returns:
+        {"retired": name, "accounts_removed": <n>,
+         "keys_revoked": [{"id", "name"}, ...]}
+
+    Raises:
+        ResourceNotFound: Unknown provider name
+        LockConflictError: A run is in flight for this provider
+    """
+    now = isodatetime.now()
+    with _RUNS_LOCK, get_core() as core, core.write_txn():
+        row = core._conn.execute(
+            "SELECT name FROM providers WHERE name = ?", (name,)
+        ).fetchone()
+        if row is None:
+            raise ResourceNotFound(
+                f"provider '{name}' is not registered", {"name": name}
+            )
+
+        running = core._conn.execute(
+            """SELECT id FROM provider_runs
+               WHERE provider_name = ? AND status = 'running'""",
+            (name,),
+        ).fetchone()
+        if running is not None:
+            raise LockConflictError(
+                f"provider '{name}' has a run in progress — retire once it finishes",
+                {"name": name},
+            )
+
+        key_rows = core._conn.execute(
+            """SELECT DISTINCT api_key_id FROM enrollments
+               WHERE provider_name = ? AND api_key_id IS NOT NULL""",
+            (name,),
+        ).fetchall()
+        keys_revoked = []
+        for key_row in key_rows:
+            cursor = core._conn.execute(
+                "UPDATE api_keys SET revoked_at = ? "
+                "WHERE id = ? AND revoked_at IS NULL",
+                (now, key_row["api_key_id"]),
+            )
+            if cursor.rowcount:
+                minted = core._conn.execute(
+                    "SELECT name FROM api_keys WHERE id = ?",
+                    (key_row["api_key_id"],),
+                ).fetchone()
+                keys_revoked.append(
+                    {
+                        "id": key_row["api_key_id"],
+                        "name": minted["name"] if minted else None,
+                    }
+                )
+
+        accounts_removed = core._conn.execute(
+            "DELETE FROM provider_accounts WHERE provider_name = ?", (name,)
+        ).rowcount
+        core._conn.execute("DELETE FROM providers WHERE name = ?", (name,))
+
+    logger.warning(
+        "Provider retired: %s (accounts_removed=%d, keys_revoked=%s)",
+        name, accounts_removed, [k["name"] or k["id"] for k in keys_revoked],
+    )
+    return {
+        "retired": name,
+        "accounts_removed": accounts_removed,
+        "keys_revoked": keys_revoked,
+    }
+
+
 def _row_to_account(row) -> dict:
     """Convert a provider_accounts row to an API manifest dict (RFC-012)."""
     try:

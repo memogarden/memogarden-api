@@ -83,6 +83,34 @@ def update_provider(name: str, data: UpdateProviderRequest):
     return jsonify(provider_registry.update_provider(name, data))
 
 
+@providers_bp.delete("/<name>")
+def retire_provider(name: str):
+    """Retire a provider — hard delete of its registry rows (api#117).
+
+    Operator-gated (JWT only; API keys are never accepted): retiring
+    ingestion code and revoking the keys it minted is a trust act
+    (RFC-015 §2.1 #6 / RFC-010 D1) — the same gate as POST ""
+    registration.
+
+    The providers row and its provider_accounts rows are removed (the
+    HACM credentials they reference stay operator-managed); every
+    api_key minted by the provider's enrollments is revoked (revoked_at
+    stamped, rows preserved). Run history and enrollment records are
+    kept — the preserved rows plus the server warning line are the audit
+    trail. Refused with 409 while a run is in flight. The name is freed:
+    re-registration and enrollment intake both work again.
+
+    Returns:
+        200: {"retired": <name>, "accounts_removed": <n>,
+              "keys_revoked": [{"id", "name"}, ...]}
+        401: Not operator-authenticated (JWT required)
+        404: Unknown provider
+        409: A run is in flight for this provider
+    """
+    _authenticate_jwt()
+    return jsonify(provider_registry.retire_provider(name))
+
+
 @providers_bp.get("/<name>/runs")
 def list_provider_runs(name: str):
     """List recent runs for a provider, newest first (RFC-015 §3.2).
