@@ -7,10 +7,10 @@ Request envelope:
     {"op": "create", "type": "Contact", "data": {...}}
 
 Response envelope (success):
-    {"ok": true, "actor": "usr_xxx", "timestamp": "...", "result": {...}}
+    {"ok": true, "actor": "<username or core_<agent uuid>>", "timestamp": "...", "result": {...}}
 
 Response envelope (error):
-    {"ok": false, "actor": "usr_xxx", "timestamp": "...", "error": {...}}
+    {"ok": false, "actor": "<username or core_<agent uuid>>", "timestamp": "...", "error": {...}}
 """
 
 import re
@@ -69,7 +69,10 @@ class GetRequest(SemanticRequest):
 
     Per RFC-005:
     - get: to obtain. Retrieve by identifier
-    UUID prefix indicates target type (soil_, core_, rel_)
+    UUID prefix indicates target type (soil_, core_) — `rel_` does not
+    exist: relations carry their storage plane's prefix (Core
+    `user_relation` rows come back `core_`-prefixed, Soil
+    `system_relation` rows `soil_`-prefixed). A `rel_*` target 404s.
     """
     op: Literal["get", "get_relation"] = "get"  # type: ignore[var-annotated]
     target: str = Field(..., description="UUID of the target (with or without prefix)")
@@ -488,7 +491,8 @@ class SearchRequest(SemanticRequest):
     - fuzzy: Text matching with typo tolerance (SQLite LIKE)
     - auto: System chooses based on query characteristics
     - lexical: FTS5 full-text over fact data, BM25-ranked (api#95 Phase 1);
-      entity matches still use LIKE. `semantic` remains reserved (RFC-005).
+      entity matches still use LIKE. `semantic`/`hybrid` are live (search
+      subsystem, api#95/#91/#96) — see the `strategy` field.
 
     Continuation tokens enable pagination for large result sets.
     """
@@ -837,7 +841,7 @@ class SemanticResponse(BaseModel):
     """
 
     ok: bool = Field(..., description="True if operation succeeded, false otherwise")
-    actor: str = Field(..., description="Actor UUID (usr_xxx or agt_xxx)")
+    actor: str = Field(..., description="Actor: username or core_<agent uuid> (RFC-010)")
     timestamp: str = Field(..., description="ISO 8601 timestamp string")
     result: dict[str, Any] | None = Field(default=None, description="Operation result (on success)")
     error: dict[str, Any] | None = Field(default=None, description="Error details (on failure)")
