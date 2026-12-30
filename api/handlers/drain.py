@@ -64,9 +64,15 @@ Agent mint). Lookups ride the type-agnostic
 - ``duplicate`` — create replay against an existing mapping; idempotent
   success, carries the same global uuid. In-batch replays resolve the
   same way (same-connection reads + the in-batch overlay).
-- ``deferred`` — a relation target is not yet drained; the record was
-  NOT applied (deferred = no partial application). The SDK retries it in
-  a later batch.
+- ``deferred`` — something the record needs is not yet drained; the
+  record was NOT applied (deferred = no partial application). The SDK
+  retries it in a later batch. Producers: a relation target (either
+  lane), and — tada#10 — an amend/retire whose OWN target is completely
+  unmapped (no entity holds the address at all: the create it addresses
+  has not drained yet — the composer's done-inside-the-unflushed-window
+  shape). Own-target defers ride the memogarden#35 defer ledger, which
+  heals them when the create lands and converts a never-resolving defer
+  to the terminal ``rejected`` past the consecutive-flush threshold.
 - ``rejected`` — validation failure; reason carries the problem.
 
 Per-record atomicity: each record applies or fails independently; the
@@ -357,9 +363,10 @@ def _defer_accounting(app_id: str, rec, result: dict, batch_id) -> dict:
             _defer_ledger.pop(key, None)
         return result
 
-    # The deferred reason format is pinned by both lanes' clean-miss
-    # branch (the only producer of deferred verdicts); recover the
-    # target for the ledger + terminal reason from it.
+    # The deferred reason format is pinned by every producer — the two
+    # lanes' relation resolvers and, since tada#10, the entity lane's
+    # own-target miss sites (completely-unmapped amend/retire); recover
+    # the target for the ledger + terminal reason from it.
     reason = result.get("reason") or ""
     target = (
         reason[len(_DEFER_REASON_PREFIX):]
@@ -1602,6 +1609,64 @@ def _find_retired_entity(
     return row, None
 
 
+def _address_is_held(core, app_id: str, internal_uuid: str) -> bool:
+    """Whether ANY entity — live or superseded, any drainable type, any
+    source app — holds this clientRef address (the tada#10 defer
+    carve-out's exists-but-foreign test).
+
+    The drain lane's own lookups are deliberately scoped: find_by_ref is
+    type-agnostic but live-only, and the adopt / retired-replay lookups
+    are type-filtered AND source-filtered (data.source = app_id —
+    another app's row must never be adoptable through this app's
+    drain). At the complete-miss site those scoped lookups cannot tell
+    "never drained, may still heal" (the tada#10 composer window: the
+    create lands on a later flush and the deferred amend/retire
+    resolves) from "an entity the record can never touch already holds
+    the address" (it exists under a different type than the record's
+    rtype, under another app's natural key, or as a superseded row —
+    none of those ever resolve into the record's hands). The probe
+    answers exactly that question, deliberately UNFILTERED: a held
+    address keeps today's terminal rejected (it cannot heal, so a defer
+    would only delay the dead letter); a completely-unheld address
+    defers into the #35 ledger.
+
+    Two shapes, both superseded-aware: the refs stamp (type-agnostic —
+    the lane's own mapping key, live and retired), then the importer
+    natural key source_id with NO type and NO source filter (the adopt
+    key minus both scoping filters; find_by_data is per-type, so this
+    iterates DRAINABLE_ENTITY_TYPES — the types a drain record can
+    name, hence the types a healing create could mint or adopt
+    through). Ambiguity (ValueError) counts as held — it is already a
+    terminal rejected on the live side, never a defer. The error path
+    only (both call sites sit after every scoped lookup missed), so the
+    extra queries never run on the mapped fast path.
+    """
+    try:
+        if (
+            core.entity.find_by_ref(
+                app_id, internal_uuid, include_superseded=True
+            )
+            is not None
+        ):
+            return True
+    except ValueError:
+        return True
+    for entity_type in sorted(DRAINABLE_ENTITY_TYPES):
+        try:
+            if (
+                core.entity.find_by_data(
+                    entity_type,
+                    {"source_id": internal_uuid},
+                    include_superseded=True,
+                )
+                is not None
+            ):
+                return True
+        except ValueError:
+            return True
+    return False
+
+
 def _apply_forget_mechanics(core, entity_id: str) -> None:
     """handle_forget's exact writes (api/handlers/core.py:532-535), the
     retire op's application: a bare ``Tombstone`` entity, then
@@ -1807,12 +1872,20 @@ def handle_drain(body) -> dict:
                     try:
                         current = core.entity.get_by_id(internal_uuid)
                     except ResourceNotFound:
+                        # tada#10: a global-uuid address no entity holds
+                        # is a completely-unmapped own-target miss —
+                        # deferred into the #35 ledger with the same
+                        # reason shape as the ref-keyed miss below
+                        # (uniform own-target semantics; the threshold
+                        # conversion is the terminal backstop, which is
+                        # the honest outcome here: Core mints global
+                        # uuids, so no later record can ever mint at a
+                        # client-named one).
                         results[idx] = _result(
                             internal_uuid,
-                            "rejected",
+                            "deferred",
                             reason=(
-                                f"{op} for unknown global uuid: "
-                                f"{internal_uuid}"
+                                f"{_DEFER_REASON_PREFIX}{internal_uuid}"
                             ),
                         )
                         continue
@@ -1895,10 +1968,25 @@ def handle_drain(body) -> dict:
 
                 # Mapping resolution first: a create replay is a
                 # duplicate (idempotent confirmation, relations already
-                # stored — skip resolution entirely); an amend without a
-                # mapping is a rejected (spec: records drain in
-                # dependency order, so amend-before-create cannot happen
-                # in a correct SDK stream).
+                # stored — skip resolution entirely). An amend/retire
+                # without a mapping used to be a terminal rejected on
+                # the theory that records drain in dependency order, so
+                # "amend-before-create cannot happen in a correct SDK
+                # stream" — an assumption tada#10 falsified for real:
+                # the composer's done path emits [pair, retire] while
+                # the create is still sitting unflushed in the capture
+                # window, so the retire drains BEFORE its own create
+                # and the terminal reject left the conversion
+                # half-applied (completed Event, task stuck live). A
+                # completely-unmapped own-target miss is now a DEFERRED
+                # (below): the #35 ledger heals it when the create
+                # lands on a later flush and converts a never-resolving
+                # defer to the terminal rejected past the
+                # consecutive-flush threshold. An address that IS held
+                # — by an entity the record cannot touch (wrong type,
+                # another app's source, a superseded row) — keeps the
+                # terminal rejected (exists-but-foreign; it can never
+                # heal).
                 existing = entity_overlay.get(internal_uuid)
                 if existing is None:
                     found = core.entity.find_by_ref(body.app_id, internal_uuid)
@@ -1956,13 +2044,26 @@ def handle_drain(body) -> dict:
                     )
                     continue
                 if op == "amend" and existing is None:
+                    # tada#10: completely-unmapped (nothing holds the
+                    # address in any form) → deferred into the #35
+                    # ledger; exists-but-foreign (held by an entity this
+                    # record can never touch — wrong type, another
+                    # app's source, a superseded row) → the terminal
+                    # rejected, unchanged.
+                    if _address_is_held(core, body.app_id, internal_uuid):
+                        results[idx] = _result(
+                            internal_uuid,
+                            "rejected",
+                            reason=(
+                                "amend for unknown internal uuid (no "
+                                "prior drained create)"
+                            ),
+                        )
+                        continue
                     results[idx] = _result(
                         internal_uuid,
-                        "rejected",
-                        reason=(
-                            "amend for unknown internal uuid (no "
-                            "prior drained create)"
-                        ),
+                        "deferred",
+                        reason=f"{_DEFER_REASON_PREFIX}{internal_uuid}",
                     )
                     continue
                 if op == "retire":
@@ -1970,9 +2071,14 @@ def handle_drain(body) -> dict:
                         # No live target: the record may be a REPLAY of
                         # an already-settled retire — the superseded-
                         # aware lookup finds the row the first
-                        # application retired. A miss is a genuine
-                        # unknown (nothing live or retired holds this
-                        # identity).
+                        # application retired. A miss here splits
+                        # (tada#10): a completely-unmapped identity —
+                        # nothing live or retired holds this address at
+                        # all — is the composer-window shape and DEFERS
+                        # into the #35 ledger (the create it addresses
+                        # may land on a later flush); an address HELD by
+                        # an entity the record cannot touch keeps the
+                        # terminal rejected (it can never heal).
                         retired, ambiguity = _find_retired_entity(
                             core, body.app_id, internal_uuid, rtype
                         )
@@ -1990,13 +2096,20 @@ def handle_drain(body) -> dict:
                                 ),
                             )
                             continue
+                        if _address_is_held(core, body.app_id, internal_uuid):
+                            results[idx] = _result(
+                                internal_uuid,
+                                "rejected",
+                                reason=(
+                                    "retire for unknown internal uuid (no "
+                                    "prior drained create)"
+                                ),
+                            )
+                            continue
                         results[idx] = _result(
                             internal_uuid,
-                            "rejected",
-                            reason=(
-                                "retire for unknown internal uuid (no "
-                                "prior drained create)"
-                            ),
+                            "deferred",
+                            reason=f"{_DEFER_REASON_PREFIX}{internal_uuid}",
                         )
                         continue
                     current = core.entity.get_by_id(existing)

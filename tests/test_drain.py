@@ -313,12 +313,21 @@ class TestDrainAmend:
         # the amend payload omits relations — the created ones survive
         assert data["relations"][0]["target"].startswith("core_")
 
-    def test_amend_before_create_rejected(self, client, app_key):
+    def test_amend_before_create_deferred(self, client, app_key):
+        """tada#10: an amend addressing a never-drained create — the
+        composer's done-inside-the-unflushed-window shape, the false
+        "amend-before-create cannot happen in a correct SDK stream"
+        assumption — DEFERS instead of terminal-rejecting. The #35
+        ledger heals it when the create lands (heal path pinned in
+        TestDrainOwnTargetDefer) and converts past the threshold when
+        it never does. A deferred record mints nothing."""
         result = _drain(
             client, app_key, _batch([_amend("u-ghost", {"label": "x"})])
         ).get_json()["results"][0]
-        assert result["status"] == "rejected"
-        assert "unknown internal uuid" in result["reason"]
+        assert result["status"] == "deferred"
+        assert result["reason"] == (
+            "relation target not yet drained: u-ghost"
+        )
         assert _entity_by_ref(APP, "u-ghost") is None
 
     def test_amend_type_mismatch_rejected(self, client, app_key):
@@ -2328,16 +2337,30 @@ class TestDrainRetire:
             assert result["global_uuid"] == global_uuid
         assert _tombstone_count() == 1
 
-    def test_retire_unknown_internal_uuid_rejected(self, client, app_key):
+    def test_retire_unknown_internal_uuid_deferred(self, client, app_key):
+        """tada#10: a retire for a completely-unmapped internal uuid —
+        the composer-window done, the conversion half-applier — defers
+        into the #35 ledger instead of terminal-rejecting (the heal path
+        is pinned in TestDrainOwnTargetDefer below). Nothing minted,
+        nothing superseded by a deferred record."""
         response = _drain(
             client, app_key, _batch([_retire("never-drained", rtype="Task")])
         )
         result = response.get_json()["results"][0]
-        assert result["status"] == "rejected"
-        # the dead-letter taxonomy needle ("unknown internal uuid")
-        assert "unknown internal uuid" in result["reason"]
+        assert result["status"] == "deferred"
+        assert result["reason"] == (
+            "relation target not yet drained: never-drained"
+        )
+        assert _entity_by_ref(APP, "never-drained") is None
 
-    def test_retire_unknown_global_uuid_rejected(self, client, app_key):
+    def test_retire_unknown_global_uuid_deferred(self, client, app_key):
+        """tada#10, the global-uuid address form: a retire naming a
+        core_ uuid no entity holds defers with the same reason shape —
+        the address itself rides the ledger's target recovery. It can
+        never self-heal (Core mints global uuids; no later record mints
+        at a client-named one), so the threshold conversion is the
+        terminal backstop — but the verdict family is the uniform
+        own-target miss."""
         response = _drain(
             client,
             app_key,
@@ -2346,8 +2369,11 @@ class TestDrainRetire:
             ),
         )
         result = response.get_json()["results"][0]
-        assert result["status"] == "rejected"
-        assert "unknown global uuid" in result["reason"]
+        assert result["status"] == "deferred"
+        assert result["reason"] == (
+            "relation target not yet drained: "
+            "core_00000000-0000-4000-8000-000000000000"
+        )
 
     def test_retire_with_nonempty_payload_rejected(self, client, app_key):
         """A retire carries no data — a non-empty payload is a caller
@@ -2931,3 +2957,180 @@ class TestDrainDeferAccounting:
         # nothing (same posture as the plain deferred lane)
         assert _entity_by_ref(APP, "u-dep") is None
 
+
+
+# ============================================================================
+# Own-target defer (tada#10): an amend/retire whose OWN target is
+# completely unmapped — the composer's done-inside-the-unflushed-window
+# shape: the done emits [pair, retire] while the create is still sitting
+# unflushed, so the retire drains BEFORE its own create and the old
+# terminal reject left the conversion half-applied (completed Event, task
+# stuck live, re-done throwing effect_already_settled). The miss now
+# defers into the #35 ledger (heals when the create lands; terminal
+# reject past the threshold when it never does), while an address HELD by
+# an entity the record cannot touch (exists-but-foreign: wrong type,
+# another app's source, a superseded row) keeps the terminal reject.
+# ============================================================================
+
+
+class TestDrainOwnTargetDefer:
+    def _flush(self, client, app_key, records, batch_id):
+        return _status_map(
+            _drain(client, app_key, _batch(records, batch_id=batch_id))
+        )
+
+    def test_unmapped_retire_heals_when_create_drains(
+        self, client, app_key
+    ):
+        """The tada#10 heal path, end to end: batch1 retires a
+        never-drained uid → deferred (not a dead letter); batch2 drains
+        the create for the SAME internal uuid → the mapping mints;
+        batch3 re-flushes the SAME retire record → it resolves through
+        the refs stamp and supersedes the entity. No terminal reject
+        anywhere, and the heal clears the ledger."""
+        from api.handlers import drain as drain_module
+
+        b1 = self._flush(
+            client, app_key, [_retire("u-late", rtype="Task")], "b1"
+        )
+        assert b1["u-late"]["status"] == "deferred"
+        assert b1["u-late"]["reason"] == (
+            "relation target not yet drained: u-late"
+        )
+
+        b2 = self._flush(
+            client, app_key, [_create("u-late", type="Task")], "b2"
+        )
+        assert b2["u-late"]["status"] == "mapped"
+        global_uuid = b2["u-late"]["global_uuid"]
+
+        b3 = self._flush(
+            client, app_key, [_retire("u-late", rtype="Task")], "b3"
+        )
+        assert b3["u-late"]["status"] == "mapped"
+        assert b3["u-late"]["global_uuid"] == global_uuid
+        assert _entity_row(global_uuid)["superseded_by"] is not None
+
+        # the heal resolved the record: the ledger entry is gone, so no
+        # threshold conversion is pending behind the mapped verdict
+        assert drain_module._defer_ledger == {}
+
+    def test_unmapped_retire_converts_past_threshold(
+        self, client, app_key, monkeypatch
+    ):
+        """The ledger's terminal conversion covers the new own-target
+        defer: the same unmapped retire re-flushed past the threshold
+        (controlled like the #35 tests) exits as the terminal rejected
+        with the exact converted reason — the dead-letter chip's
+        trigger — and nothing was ever minted."""
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        rec = _retire("u-ghost", rtype="Task")
+        assert self._flush(client, app_key, [rec], "b1")[
+            "u-ghost"
+        ]["status"] == "deferred"
+        statuses = self._flush(client, app_key, [rec], "b2")
+        assert statuses["u-ghost"]["status"] == "rejected"
+        assert statuses["u-ghost"]["reason"] == (
+            "relation target never drained after repeated flushes: "
+            "u-ghost"
+        )
+        assert _entity_by_ref(APP, "u-ghost") is None
+
+    def test_unmapped_amend_converts_past_threshold(
+        self, client, app_key, monkeypatch
+    ):
+        """Same terminal conversion for the amend form of the
+        own-target miss (the amend's payload is what keys the ledger,
+        so a folded payload change resets the count exactly like the
+        #35 relation-target tests)."""
+        monkeypatch.setattr(settings, "drain_defer_reject_threshold", 2)
+        rec = _amend("u-ghost-amend", {"label": "x"})
+        assert self._flush(client, app_key, [rec], "b1")[
+            "u-ghost-amend"
+        ]["status"] == "deferred"
+        statuses = self._flush(client, app_key, [rec], "b2")
+        assert statuses["u-ghost-amend"]["status"] == "rejected"
+        assert statuses["u-ghost-amend"]["reason"] == (
+            "relation target never drained after repeated flushes: "
+            "u-ghost-amend"
+        )
+
+    def test_amend_held_by_wrong_type_importer_row_keeps_reject(
+        self, client, app_key, auth_headers
+    ):
+        """The exists-but-foreign carve-out (the probe's source_id leg):
+        the address IS held — an importer-era entity whose natural key
+        matches but whose type differs from the record's rtype — so the
+        amend keeps today's terminal reject instead of deferring into a
+        ledger it could never exit by healing."""
+        native = "native-held-wrong-type"
+        global_uuid = _seed_entity(client, auth_headers, "Task", native)
+        statuses = self._flush(
+            client,
+            app_key,
+            [_amend(native, {"rrule": "FREQ=DAILY"}, rtype="Recurrence")],
+            "b1",
+        )
+        assert statuses[native]["status"] == "rejected"
+        assert "unknown internal uuid" in statuses[native]["reason"]
+        # untouched, still live, still unstamped
+        assert _entity_row(global_uuid)["superseded_by"] is None
+        assert _entity_by_ref(APP, native) is None
+
+    def test_retire_held_by_wrong_type_importer_row_keeps_reject(
+        self, client, app_key, auth_headers
+    ):
+        """The carve-out on the retire miss site: a uid held by a
+        different-type importer row is exists-but-foreign — terminal
+        reject (today's verdict), never a defer."""
+        native = "native-held-wrong-type-retire"
+        global_uuid = _seed_entity(client, auth_headers, "Task", native)
+        statuses = self._flush(
+            client,
+            app_key,
+            [_retire(native, rtype="Recurrence")],
+            "b1",
+        )
+        assert statuses[native]["status"] == "rejected"
+        assert "unknown internal uuid" in statuses[native]["reason"]
+        assert _entity_row(global_uuid)["superseded_by"] is None
+
+    def test_amend_of_retired_refs_row_keeps_reject(
+        self, client, app_key
+    ):
+        """The carve-out on the probe's superseded-refs leg: amending a
+        uid whose holder was retired (live lookups miss by
+        construction, the probe's include_superseded refs lookup hits)
+        keeps the terminal reject — a retired row never heals back into
+        an amendable entity."""
+        _drain(client, app_key, _batch([_create("u-gone", type="Task")]))
+        created = _entity_by_ref(APP, "u-gone")
+        _drain(client, app_key, _batch([_retire("u-gone", rtype="Task")]))
+        assert _entity_row(created["uuid"])["superseded_by"] is not None
+
+        statuses = self._flush(
+            client, app_key, [_amend("u-gone", {"label": "x"})], "b1"
+        )
+        assert statuses["u-gone"]["status"] == "rejected"
+        assert "unknown internal uuid" in statuses["u-gone"]["reason"]
+
+    def test_foreign_source_holder_keeps_reject(self, client, app_key, auth_headers):
+        """The carve-out across the source boundary: the address is
+        held by an importer row whose data.source names ANOTHER app —
+        never adoptable through this app's drain (the natural key
+        includes source), and never deferred either: exists-but-foreign
+        keeps the terminal reject."""
+        foreign_uuid = _seed_entity(
+            client, auth_headers, "Task", "foreign-held-uid", source="other-app"
+        )
+        statuses = self._flush(
+            client,
+            app_key,
+            [_amend("foreign-held-uid", {"label": "x"}, rtype="Task")],
+            "b1",
+        )
+        assert statuses["foreign-held-uid"]["status"] == "rejected"
+        assert "unknown internal uuid" in statuses["foreign-held-uid"]["reason"]
+        # the foreign row is untouched, still unstamped
+        assert _entity_row(foreign_uuid)["superseded_by"] is None
+        assert _entity_by_ref(APP, "foreign-held-uid") is None

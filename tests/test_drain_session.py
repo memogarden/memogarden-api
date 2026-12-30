@@ -72,6 +72,18 @@ def _isolated_rate_limiter():
     enrollments_service.reset_rate_limiter()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_defer_ledger():
+    """Same per-test reset as test_drain.py — the #35 defer ledger is
+    in-memory process-global state, and since tada#10 this file's
+    own-target-miss tests produce deferred verdicts that enter it."""
+    from api.handlers import drain as drain_module
+
+    drain_module._defer_ledger.clear()
+    yield
+    drain_module._defer_ledger.clear()
+
+
 @pytest.fixture
 def platform_client(flask_app):
     """Test client with the platform surface forced on (config
@@ -666,7 +678,13 @@ class TestAmendByGlobalUuid:
             assert result["status"] == "mapped"
             assert result["global_uuid"] == target_uuid
 
-    def test_amend_unknown_global_uuid_rejected(self, bff):
+    def test_amend_unknown_global_uuid_deferred(self, bff):
+        """tada#10, the global-uuid address form: an amend naming a
+        core_ uuid no entity holds defers into the #35 ledger with the
+        same reason shape as the ref-keyed miss — the address rides the
+        ledger's target recovery, and the threshold conversion is the
+        terminal backstop (a client-named global uuid can never
+        self-heal; Core mints them)."""
         pc, csrf = bff
         response = _drain_session(
             pc,
@@ -682,8 +700,11 @@ class TestAmendByGlobalUuid:
             referer=_referer(),
         )
         result = response.get_json()["results"][0]
-        assert result["status"] == "rejected"
-        assert "unknown global uuid" in result["reason"]
+        assert result["status"] == "deferred"
+        assert result["reason"] == (
+            "relation target not yet drained: "
+            "core_00000000-0000-4000-8000-000000000000"
+        )
 
     def test_amend_global_uuid_type_mismatch_rejected(self, bff):
         """Protective reject, mirroring the ref-keyed amend: a record
@@ -949,13 +970,16 @@ class TestSessionLaneNativeUidAdopt:
         assert "rrule" not in entity["data"]
         assert "refs" not in entity["data"]
 
-    def test_amend_unknown_native_uid_rejected_unchanged(self, bff):
-        """No candidate at all: the pre-fix reject path is byte-identical
-        ("amend for unknown internal uuid (no prior drained create)") —
-        and an entity whose source does not match the draining app is no
-        candidate either (the natural key includes data.source = app_id;
-        another app's record must not be adoptable through tada's
-        drain)."""
+    def test_amend_unknown_native_uid_splits_defer_and_reject(self, bff):
+        """tada#10 splits the old blanket "unknown internal uuid" reject
+        on the native-uid amend: a COMPLETELY-unmapped uid (no entity
+        holds the address in any form) now DEFERS into the #35 ledger —
+        the composer-window heal — while an address HELD by an entity
+        the record cannot touch keeps the terminal rejected
+        (exists-but-foreign). The held case here: an importer row whose
+        data.source names ANOTHER app — the natural key includes
+        data.source = app_id, so it is no candidate and must never be
+        adoptable through tada's drain."""
         pc, csrf = bff
         foreign_uuid = _seed_importer_entity(
             pc, "Task", "foreign-native-uid", source="other-app"
@@ -972,8 +996,11 @@ class TestSessionLaneNativeUidAdopt:
             referer=_referer(),
         )
         results = response.get_json()["results"]
-        assert [r["status"] for r in results] == ["rejected", "rejected"]
-        assert "no prior drained create" in results[0]["reason"]
+        assert results[0]["status"] == "deferred"
+        assert results[0]["reason"] == (
+            "relation target not yet drained: no-such-native-uid"
+        )
+        assert results[1]["status"] == "rejected"
         assert "no prior drained create" in results[1]["reason"]
         # The foreign entity is untouched, still unstamped.
         entity = _importer_entity(foreign_uuid)
@@ -1033,7 +1060,10 @@ class TestSessionLaneRetire:
         assert result["status"] == "mapped"
         assert _importer_entity(target_uuid)["superseded_by"] is not None
 
-    def test_retire_unknown_rejected_on_session_lane(self, bff):
+    def test_retire_unknown_deferred_on_session_lane(self, bff):
+        """tada#10 on the session lane: a retire for a completely-
+        unmapped uid defers into the #35 ledger — same verdict family
+        as the app-key lane, the composer-window heal."""
         pc, csrf = bff
         response = _drain_session(
             pc,
@@ -1042,5 +1072,7 @@ class TestSessionLaneRetire:
             referer=_referer(),
         )
         result = response.get_json()["results"][0]
-        assert result["status"] == "rejected"
-        assert "unknown internal uuid" in result["reason"]
+        assert result["status"] == "deferred"
+        assert result["reason"] == (
+            "relation target not yet drained: u-never"
+        )
