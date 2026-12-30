@@ -151,6 +151,30 @@ class TestVerifyFastPath:
         assert response.status_code == 401
         assert len(bcrypt_calls) == 1  # the id-matched row only — no fallback
 
+    def test_out_of_window_tamper_rejected(
+        self, client, auth_headers, test_user_app, app_conn, bcrypt_calls
+    ):
+        # api#114: bcrypt's 72-byte window used to leave the last 37
+        # secret chars hash-invisible — a beyond-window flip still
+        # authenticated. With the sha256 pre-hash every input byte feeds
+        # the hash, so flipping the LAST secret char (secret index 63 ==
+        # string index 108) now 401s. The tamper keeps the secret
+        # hex-valid, so the id still routes: exactly one verify (the
+        # dual-verify happens INSIDE verify_password; this fixture
+        # counts verify_api_key wrapper calls).
+        data = _mint_key(client, auth_headers)
+        key = data["key"]
+        assert len(key) == 109
+        flipped = "0" if key[108] != "0" else "1"
+        wrong_secret = key[:108] + flipped
+        # a decoy the legacy walk would try after the hash mismatch
+        _insert_key(app_conn, test_user_app["id"], secret.generate_api_key())
+
+        response = client.get("/auth/me", headers={"X-API-Key": wrong_secret})
+
+        assert response.status_code == 401
+        assert len(bcrypt_calls) == 1  # the id-matched row only — no fallback
+
     def test_legacy_key_authenticates_via_walk(
         self, client, test_user_app, app_conn, bcrypt_calls
     ):
