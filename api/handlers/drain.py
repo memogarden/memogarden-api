@@ -131,14 +131,16 @@ item-typed entries — and the fact lane's dependency on the entity lane
 runs through PERSISTED lookups ONLY, never in-batch: entity mints land
 in the later pass, so a not-yet-drained entity target defers to a later
 batch exactly like every other cross-batch ordering case. ``type =
-"Relation"`` records (op ``retarget``) move one edge in one soil txn:
-``source`` / ``to_target`` resolve as fact refs, ``from_target`` as an
-entity ref (superseded-aware); the (kind, source, from) edge is deleted
-if present (raw SQL — the unexplain precedent; ``sysrel_change_delete``
-logs it) and the (kind, source, to) edge inserted via the idempotent
-``create_relation`` — ``mapped`` when inserted, ``duplicate`` when the
-to-edge already existed (replay). Retarget idempotency is
-existence-based; no ref is stored on the edge.
+"Relation"`` records (ops ``retarget``/``remove``) edit one edge in one
+soil txn: retarget moves it (the (kind, source, from) edge is deleted if
+present — raw SQL, the unexplain precedent; ``sysrel_change_delete``
+logs it — and the (kind, source, to) edge inserted via the idempotent
+``create_relation``; ``mapped`` when inserted, ``duplicate`` when the
+to-edge already existed), remove deletes the (kind, source, from) edge
+outright (``mapped`` when present-and-deleted, ``duplicate`` with no
+write when already gone — api#119). ``source`` / ``to_target`` resolve
+as fact refs, ``from_target`` as an entity ref (superseded-aware).
+Idempotency is existence-based; no ref is stored on the edge.
 
 Retire effect (the 2026-12-17 lane-completion slice): records with
 ``op = "retire"`` end an entity in Core's own grammar — the Task grammar
@@ -260,11 +262,25 @@ _FACT_PAYLOAD_FIELDS = frozenset(
 _RELATION_TARGET_TYPES = frozenset({"item", "entity"})
 
 # tada#7 (contract §4c): the retarget record's closed payload shape —
-# the one op Relation records support.
+# edge move: the from-edge dies, a to-edge is inserted.
 _RETARGET_OP = "retarget"
 _RELATION_PAYLOAD_FIELDS = frozenset(
     {"relation_type", "source", "from_target", "to_target"}
 )
+
+# api#119: op ``remove`` — delete the (relation_type, source, from_target)
+# edge outright; no to_target (a remove has no destination edge).
+_REMOVE_OP = "remove"
+_RELATION_REMOVE_PAYLOAD_FIELDS = frozenset(
+    {"relation_type", "source", "from_target"}
+)
+
+# Per-op closed payload field-sets; an op outside this map is a caller
+# bug, loud per-record rejected.
+_RELATION_PAYLOAD_FIELDS_BY_OP = {
+    _RETARGET_OP: _RELATION_PAYLOAD_FIELDS,
+    _REMOVE_OP: _RELATION_REMOVE_PAYLOAD_FIELDS,
+}
 
 # Request-size guard for the sync worker (unspecified in the spec; the
 # SDK chunks its drain_log into batches well below this).
@@ -1075,9 +1091,11 @@ def _process_fact_record(
 
 def _validate_relation_record(rec, app_id: str) -> tuple[str | None, dict | None]:
     """Structural + field validation for one Relation record (tada#7
-    contract §4c). Exactly one op (``retarget``) and a closed payload of
-    four non-empty string fields — anything else is a caller bug, loud
-    per-record rejected. Same (reason, parsed) contract as
+    contract §4c; api#119 adds op ``remove``). op ∈ {retarget, remove},
+    each with its own closed payload of non-empty string fields
+    (retarget: 4 fields incl. to_target; remove: 3, no to_target — a
+    remove has no destination edge) — anything else is a caller bug,
+    loud per-record rejected. Same (reason, parsed) contract as
     _validate_fact_record.
     """
     if not isinstance(rec, dict):
@@ -1096,11 +1114,17 @@ def _validate_relation_record(rec, app_id: str) -> tuple[str | None, dict | None
         )
 
     op = rec.get("op")
-    if op != _RETARGET_OP:
+    payload_fields = _RELATION_PAYLOAD_FIELDS_BY_OP.get(op)
+    if payload_fields is None:
         return (
-            f"relation records support only op {_RETARGET_OP!r} "
-            "(edge moves; edges are not facts or entities to mint), "
-            f"got {op!r}",
+            "relation records support only ops {} (retarget moves an "
+            "edge; remove deletes one; edges are not facts or entities "
+            "to mint), got {!r}".format(
+                ", ".join(
+                    repr(o) for o in sorted(_RELATION_PAYLOAD_FIELDS_BY_OP)
+                ),
+                op,
+            ),
             None,
         )
 
@@ -1108,20 +1132,20 @@ def _validate_relation_record(rec, app_id: str) -> tuple[str | None, dict | None
     if not isinstance(payload, dict):
         return "payload must be an object", None
 
-    unknown = sorted(set(payload) - _RELATION_PAYLOAD_FIELDS)
+    unknown = sorted(set(payload) - payload_fields)
     if unknown:
         return (
             "unknown payload field(s): {} (allowed: {})".format(
-                ", ".join(unknown), ", ".join(sorted(_RELATION_PAYLOAD_FIELDS))
+                ", ".join(unknown), ", ".join(sorted(payload_fields))
             ),
             None,
         )
-    for key in sorted(_RELATION_PAYLOAD_FIELDS):
+    for key in sorted(payload_fields):
         value = payload.get(key)
         if not isinstance(value, str) or not value:
             return f"payload.{key} must be a non-empty string", None
 
-    return None, {"internal_uuid": internal_uuid, "payload": payload}
+    return None, {"internal_uuid": internal_uuid, "payload": payload, "op": op}
 
 
 def _process_relation_record(
@@ -1132,24 +1156,31 @@ def _process_relation_record(
     overlay: dict,
     entity_overlay: dict,
 ) -> dict:
-    """One Relation record (op ``retarget``, tada#7 contract §4c/§5, P6)
-    inside the soil write txn: move the (kind, source, from_target) edge
-    to (kind, source, to_target) — delete if present (raw SQL, the
-    unexplain precedent; ``sysrel_change_delete`` logs it), insert via
-    the idempotent ``create_relation`` unless present.
+    """One Relation record (ops ``retarget``/``remove``, tada#7 contract
+    §4c/§5 P6; api#119 adds remove) inside the soil write txn.
+
+    retarget: move the (kind, source, from_target) edge to (kind, source,
+    to_target) — delete if present (raw SQL, the unexplain precedent;
+    ``sysrel_change_delete`` logs it), insert via the idempotent
+    ``create_relation`` unless present. remove: delete the (kind, source,
+    from_target) edge outright — the from-edge dies and nothing replaces
+    it.
 
     Ref grammar (P3): ``source`` and ``to_target`` are FACT refs (the
     fact resolver); ``from_target`` is an ENTITY ref — the live-phase
     edge it removes points at the Task entity, whose stored form is the
     plain uuid (the W1 item→entity grammar). Verdicts: unresolvable
-    source / to_target defer or reject per the fact resolver; an
-    unresolvable from_target is a REJECTED (the note cannot have been
-    parented to a target that never drained — a defer would retry
-    forever). Idempotency is EXISTENCE-based (P6: no ref is stored on
-    the edge): a replay finds the to-edge already present and reports
-    duplicate without writing. The result carries
-    ``global_uuid = <note soil uuid>`` either way (the client's settle
-    path expects one on fact-lane records).
+    source (and retarget's to_target) defer or reject per the fact
+    resolver; an unresolvable from_target is a REJECTED (the note cannot
+    have been parented to a target that never drained — a defer would
+    retry forever). Idempotency is EXISTENCE-based (P6: no ref is stored
+    on the edge): a retarget replay finds the to-edge already present
+    and reports duplicate without writing; a remove replay finds the
+    from-edge already gone and reports duplicate without writing (api#119
+    — no delta, no hash churn). Every result carries
+    ``global_uuid = <note soil uuid>`` (the client's settle path expects
+    one on fact-lane records). The relation lane is delta-silent for
+    both ops (retarget precedent, unchanged).
     """
     reason, parsed = _validate_relation_record(rec, app_id)
     if reason is not None:
@@ -1162,20 +1193,26 @@ def _process_relation_record(
     internal_uuid = parsed["internal_uuid"]
     payload = parsed["payload"]
     kind = payload["relation_type"]
+    op = parsed["op"]
 
-    # Resolve all three refs BEFORE any write (deferred = no partial
-    # application). source/to_target ride the fact overlay (a same-batch
-    # Event mint precedes the retarget in the conversion order); the
-    # entity overlay is empty for the whole fact pass, so from_target
-    # resolves through PERSISTED state only — the live row first, the
-    # superseded-row fallback second (a retarget replayed after the
-    # same-batch retire still resolves).
+    # Resolve all refs BEFORE any write (deferred = no partial
+    # application). source (and retarget's to_target) ride the fact
+    # overlay (a same-batch Event mint precedes the relation record in
+    # the conversion order); the entity overlay is empty for the whole
+    # fact pass, so from_target resolves through PERSISTED state only —
+    # the live row first, the superseded-row fallback second (a record
+    # replayed after the same-batch retire still resolves).
     source, failure = _resolve_fact_relation_target(
         soil, app_id, payload["source"], overlay
     )
     if source is None:
         status, reason = failure
         return _result(internal_uuid, status, reason=reason)
+    if op == _REMOVE_OP:
+        return _remove_relation_edge(
+            soil, core, app_id, internal_uuid, kind, payload, source,
+            entity_overlay,
+        )
     to_uuid, failure = _resolve_fact_relation_target(
         soil, app_id, payload["to_target"], overlay
     )
@@ -1228,6 +1265,54 @@ def _process_relation_record(
             evidence=None,
             metadata=None,
         )
+    )
+    return _result(internal_uuid, "mapped", global_uuid=source)
+
+
+def _remove_relation_edge(
+    soil,
+    core,
+    app_id: str,
+    internal_uuid,
+    kind: str,
+    payload: dict,
+    source: str,
+    entity_overlay: dict,
+) -> dict:
+    """api#119 op ``remove`` tail: resolve the entity ref, probe the
+    (kind, source, target) edge, delete it when present. Verdicts:
+    unresolvable from_target rejected (the retarget strictness verbatim
+    — the edge cannot have existed against a never-drained target, and a
+    defer would retry forever); edge PRESENT → deleted → mapped; edge
+    ABSENT → duplicate with NO write of any kind (existence-based
+    idempotency, the retarget P6 pattern: no delta, no hash churn).
+    global_uuid = source either way (the client settles against the note
+    fact's identity). No delta emission — the relation lane is
+    delta-silent (retarget precedent)."""
+    from_uuid, failure = _resolve_relation_target(
+        core, app_id, payload["from_target"], entity_overlay
+    )
+    if from_uuid is None:
+        _status, reason = failure
+        return _result(internal_uuid, "rejected", reason=reason)
+
+    # Probe/delete the stored item→entity form: (prefixed fact source,
+    # PLAIN entity target) — strip the resolver's core_ prefix (the
+    # retarget probe/delete precedent, drain _process_relation_record).
+    target = uid.strip_prefix(from_uuid)
+    existing = soil._get_connection().execute(
+        "SELECT uuid FROM system_relation "
+        "WHERE kind = ? AND source = ? AND target = ?",
+        (kind, source, target),
+    ).fetchone()
+    if existing is None:
+        # Replay of an already-applied remove: no write of any kind.
+        return _result(internal_uuid, "duplicate", global_uuid=source)
+
+    soil._get_connection().execute(
+        "DELETE FROM system_relation WHERE kind = ? AND source = ? "
+        "AND target = ?",
+        (kind, source, target),
     )
     return _result(internal_uuid, "mapped", global_uuid=source)
 

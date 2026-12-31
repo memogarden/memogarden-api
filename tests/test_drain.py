@@ -18,7 +18,10 @@ tada#7 (notes-carrier contract §4-§5): fact relation ops — relation
 entries gain an optional target_type (entity-typed entries store the W1
 item→entity grammar), note edits supersede via payload.supersedes (P5
 adopt bypass), and type=Relation records retarget one edge with
-existence-based idempotency.
+existence-based idempotency. api#119 adds the Relation ``remove`` op:
+a closed 3-field payload deletes the (relation_type, source,
+from_target) edge — mapped when present-and-deleted, duplicate with no
+write when already gone, rejected on an unresolvable from_target.
 """
 
 import json
@@ -1470,6 +1473,21 @@ def _retarget(internal_uuid, source, from_target, to_target):
     }
 
 
+def _remove(internal_uuid, source, from_target):
+    """The Relation remove wire shape (api#119): the CLOSED 3-field
+    payload — no to_target (a remove has no destination edge)."""
+    return {
+        "internal_uuid": internal_uuid,
+        "type": "Relation",
+        "op": "remove",
+        "payload": {
+            "relation_type": "contained_by",
+            "source": source,
+            "from_target": from_target,
+        },
+    }
+
+
 def _sysrel_change_rows():
     """The system_relation rows of the soil change_log in seq order —
     the retarget leaves exactly one delete + one insert row."""
@@ -2005,6 +2023,395 @@ class TestDrainRelationTargetType:
         result = _drain(client, app_key, _batch([rec])).get_json()["results"][0]
         assert result["status"] == "rejected"
         assert "op" in result["reason"] and "retarget" in result["reason"]
+
+
+class TestDrainRelationRemove:
+    """api#119: Relation op ``remove`` deletes the (relation_type,
+    source, from_target) edge outright — closed 3-field payload (no
+    to_target), retarget's resolution order (source via the fact
+    resolver: defer/reject per the ledger; from_target via the entity
+    resolver: REJECTED when unresolvable), probe-then-delete raw SQL,
+    EXISTENCE-based idempotency (replay = duplicate, no write), verdict
+    vocabulary mapped/duplicate/deferred/rejected, global_uuid = source
+    on every settled verdict."""
+
+    def _seed_live_note(self, client, app_key, task_internal):
+        """A drained Task + an entity-parented note on it (the live
+        phase). Returns (task_global, note_global, old_edge_row)."""
+        created = _status_map(
+            _drain(
+                client, app_key, _batch([_create(task_internal, type="Task")])
+            )
+        )
+        assert created[task_internal]["status"] == "mapped"
+        task_global = created[task_internal]["global_uuid"]
+        payload = _note_payload(
+            "live note",
+            relations=[
+                {
+                    "relation_type": "contained_by",
+                    "target": task_internal,
+                    "target_type": "entity",
+                }
+            ],
+        )
+        note = _drain(
+            client,
+            app_key,
+            _batch(
+                [_fact(f"{task_internal}::note", "Note", payload)],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert note["status"] == "mapped"
+        note_global = note["global_uuid"]
+        old_edge = _soil_relation(
+            "contained_by", note_global, task_global.split("core_", 1)[-1]
+        )
+        assert old_edge is not None
+        return task_global, note_global, old_edge
+
+    # ------------------------------------------------------------------
+    # T1. Grammar: op remove's closed 3-field payload.
+    # ------------------------------------------------------------------
+
+    def test_remove_with_to_target_rejected(self, client, app_key):
+        """CLOSED 3-field set: carrying to_target is an unknown-field
+        reject (a remove has no destination edge)."""
+        rec = _remove("rm-extra", "s", "f")
+        rec["payload"]["to_target"] = "X::2026-12-13"
+        result = _drain(
+            client, app_key, _batch([rec])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown payload field(s): to_target" in result["reason"]
+        assert (
+            "allowed: from_target, relation_type, source" in result["reason"]
+        )
+
+    @pytest.mark.parametrize(
+        "field", ["relation_type", "source", "from_target"]
+    )
+    def test_remove_missing_field_rejected(self, client, app_key, field):
+        rec = _remove(f"rm-miss-{field}", "s", "f")
+        del rec["payload"][field]
+        result = _drain(
+            client, app_key, _batch([rec])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert f"payload.{field} must be a non-empty string" in result["reason"]
+
+    def test_remove_non_string_and_empty_fields_rejected(
+        self, client, app_key
+    ):
+        for field in ("relation_type", "source", "from_target"):
+            for bad in (17, "", None):
+                rec = _remove(f"rm-bad-{field}", "s", "f")
+                rec["payload"][field] = bad
+                result = _drain(
+                    client, app_key, _batch([rec])
+                ).get_json()["results"][0]
+                assert result["status"] == "rejected", (field, bad)
+                assert (
+                    f"payload.{field} must be a non-empty string"
+                    in result["reason"]
+                )
+
+    def test_unknown_op_rejected_names_both_ops(self, client, app_key):
+        """The op gate is closed to exactly {retarget, remove}; the
+        reworded error names both."""
+        rec = _remove("rm-op", "s", "f")
+        rec["op"] = "move"
+        result = _drain(
+            client, app_key, _batch([rec])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "'remove'" in result["reason"]
+        assert "'retarget'" in result["reason"]
+        assert "'move'" in result["reason"]
+
+    def test_retarget_payload_still_closed_four_fields(
+        self, client, app_key
+    ):
+        """op retarget is unchanged: its closed 4-field set still demands
+        to_target (a retarget without it is a loud reject)."""
+        rec = _retarget("rt-miss", "s", "f", "t")
+        del rec["payload"]["to_target"]
+        result = _drain(
+            client, app_key, _batch([rec])
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "payload.to_target must be a non-empty string" in result["reason"]
+
+    # ------------------------------------------------------------------
+    # T2-T4. Verdicts: mapped / duplicate-no-write / rejected.
+    # ------------------------------------------------------------------
+
+    def test_remove_deletes_present_edge_mapped(self, client, app_key):
+        """Edge PRESENT → DELETE → mapped, global_uuid = source; the
+        change_log gains exactly the seed insert + one delete row (the
+        relation lane is delta-silent otherwise — no insert replaces the
+        edge)."""
+        task_global, note_global, old_edge = self._seed_live_note(
+            client, app_key, "task-rm"
+        )
+        task_plain = task_global.split("core_", 1)[-1]
+        results = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _remove(
+                            "task-rm::note::remove",
+                            source="task-rm::note",
+                            from_target="task-rm",
+                        )
+                    ],
+                    batch_id="b3",
+                ),
+            )
+        )
+        remove = results["task-rm::note::remove"]
+        assert remove["status"] == "mapped"
+        assert remove["global_uuid"] == note_global
+
+        # the from-edge is gone and nothing replaced it
+        assert _soil_relation("contained_by", note_global, task_plain) is None
+        assert _sysrel_change_rows() == [
+            (old_edge["uuid"], "insert"),
+            (old_edge["uuid"], "delete"),
+        ]
+
+    def test_remove_absent_edge_is_duplicate_no_write(self, client, app_key):
+        """Edge ABSENT → duplicate, NO write of any kind (api#118's true
+        no-op spirit: no delta, no hash churn), still global_uuid =
+        source."""
+        _drain(client, app_key, _batch([_create("task-rm3", type="Task")]))
+        note = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _fact(
+                        "task-rm3::note",
+                        "Note",
+                        _note_payload("plain note"),
+                    )
+                ],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert note["status"] == "mapped"
+        note_global = note["global_uuid"]
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _remove(
+                        "rm-absent",
+                        source="task-rm3::note",
+                        from_target="task-rm3",
+                    )
+                ],
+                batch_id="b3",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "duplicate"
+        assert result["global_uuid"] == note_global
+        # no write of any kind: the change_log is untouched
+        assert _sysrel_change_rows() == []
+
+    def test_remove_unknown_from_target_rejected(self, client, app_key):
+        """Verbatim retarget strictness: an unresolvable from_target is
+        terminal rejected — the edge cannot have existed against a
+        never-drained target, a defer would retry forever, and a silent
+        mapped would hide client bugs."""
+        _drain(
+            client,
+            app_key,
+            _batch([_fact("u5rm::note", "Note", _note_payload("n"))]),
+        )
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _remove(
+                        "rm-rej",
+                        source="u5rm::note",
+                        from_target="core_00000000-0000-4000-8000-000000000000",
+                    )
+                ],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "rejected"
+        assert "unknown global" in result["reason"]
+        assert _sysrel_change_rows() == []
+
+    # ------------------------------------------------------------------
+    # T5-T7. Defer, replay idempotency, coexistence.
+    # ------------------------------------------------------------------
+
+    def test_remove_unresolved_source_defers(self, client, app_key):
+        """Unresolvable source rides the fact resolver's ledger machinery
+        unchanged: deferred (tada#10 defer composition), no partial
+        application."""
+        result = _drain(
+            client,
+            app_key,
+            _batch(
+                [
+                    _remove(
+                        "rm-def",
+                        source="u-ghost-note",
+                        from_target="u-ghost-task",
+                    )
+                ],
+                batch_id="b2",
+            ),
+        ).get_json()["results"][0]
+        assert result["status"] == "deferred"
+        assert "not yet drained" in result["reason"]
+        # deferred = no partial application: no edge rows touched
+        assert _sysrel_change_rows() == []
+
+    def test_remove_replay_is_duplicate_without_writes(
+        self, client, app_key
+    ):
+        """Replay of an already-applied remove = duplicate + no write:
+        existence-based idempotency, the retarget P6 pattern."""
+        _task_global, note_global, _old_edge = self._seed_live_note(
+            client, app_key, "task-rp2"
+        )
+        records = [
+            _remove(
+                "task-rp2::note::remove",
+                source="task-rp2::note",
+                from_target="task-rp2",
+            )
+        ]
+        first = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b3"))
+        )
+        assert first["task-rp2::note::remove"]["status"] == "mapped"
+        after_first = _sysrel_change_rows()
+
+        replay = _status_map(
+            _drain(client, app_key, _batch(records, batch_id="b4"))
+        )
+        remove = replay["task-rp2::note::remove"]
+        assert remove["status"] == "duplicate"
+        assert remove["global_uuid"] == note_global
+        # existence-based idempotency (P6): not a single new change_log row
+        assert _sysrel_change_rows() == after_first
+
+    def test_retarget_and_remove_same_edge_order_deterministic(
+        self, client, app_key
+    ):
+        """T7: a retarget and a remove for the SAME edge in one batch
+        process in request order (the fact pass is wire-ordered), so the
+        verdicts are pinned per ordering and both orders converge on the
+        same stored state — the note→Event edge:
+        [remove, retarget]: remove deletes the live edge (mapped); the
+        retarget's from-delete hits zero rows and its absent to-edge
+        probe inserts → mapped.
+        [retarget, remove]: retarget moves the edge (mapped); the remove
+        probes the already-moved-from edge → absent → duplicate, no
+        write."""
+        # Order A: [event, remove, retarget]
+        task_global, note_global, old_edge = self._seed_live_note(
+            client, app_key, "task-co"
+        )
+        task_plain = task_global.split("core_", 1)[-1]
+        results = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _event("X::2026-12-13", "X"),
+                        _remove(
+                            "task-co::remove",
+                            source="task-co::note",
+                            from_target="task-co",
+                        ),
+                        _retarget(
+                            "task-co::retarget",
+                            source="task-co::note",
+                            from_target="task-co",
+                            to_target="X::2026-12-13",
+                        ),
+                    ],
+                    batch_id="b3",
+                ),
+            )
+        )
+        event_global = results["X::2026-12-13"]["global_uuid"]
+        assert results["task-co::remove"]["status"] == "mapped"
+        assert results["task-co::remove"]["global_uuid"] == note_global
+        assert results["task-co::retarget"]["status"] == "mapped"
+        assert results["task-co::retarget"]["global_uuid"] == note_global
+        assert _soil_relation("contained_by", note_global, task_plain) is None
+        edge_a = _soil_relation("contained_by", note_global, event_global)
+        assert edge_a is not None
+        assert edge_a["target_type"] == "item"
+        change_a = _sysrel_change_rows()
+        # remove logged the seed delete; the retarget only the insert
+        # (its from-delete hit zero rows — zero-rowcount deletes never
+        # reach the change_log, the retarget-replay precedent)
+        assert change_a == [
+            (old_edge["uuid"], "insert"),
+            (old_edge["uuid"], "delete"),
+            (edge_a["uuid"], "insert"),
+        ]
+
+        # Order B: fresh seed, [event, retarget, remove]
+        task_global_b, note_global_b, old_edge_b = self._seed_live_note(
+            client, app_key, "task-cob"
+        )
+        task_plain_b = task_global_b.split("core_", 1)[-1]
+        results_b = _status_map(
+            _drain(
+                client,
+                app_key,
+                _batch(
+                    [
+                        _event("Y::2026-12-13", "Y"),
+                        _retarget(
+                            "task-cob::retarget",
+                            source="task-cob::note",
+                            from_target="task-cob",
+                            to_target="Y::2026-12-13",
+                        ),
+                        _remove(
+                            "task-cob::remove",
+                            source="task-cob::note",
+                            from_target="task-cob",
+                        ),
+                    ],
+                    batch_id="b4",
+                ),
+            )
+        )
+        event_global_b = results_b["Y::2026-12-13"]["global_uuid"]
+        assert results_b["task-cob::retarget"]["status"] == "mapped"
+        assert results_b["task-cob::remove"]["status"] == "duplicate"
+        assert results_b["task-cob::remove"]["global_uuid"] == note_global_b
+        assert (
+            _soil_relation("contained_by", note_global_b, task_plain_b) is None
+        )
+        edge_b = _soil_relation("contained_by", note_global_b, event_global_b)
+        assert edge_b is not None
+        assert edge_b["target_type"] == "item"
+        # the remove wrote nothing: exactly the retarget's delete + insert
+        assert _sysrel_change_rows() == change_a + [
+            (old_edge_b["uuid"], "insert"),
+            (old_edge_b["uuid"], "delete"),
+            (edge_b["uuid"], "insert"),
+        ]
 
 
 class TestDrainFactValidation:
